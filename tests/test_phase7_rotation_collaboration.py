@@ -28,13 +28,13 @@ from double_miroir.domain.states import RunState
 
 
 def test_router_prefers_quality_when_asked():
-    router = ProviderRouter()
+    router = ProviderRouter(gateway=ProviderGateway(register_http=False))
     decision = router.route(RoutingPreference(prefer_quality=1.0, max_risk=1.0))
     assert decision.provider == "mock-beta"
 
 
 def test_router_respects_required_tools_policy():
-    router = ProviderRouter()
+    router = ProviderRouter(gateway=ProviderGateway(register_http=False))
     decision = router.route(
         RoutingPreference(prefer_quality=0.0, require_tools=["code.exec"], max_risk=1.0)
     )
@@ -50,7 +50,7 @@ def test_router_respects_required_tools_policy():
 
 def test_failover_portable_checkpoint_no_silent_tool_reuse():
     orch = RunOrchestrator()
-    gateway = ProviderGateway()
+    gateway = ProviderGateway(register_http=False)
     failover = ProviderFailover(orchestrator=orch, gateway=gateway)
 
     run = orch.create_run(
@@ -88,7 +88,7 @@ def test_failover_portable_checkpoint_no_silent_tool_reuse():
 
 def test_failover_requires_explicit_degradation_acceptance():
     orch = RunOrchestrator()
-    gateway = ProviderGateway()
+    gateway = ProviderGateway(register_http=False)
     failover = ProviderFailover(orchestrator=orch, gateway=gateway)
 
     run = orch.create_run(

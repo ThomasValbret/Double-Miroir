@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Iterator
+from typing import Any
 
 from double_miroir.adapters.providers.base import (
     CompatibilityPack,
+    CompletionRequest,
+    CompletionResult,
     ProviderCapabilities,
     StreamChunk,
 )
@@ -31,7 +34,7 @@ PACK = CompatibilityPack(
     risk_score=0.45,
     data_residency="us",
     tool_dialect="beta-tools",
-    supported_tools=("search.cited", "files.read", "code.exec"),
+    supported_tools=("search.cited", "files.read", "code.exec", "memory.recall"),
     error_rate=0.02,
 )
 
@@ -57,14 +60,25 @@ class MockBetaProvider:
         mirrored = " ".join(reversed(words[-12:]))
         return f"beta: {mirrored}"
 
+    def complete(self, request: CompletionRequest) -> CompletionResult:
+        return CompletionResult(
+            text=self._reply(request.messages),
+            usage={"output_tokens": 8},
+            finish_reason="stop",
+        )
+
     def stream(
         self,
         messages: list[dict[str, str]],
         *,
         cancel_check: Callable[[], bool] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]:
+        del temperature, max_tokens, tools, tool_choice
         text = self._reply(messages)
-        # Character-ish chunks to exercise token streaming distinctly from alpha.
         chunks = [text[i : i + 4] for i in range(0, len(text), 4)] or [text]
         for i, piece in enumerate(chunks):
             if cancel_check and cancel_check():
@@ -75,6 +89,7 @@ class MockBetaProvider:
             index=len(chunks),
             done=True,
             usage={"output_tokens": len(chunks)},
+            finish_reason="stop",
         )
 
     async def astream(
@@ -82,6 +97,17 @@ class MockBetaProvider:
         messages: list[dict[str, str]],
         *,
         cancel_check: Callable[[], bool] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamChunk]:
-        for chunk in self.stream(messages, cancel_check=cancel_check):
+        for chunk in self.stream(
+            messages,
+            cancel_check=cancel_check,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tools=tools,
+            tool_choice=tool_choice,
+        ):
             yield chunk

@@ -1,0 +1,93 @@
+"""Configurable inference profiles for the single chat harness (§8).
+
+These parameters tune calls that already go through the provider gateway /
+ReAct run path — they are not a second orchestrator.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class InferenceParams:
+    temperature: float = 0.0
+    max_tokens: int = 256
+    provider: str | None = None  # None → gateway.resolve_aux / run lock
+
+
+@dataclass(frozen=True)
+class ChatInferenceConfig:
+    """Profiles from frontier-chat-pipeline §8, applied inside ConversationService."""
+
+    product_name: str = "Double-Miroir"
+    editor_name: str = "Double-Miroir"
+    timezone: str = "Europe/Paris"
+
+    classification: InferenceParams = field(
+        default_factory=lambda: InferenceParams(temperature=0.0, max_tokens=200)
+    )
+    rewrite: InferenceParams = field(
+        default_factory=lambda: InferenceParams(temperature=0.2, max_tokens=256)
+    )
+    compaction: InferenceParams = field(
+        default_factory=lambda: InferenceParams(temperature=0.2, max_tokens=1200)
+    )
+    main: InferenceParams = field(
+        default_factory=lambda: InferenceParams(temperature=0.7, max_tokens=4096)
+    )
+    memory_extract: InferenceParams = field(
+        default_factory=lambda: InferenceParams(temperature=0.0, max_tokens=500)
+    )
+    memory_update: InferenceParams = field(
+        default_factory=lambda: InferenceParams(temperature=0.2, max_tokens=400)
+    )
+    title_suggestions: InferenceParams = field(
+        default_factory=lambda: InferenceParams(temperature=0.85, max_tokens=300)
+    )
+
+    max_tool_iterations: int = 8
+    recent_turns_keep: int = 6
+    compaction_trigger_turns: int = 12
+    suggestion_count: int = 3
+
+    enable_rewrite: bool = True
+    enable_compaction: bool = True
+    enable_async_memory: bool = True
+    enable_async_postprocess: bool = True
+    enable_debate: bool = False
+    aux_provider: str | None = None
+
+
+def config_from_env() -> ChatInferenceConfig:
+    """Override a few knobs from env without inventing a second harness."""
+    base = ChatInferenceConfig()
+    product = (os.environ.get("DM_PRODUCT_NAME") or base.product_name).strip()
+    editor = (os.environ.get("DM_EDITOR_NAME") or base.editor_name).strip()
+    tz = (os.environ.get("DM_TZ") or base.timezone).strip()
+    aux = (os.environ.get("DM_AUX_PROVIDER") or "").strip() or None
+    max_iter = int(os.environ.get("DM_MAX_TOOL_ITERATIONS") or base.max_tool_iterations)
+    return ChatInferenceConfig(
+        product_name=product,
+        editor_name=editor,
+        timezone=tz,
+        classification=base.classification,
+        rewrite=base.rewrite,
+        compaction=base.compaction,
+        main=base.main,
+        memory_extract=base.memory_extract,
+        memory_update=base.memory_update,
+        title_suggestions=base.title_suggestions,
+        max_tool_iterations=max_iter,
+        recent_turns_keep=base.recent_turns_keep,
+        compaction_trigger_turns=base.compaction_trigger_turns,
+        suggestion_count=base.suggestion_count,
+        enable_rewrite=base.enable_rewrite,
+        enable_compaction=base.enable_compaction,
+        enable_async_memory=base.enable_async_memory,
+        enable_async_postprocess=base.enable_async_postprocess,
+        enable_debate=(os.environ.get("DM_ENABLE_DEBATE") or "").lower()
+        in {"1", "true", "yes"},
+        aux_provider=aux,
+    )

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Iterator
+from typing import Any
 
 from double_miroir.adapters.providers.base import (
     CompatibilityPack,
+    CompletionRequest,
+    CompletionResult,
     ProviderCapabilities,
     StreamChunk,
 )
@@ -17,6 +20,7 @@ PACK = CompatibilityPack(
         streaming=True,
         tools=True,
         cited_search=True,
+        structured_json=True,
         context_tokens=4096,
     ),
     prompt_adaptation=(
@@ -29,7 +33,7 @@ PACK = CompatibilityPack(
     risk_score=0.3,
     data_residency="eu",
     tool_dialect="alpha-tools",
-    supported_tools=("search.cited", "files.read"),
+    supported_tools=("search.cited", "files.read", "memory.recall"),
     error_rate=0.01,
 )
 
@@ -54,12 +58,38 @@ class MockAlphaProvider:
             snippet = snippet[:77] + "..."
         return f"alpha: {snippet}"
 
+    def complete(self, request: CompletionRequest) -> CompletionResult:
+        text = self._reply(request.messages)
+        # Heuristic structured JSON for intake when asked.
+        joined = " ".join(m.get("content", "") for m in request.messages).lower()
+        if "classifie" in joined or "json" in joined and "recherche_web" in joined:
+            text = (
+                '{"recherche_web": false, "code": false, "memoire": false, '
+                '"fichiers": false, "conversationnelle": true, "urgence_outils": "aucune"}'
+            )
+        elif "réécris" in joined or "reecris" in joined or "requete_reecrite" in joined:
+            # Return last user line as rewrite.
+            for msg in reversed(request.messages):
+                if msg.get("role") == "user":
+                    text = msg.get("content", "").strip() or text
+                    break
+        return CompletionResult(
+            text=text,
+            usage={"output_tokens": max(1, len(text.split()))},
+            finish_reason="stop",
+        )
+
     def stream(
         self,
         messages: list[dict[str, str]],
         *,
         cancel_check: Callable[[], bool] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]:
+        del temperature, max_tokens, tools, tool_choice
         text = self._reply(messages)
         tokens = text.split(" ")
         for i, tok in enumerate(tokens):
@@ -72,6 +102,7 @@ class MockAlphaProvider:
             index=len(tokens),
             done=True,
             usage={"output_tokens": len(tokens)},
+            finish_reason="stop",
         )
 
     async def astream(
@@ -79,6 +110,17 @@ class MockAlphaProvider:
         messages: list[dict[str, str]],
         *,
         cancel_check: Callable[[], bool] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamChunk]:
-        for chunk in self.stream(messages, cancel_check=cancel_check):
+        for chunk in self.stream(
+            messages,
+            cancel_check=cancel_check,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tools=tools,
+            tool_choice=tool_choice,
+        ):
             yield chunk
