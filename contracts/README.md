@@ -19,3 +19,5 @@ with these documents; regenerate client types from here when the web UI lands.
 - `research/` — CoverageMatrix
 - `workers/` — WorkerJob
 - `multimodal/` — MediaArtifact
+- `collaboration/` — ProjectMembership
+- `ops/` — QuotaBucket

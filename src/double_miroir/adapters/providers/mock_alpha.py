@@ -13,13 +13,24 @@ from double_miroir.adapters.providers.base import (
 PACK = CompatibilityPack(
     provider="mock-alpha",
     model="alpha-echo",
-    capabilities=ProviderCapabilities(streaming=True, context_tokens=4096),
+    capabilities=ProviderCapabilities(
+        streaming=True,
+        tools=True,
+        cited_search=True,
+        context_tokens=4096,
+    ),
     prompt_adaptation=(
         "PROVIDER ADAPTATION mock-alpha/alpha-echo\n"
         "- Reply as a short echo of the user goal.\n"
         "- Prefix the answer with 'alpha:'."
     ),
     cost_per_1k_tokens_usd=0.001,
+    quality_score=0.7,
+    risk_score=0.3,
+    data_residency="eu",
+    tool_dialect="alpha-tools",
+    supported_tools=("search.cited", "files.read"),
+    error_rate=0.01,
 )
 
 

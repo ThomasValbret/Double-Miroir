@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://double-miroir.dev/schemas/ops/quota.json",
+  "title": "QuotaBucket",
+  "type": "object",
+  "required": ["id", "profile_id", "max_requests", "max_cost_usd"],
+  "properties": {
+    "id": { "type": "string", "format": "uuid" },
+    "profile_id": { "type": "string", "format": "uuid" },
+    "project_id": { "type": ["string", "null"], "format": "uuid" },
+    "max_requests": { "type": "integer", "minimum": 1 },
+    "max_cost_usd": { "type": "number", "minimum": 0 },
+    "requests_used": { "type": "integer", "minimum": 0 },
+    "cost_usd_used": { "type": "number", "minimum": 0 },
+    "window_seconds": { "type": "integer", "minimum": 1 }
+  },
+  "additionalProperties": true
+}

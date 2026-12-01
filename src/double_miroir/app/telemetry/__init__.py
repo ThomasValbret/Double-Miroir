@@ -1,5 +1,5 @@
-"""Basic telemetry and cost tracking (stubs OK)."""
+"""Telemetry and cost tracking (step/provider attribution)."""
 
-from double_miroir.app.telemetry.costs import CostTracker
+from double_miroir.app.telemetry.costs import CostEntry, CostSummary, CostTracker
 
-__all__ = ["CostTracker"]
+__all__ = ["CostEntry", "CostSummary", "CostTracker"]

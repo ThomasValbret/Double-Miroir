@@ -16,6 +16,9 @@ PACK = CompatibilityPack(
     capabilities=ProviderCapabilities(
         streaming=True,
         structured_json=True,
+        tools=True,
+        cited_search=True,
+        code_exec=True,
         context_tokens=8192,
     ),
     prompt_adaptation=(
@@ -24,6 +27,12 @@ PACK = CompatibilityPack(
         "- Prefix the answer with 'beta:'."
     ),
     cost_per_1k_tokens_usd=0.002,
+    quality_score=0.85,
+    risk_score=0.45,
+    data_residency="us",
+    tool_dialect="beta-tools",
+    supported_tools=("search.cited", "files.read", "code.exec"),
+    error_rate=0.02,
 )
 
 

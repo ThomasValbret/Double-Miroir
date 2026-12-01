@@ -710,3 +710,165 @@ class AuditEvent(BaseModel):
     resource_id: str
     detail: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=_utcnow)
+
+
+# --- Phase 7: collaboration, spaces, routing preferences ---
+
+
+class SpaceKind(StrEnum):
+    PERSONAL = "personal"
+    TEAM = "team"
+
+
+class Space(BaseModel):
+    """Isolation boundary for personal or team work (ACL + storage filter)."""
+
+    id: UUID = Field(default_factory=uuid4)
+    kind: SpaceKind
+    name: str
+    owner_profile_id: UUID
+    created_at: datetime = Field(default_factory=_utcnow)
+
+
+class CollaborationRole(StrEnum):
+    """Roles are policy-enforced; the model cannot self-promote."""
+
+    OWNER = "owner"
+    ADMIN = "admin"
+    EDITOR = "editor"
+    REVIEWER = "reviewer"
+    VIEWER = "viewer"
+
+
+# Privilege rank — higher includes lower for ACL checks.
+ROLE_RANK: dict[CollaborationRole, int] = {
+    CollaborationRole.VIEWER: 1,
+    CollaborationRole.REVIEWER: 2,
+    CollaborationRole.EDITOR: 3,
+    CollaborationRole.ADMIN: 4,
+    CollaborationRole.OWNER: 5,
+}
+
+
+class ProjectMembership(BaseModel):
+    id: UUID = Field(default_factory=uuid4)
+    project_id: UUID
+    profile_id: UUID
+    role: CollaborationRole
+    space_id: UUID | None = None
+    invited_by: UUID | None = None
+    created_at: datetime = Field(default_factory=_utcnow)
+
+
+class CommentTarget(StrEnum):
+    PROJECT = "project"
+    ARTIFACT = "artifact"
+    RUN = "run"
+    REVIEW = "review"
+
+
+class Comment(BaseModel):
+    id: UUID = Field(default_factory=uuid4)
+    project_id: UUID
+    author_profile_id: UUID
+    target_type: CommentTarget
+    target_id: str
+    body: str
+    created_at: datetime = Field(default_factory=_utcnow)
+
+
+class ReviewStatus(StrEnum):
+    OPEN = "open"
+    APPROVED = "approved"
+    CHANGES_REQUESTED = "changes_requested"
+    CLOSED = "closed"
+
+
+class Review(BaseModel):
+    id: UUID = Field(default_factory=uuid4)
+    project_id: UUID
+    artifact_id: UUID | None = None
+    run_id: UUID | None = None
+    author_profile_id: UUID
+    title: str
+    status: ReviewStatus = ReviewStatus.OPEN
+    summary: str = ""
+    created_at: datetime = Field(default_factory=_utcnow)
+    decided_at: datetime | None = None
+    decided_by: UUID | None = None
+
+
+class CollaborationApproval(BaseModel):
+    """Human approval for shared work (distinct from run side-effect Approval)."""
+
+    id: UUID = Field(default_factory=uuid4)
+    project_id: UUID
+    review_id: UUID | None = None
+    requester_profile_id: UUID
+    approver_profile_id: UUID | None = None
+    action_summary: str
+    status: ApprovalStatus = ApprovalStatus.PENDING
+    created_at: datetime = Field(default_factory=_utcnow)
+    decided_at: datetime | None = None
+
+
+class RoutingPreference(BaseModel):
+    """Policy knobs for provider selection — never raised by the model."""
+
+    prefer_quality: float = 0.5  # 0=cost, 1=quality
+    max_risk: float = 0.7
+    max_cost_per_1k: float | None = None
+    require_tools: list[str] = Field(default_factory=list)
+    require_capabilities: list[str] = Field(default_factory=list)
+    data_residency: str | None = None
+    exclude_providers: list[str] = Field(default_factory=list)
+
+
+class DegradationNotice(BaseModel):
+    """Explicit capability loss on failover — never silent."""
+
+    missing_tools: list[str] = Field(default_factory=list)
+    missing_capabilities: list[str] = Field(default_factory=list)
+    message: str = ""
+    accepted: bool = False
+
+
+class PortableCheckpointPayload(BaseModel):
+    """Cross-provider portable checkpoint (no hidden model state)."""
+
+    goal: str
+    state: RunState
+    budget: Budget
+    validated_decisions: list[str] = Field(default_factory=list)
+    artifact_ids: list[UUID] = Field(default_factory=list)
+    evidence_refs: list[str] = Field(default_factory=list)
+    required_tools: list[str] = Field(default_factory=list)
+    required_capabilities: list[str] = Field(default_factory=list)
+    working_memory: dict[str, Any] = Field(default_factory=dict)
+    source_provider: str | None = None
+    source_model: str | None = None
+
+
+class QuotaBucket(BaseModel):
+    """Per-profile / per-project usage quota."""
+
+    id: UUID = Field(default_factory=uuid4)
+    profile_id: UUID
+    project_id: UUID | None = None
+    max_requests: int = 100
+    max_cost_usd: float = 10.0
+    requests_used: int = 0
+    cost_usd_used: float = 0.0
+    window_seconds: int = 3600
+    window_started_at: datetime = Field(default_factory=_utcnow)
+
+
+class RetentionPolicy(BaseModel):
+    """Basic retention — export/delete anchors for exploitation hardening."""
+
+    id: UUID = Field(default_factory=uuid4)
+    profile_id: UUID
+    project_id: UUID | None = None
+    retain_days: int = 90
+    export_enabled: bool = True
+    created_at: datetime = Field(default_factory=_utcnow)

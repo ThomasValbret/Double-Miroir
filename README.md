@@ -2,7 +2,7 @@
 
 Durable **agentic execution** platform (Python modular monolith).
 
-Phase 6: durable deep research (source diversification, coverage matrix, contradictions, stop/cost controls), resumable workers, and minimal multimodal stubs (image / transcription / TTS / interruptible voice) wired through tools, policy, receipts, and the context builder.
+Phase 7 (Tome 1 finale): provider compatibility packs + quality/cost/risk routing, portable-checkpoint failover with explicit degradation, light parity/canary evals, collaboration (roles, share, comments, reviews, approvals, audit, personal/team spaces), and exploitation hardening (quotas, rate limits, cost telemetry, retention/export).
 
 ## Quick start
 
@@ -17,6 +17,7 @@ dm demo-read
 dm demo-exec
 dm demo-memory
 dm demo-research
+dm demo-ops
 pytest
 ```
 
@@ -43,7 +44,7 @@ dm migrate
 
 ## Layout
 
-- `contracts/` — JSON Schema (events, tools, API, providers, sources, artefacts, context, sandbox, memory, connectors, research, workers, multimodal)
+- `contracts/` — JSON Schema (events, tools, API, providers, sources, artefacts, context, sandbox, memory, connectors, research, workers, multimodal, collaboration, ops)
 - `src/double_miroir/domain/` — entities + ReAct FSM (no provider imports)
 - `src/double_miroir/app/run/` — orchestrator, journal, checkpoints
 - `src/double_miroir/app/prompt/` — versioned instruction compiler
@@ -52,18 +53,21 @@ dm migrate
 - `src/double_miroir/app/connectors/` — OAuth stubs, sync, revoke, ACL propagation
 - `src/double_miroir/app/research/` — deep research coverage / contradictions / stop / cost
 - `src/double_miroir/app/multimodal/` — image, ASR, TTS, interruptible voice (stubs)
+- `src/double_miroir/app/providers/` — routing + portable-checkpoint failover
+- `src/double_miroir/app/collaboration/` — roles, share, comments, reviews, approvals, audit, spaces
+- `src/double_miroir/app/ops/` — quotas, rate limits, retention/export
 - `src/double_miroir/app/artifacts/` — versioned canvas / documents
 - `src/double_miroir/app/conversation/` — vertical slice service
 - `src/double_miroir/app/tools/` — registry, policy, receipts, read + execution + phase-6 tools
 - `src/double_miroir/app/git/` — task branches, diff review, secrets, push approvals
 - `src/double_miroir/workers/` — durable research / multimodal workers with checkpoint resume
 - `src/double_miroir/sandboxd/` — environment supervision + sandboxed execution
-- `src/double_miroir/adapters/providers/` — gateway + mock-alpha / mock-beta
+- `src/double_miroir/adapters/providers/` — gateway + mock-alpha / mock-beta / mock-gamma
 - `src/double_miroir/adapters/http/` — Starlette API + SSE
 - `src/double_miroir/adapters/persistence/` — workspace isolation + PG + stubs
 - `sandbox/images/` — reproducible environment recipes
-- `db/migrations/` — schema for runs, messages, sources, artefacts, environments, memory, connectors, workers, media
-- `evals/` — reference + adversarial cases
+- `db/migrations/` — schema through phase 7 (rotation, collaboration, quotas)
+- `evals/` — reference + adversarial + parity/canary cases
 
 ## Status
 
@@ -73,7 +77,15 @@ dm migrate
 | Event journal + checkpoints | Real (in-memory; PG writer) |
 | Prompt compiler (platform/project/profile) | Real |
 | Profile / project isolation in storage | Real (in-memory workspace) |
-| Two providers + compatibility packs | Mock adapters (`mock-alpha`, `mock-beta`) |
+| Providers + compatibility packs | Mock adapters (`mock-alpha`, `mock-beta`, `mock-gamma`) |
+| Quality / cost / risk routing | Real (policy-owned) |
+| Failover via portable checkpoint | Real (explicit degradation; no silent tool reuse) |
+| Parity / canary evals | Real (light harness) |
+| Collaboration roles / share / comments / reviews / approvals / audit | Real (in-memory; PG migration anchors) |
+| Personal / team spaces | Real |
+| Quotas + rate limits | Real |
+| Cost telemetry (step/provider) | Real (in-memory ledger; was stub) |
+| Retention / export | Real (basic) |
 | HTTP API + SSE resume cursor | Real (Starlette) |
 | Messages ↔ runs / RunEvents | Real |
 | Cited search + evidence register | Real (local corpus) |
@@ -94,5 +106,5 @@ dm migrate
 | Image generate / edit | **Stub** provider (object-store refs) |
 | Transcription / TTS | **Stub** providers |
 | Interruptible voice conversation | Real session/barge-in architecture + stub ASR/TTS |
-| Object / vector stores / costs | Stubs |
+| Object / vector stores | Still stubs |
 | UI | Not started |

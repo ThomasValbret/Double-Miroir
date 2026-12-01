@@ -23,3 +23,6 @@ jobs:
           dm demo-chat
           dm demo-read
           dm demo-exec
+          dm demo-memory
+          dm demo-research
+          dm demo-ops

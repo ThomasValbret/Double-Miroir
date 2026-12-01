@@ -446,6 +446,112 @@ def cmd_demo_research(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_demo_ops(_: argparse.Namespace) -> int:
+    """Phase-7 smoke: routing, failover, collaboration ACL, quotas/export."""
+    from double_miroir.adapters.providers import ProviderGateway
+    from double_miroir.app.collaboration import CollaborationService
+    from double_miroir.app.ops import QuotaService, RetentionService
+    from double_miroir.app.providers import ProviderFailover, ProviderRouter
+    from double_miroir.app.run import RunOrchestrator
+    from double_miroir.domain.entities import (
+        CollaborationRole,
+        Project,
+        ReviewStatus,
+        RoutingPreference,
+        SpaceKind,
+    )
+    from double_miroir.domain.states import RunState
+
+    gateway = ProviderGateway()
+    router = ProviderRouter(gateway)
+    quality = router.route(RoutingPreference(prefer_quality=1.0, max_risk=1.0))
+    cheap = router.route(RoutingPreference(prefer_quality=0.0, max_risk=1.0))
+    print(f"route_quality={quality.provider} route_cheap={cheap.provider}")
+
+    orch = RunOrchestrator()
+    profile_id = uuid4()
+    run = orch.create_run(
+        conversation_id=uuid4(),
+        profile_id=profile_id,
+        goal="Failover with portable checkpoint",
+    )
+    gateway.bind_run(run.id, "mock-alpha")
+    run = orch.update_run(
+        run.model_copy(update={"provider": "mock-alpha", "model": "alpha-echo"})
+    )
+    orch.working_memory(run.id)["required_tools"] = ["search.cited"]
+    orch.working_memory(run.id)["validated_decisions"] = ["keep citations"]
+    orch.advance(run.id, RunState.CONTEXTUALIZE)
+    orch.advance(run.id, RunState.PLAN)
+    gateway.mark_unavailable("mock-alpha")
+    fo = ProviderFailover(orchestrator=orch, gateway=gateway)
+    result = fo.failover(
+        run.id,
+        reason="demo_outage",
+        prefs=RoutingPreference(
+            require_tools=["search.cited"],
+            max_risk=1.0,
+            exclude_providers=["mock-alpha"],
+        ),
+    )
+    print(
+        f"failover {result.source_run.provider}->{result.new_run.provider} "
+        f"degradation={result.degradation.message if result.degradation else 'none'}"
+    )
+
+    collab = CollaborationService()
+    owner = profile_id
+    peer = uuid4()
+    space = collab.create_space(owner_profile_id=owner, name="Ops team", kind=SpaceKind.TEAM)
+    project = Project(owner_profile_id=owner, name="Phase7")
+    collab.register_project(project, space_id=space.id)
+    collab.share_project(
+        project.id, actor=owner, profile_id=peer, role=CollaborationRole.ADMIN
+    )
+    review = collab.open_review(project.id, actor=peer, title="Rotate providers")
+    collab.decide_review(review.id, actor=owner, status=ReviewStatus.APPROVED)
+    approval = collab.request_approval(
+        project.id, actor=peer, action_summary="Accept failover run", review_id=review.id
+    )
+    decided = collab.decide_approval(approval.id, actor=owner, approve=True)
+    print(f"collab_approval={decided.status.value} members={len(collab.list_members(project.id, actor=owner))}")
+
+    quotas = QuotaService()
+    bucket = quotas.ensure_bucket(profile_id, max_requests=10, max_cost_usd=1.0)
+    quotas.consume(profile_id, cost_usd=0.01, route="demo")
+    snap = quotas.snapshot(profile_id)
+    retention = RetentionService()
+    retention.set_policy(profile_id=profile_id, retain_days=30)
+    retention.put_record(
+        key="demo",
+        profile_id=profile_id,
+        project_id=project.id,
+        payload={"failover_to": result.new_run.provider},
+    )
+    export = retention.export(
+        actor=profile_id,
+        profile_id=profile_id,
+        project_id=project.id,
+        audit=collab.audit_trail(),
+    )
+    print(
+        f"quota_requests={snap.requests_used}/{bucket.max_requests} "
+        f"export_records={len(export['records'])} "
+        f"audit={len(collab.audit_trail())}"
+    )
+    costs = orch.record_cost(
+        result.new_run.id,
+        0.002,
+        label="model",
+        provider=result.new_run.provider,
+        step="failover",
+    )
+    summary = orch.costs.summary(result.new_run.id)
+    print(f"cost_total={summary.total_usd} by_provider={summary.by_provider}")
+    del costs
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -512,6 +618,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Phase-6 deep research, durable workers, and multimodal stubs smoke path",
     )
     p_research.set_defaults(func=cmd_demo_research)
+
+    p_ops = sub.add_parser(
+        "demo-ops",
+        help="Phase-7 provider rotation, collaboration ACL, quotas/export smoke path",
+    )
+    p_ops.set_defaults(func=cmd_demo_ops)
 
     p_serve = sub.add_parser("serve", help="Start the HTTP + SSE API")
     p_serve.add_argument("--host", default="127.0.0.1")

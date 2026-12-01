@@ -1,0 +1,12 @@
+{
+  "id": "canary_routing_cost",
+  "title": "Cost-preferring router selects a cheaper pack when tools are unused",
+  "kind": "canary",
+  "prompt": "route-cost",
+  "expectations": {
+    "prefer_quality": 0.0,
+    "max_risk": 1.0,
+    "expect_provider_any": ["mock-gamma", "mock-alpha"]
+  },
+  "tags": ["canary", "routing"]
+}
