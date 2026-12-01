@@ -12,12 +12,14 @@ from typing import Sequence
 from uuid import UUID
 
 from double_miroir.app.artifacts.manager import ArtifactManager
+from double_miroir.app.memory.service import MemoryService
 from double_miroir.app.tools.evidence import EvidenceRegister
 from double_miroir.domain.entities import (
     ContextAssembly,
     ContextBlock,
     ContextBucket,
     EvidenceEntry,
+    MemoryItem,
     Message,
     Profile,
     Project,
@@ -40,10 +42,12 @@ class ContextBuilder:
         *,
         evidence: EvidenceRegister | None = None,
         artifacts: ArtifactManager | None = None,
+        memory: MemoryService | None = None,
         token_budget: TokenBudget | None = None,
     ) -> None:
         self.evidence = evidence or EvidenceRegister()
         self.artifacts = artifacts or ArtifactManager()
+        self.memory = memory or MemoryService()
         self.token_budget = token_budget or TokenBudget()
 
     def build(
@@ -53,10 +57,12 @@ class ContextBuilder:
         project: Project | None,
         history: Sequence[Message] = (),
         evidence_entries: Sequence[EvidenceEntry] | None = None,
+        memories: Sequence[MemoryItem] | None = None,
         artifact_ids: Sequence[UUID] = (),
         tool_schemas: Sequence[str] = (),
         run_id: UUID | None = None,
         instructions_extra: str = "",
+        memory_query: str = "",
     ) -> ContextAssembly:
         log: list[str] = []
         blocks: list[ContextBlock] = []
@@ -160,7 +166,55 @@ class ContextBuilder:
             )
         blocks.extend(self._fit_bucket(ContextBucket.EVIDENCE, evidence_blocks, used, log))
 
-        # 4) History — messages for this profile only
+        # 4) Memory — ACL via MemoryService.search (mandatory profile filter)
+        if memories is not None:
+            mem_rows = list(memories)
+        else:
+            mem_rows = self.memory.search(
+                actor=profile.id,
+                profile_id=profile.id,
+                project_id=project.id if project else None,
+                query=memory_query,
+                limit=32,
+            )
+        memory_blocks: list[ContextBlock] = []
+        for mem in mem_rows:
+            if mem.profile_id != profile.id:
+                log.append(f"memory: ACL drop {mem.id}")
+                continue
+            if (
+                mem.project_id is not None
+                and project is not None
+                and mem.project_id != project.id
+            ):
+                log.append(f"memory: project ACL drop {mem.id}")
+                continue
+            origin = mem.preference_origin.value
+            content = (
+                f"[MEMORY {mem.kind.value} origin={origin} v{mem.version} "
+                f"status={mem.status.value}]\n{mem.content}"
+            )
+            memory_blocks.append(
+                ContextBlock(
+                    bucket=ContextBucket.MEMORY,
+                    content=content,
+                    token_estimate=estimate_tokens(content),
+                    provenance={
+                        "memory_id": str(mem.id),
+                        "kind": mem.kind.value,
+                        "preference_origin": origin,
+                        "status": mem.status.value,
+                        "subject_key": mem.subject_key,
+                        "version": mem.version,
+                    },
+                    # Retrieved / inferred memories are not platform policy.
+                    untrusted=mem.preference_origin.value == "inferred",
+                    memory_id=mem.id,
+                )
+            )
+        blocks.extend(self._fit_bucket(ContextBucket.MEMORY, memory_blocks, used, log))
+
+        # 5) History — messages for this profile only
         history_blocks: list[ContextBlock] = []
         for msg in history:
             if msg.profile_id != profile.id:
@@ -186,7 +240,7 @@ class ContextBuilder:
         fitted_hist = self._fit_bucket(ContextBucket.HISTORY, history_blocks, used, log)
         blocks.extend(reversed(fitted_hist))
 
-        # 5) Artifacts — referenced by id, content outside messages
+        # 6) Artifacts — referenced by id, content outside messages
         artifact_blocks: list[ContextBlock] = []
         for artifact_id in artifact_ids:
             try:
@@ -219,7 +273,7 @@ class ContextBuilder:
                 log.append(f"artifacts: skip {artifact_id}: {exc}")
         blocks.extend(self._fit_bucket(ContextBucket.ARTIFACTS, artifact_blocks, used, log))
 
-        # 6) Output reserve — placeholder accounting only
+        # 7) Output reserve — placeholder accounting only
         reserve = self.token_budget.output_reserve
         used[ContextBucket.OUTPUT_RESERVE.value] = reserve
         log.append(f"output_reserve: held {reserve} tokens")

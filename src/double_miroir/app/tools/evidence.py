@@ -32,13 +32,65 @@ class EvidenceRegister:
         self._sources[source.id] = source
         return source
 
-    def add_span(self, span: SourceSpan) -> SourceSpan:
+    def add_span(
+        self,
+        span: SourceSpan | None = None,
+        *,
+        source_id: UUID | None = None,
+        start: int | None = None,
+        end: int | None = None,
+        text: str | None = None,
+        page: int | None = None,
+        locator: str = "",
+    ) -> SourceSpan:
+        if span is None:
+            if source_id is None or start is None or end is None or text is None:
+                raise UntrustedContentError("add_span requires a SourceSpan or field kwargs")
+            span = SourceSpan(
+                source_id=source_id,
+                start=start,
+                end=end,
+                text=text,
+                page=page,
+                locator=locator,
+            )
         if span.source_id not in self._sources:
             raise NotFoundError(f"Unknown source {span.source_id}")
         if span.start < 0 or span.end < span.start:
             raise UntrustedContentError("Invalid source span offsets")
         self._spans[span.id] = span
         return span
+
+    def list_sources(self) -> list[Source]:
+        return list(self._sources.values())
+
+    def upsert_source(self, source: Source) -> Source:
+        if source.id not in self._sources:
+            return self.add_source(source)
+        if not source.untrusted:
+            raise UntrustedContentError("Evidence sources must stay untrusted")
+        self._sources[source.id] = source
+        return source
+
+    def remove_source(self, source_id: UUID) -> None:
+        if source_id not in self._sources:
+            raise NotFoundError(f"Unknown source {source_id}")
+        del self._sources[source_id]
+        span_ids = [sid for sid, sp in self._spans.items() if sp.source_id == source_id]
+        for sid in span_ids:
+            del self._spans[sid]
+        cite_ids = [
+            cid
+            for cid, c in self._citations.items()
+            if c.source_id == source_id or c.span_id in span_ids
+        ]
+        for cid in cite_ids:
+            del self._citations[cid]
+        self._entries = [
+            e
+            for e in self._entries
+            if e.source_id != source_id and e.span_id not in span_ids
+        ]
 
     def record(
         self,

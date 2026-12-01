@@ -14,3 +14,5 @@ with these documents; regenerate client types from here when the web UI lands.
 - `artifacts/` — Artifact
 - `context/` — ContextAssembly
 - `sandbox/` — EnvironmentRecipe
+- `memory/` — MemoryItem
+- `connectors/` — Connector

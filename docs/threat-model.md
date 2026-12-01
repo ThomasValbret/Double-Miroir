@@ -25,6 +25,14 @@ Short security notes aligned with Architecture Tome 1. Not a full threat model.
 - Push toward `main` / other protected branches requires an approved `Approval` receipt; task-branch pushes are still `WRITE_EXTERNAL` with idempotent receipts.
 - Remote push is simulated in this milestone (no live remotes from the agent harness).
 
+## Phase 5 memory / connector notes
+
+- Every memory query path requires `actor == profile_id`; cross-profile search raises `IsolationError` (anti-leak).
+- Project-scoped memories are invisible outside that project filter.
+- Forgotten / expired / purged / superseded rows are excluded from default retrieval; purge clears content for suppression demos.
+- Connector OAuth is stubbed to opaque handles; requested scopes cannot exceed the minimal catalog (policy > model).
+- Synced sources inherit connector profile/project ACL and remain `untrusted=True`.
+
 ## Still deferred
 
-Full KMS, OAuth connector ACL propagation, production observability redaction, and a production microVM driver — later phases.
+Full KMS, live OAuth providers, production observability redaction, and a production microVM driver — later phases.

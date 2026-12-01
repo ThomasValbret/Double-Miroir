@@ -193,6 +193,8 @@ class ArtifactVersion(BaseModel):
 
 
 class MemoryKind(StrEnum):
+    """Taxonomy from Tome §4 (raw/brute stays in messages/events, not here)."""
+
     WORKING = "working"
     EPISODIC = "episodic"
     SEMANTIC = "semantic"
@@ -200,15 +202,94 @@ class MemoryKind(StrEnum):
     PROCEDURAL = "procedural"
 
 
+class PreferenceOrigin(StrEnum):
+    """Explicit preferences must stay distinct from inferred ones."""
+
+    NONE = "none"
+    EXPLICIT = "explicit"
+    INFERRED = "inferred"
+
+
+class MemoryStatus(StrEnum):
+    ACTIVE = "active"
+    SUPERSEDED = "superseded"
+    CONTRADICTED = "contradicted"
+    PENDING_RESOLUTION = "pending_resolution"
+    FORGOTTEN = "forgotten"
+    EXPIRED = "expired"
+
+
 class MemoryItem(BaseModel):
+    """Versioned memory row — contradictions never silently overwrite."""
+
     id: UUID = Field(default_factory=uuid4)
     profile_id: UUID
     project_id: UUID | None = None
     kind: MemoryKind
     content: str
-    explicit: bool = False  # vs inferred
+    # Kept for compatibility; PreferenceOrigin is authoritative for prefs.
+    explicit: bool = False
+    preference_origin: PreferenceOrigin = PreferenceOrigin.NONE
     confidence: float = 1.0
     expires_at: datetime | None = None
+    version: int = 1
+    parent_id: UUID | None = None
+    status: MemoryStatus = MemoryStatus.ACTIVE
+    contradiction_of: UUID | None = None
+    subject_key: str = ""  # stable key for contradiction grouping
+    provenance: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=_utcnow)
+    forgotten_at: datetime | None = None
+    purged: bool = False
+
+
+class ConnectorKind(StrEnum):
+    CALENDAR = "calendar"
+    MAIL = "mail"
+    DRIVE = "drive"
+    CHAT = "chat"
+    OTHER = "other"
+
+
+class ConnectorStatus(StrEnum):
+    CONNECTED = "connected"
+    REVOKED = "revoked"
+    ERROR = "error"
+
+
+class Connector(BaseModel):
+    """External source link. OAuth tokens stay as handles — never in context."""
+
+    id: UUID = Field(default_factory=uuid4)
+    profile_id: UUID
+    project_id: UUID | None = None
+    kind: ConnectorKind = ConnectorKind.OTHER
+    provider_name: str
+    scopes: list[str] = Field(default_factory=list)
+    status: ConnectorStatus = ConnectorStatus.CONNECTED
+    oauth_handle: str = ""  # stub handle; real tokens live in a vault later
+    sync_cursor: str = ""
+    source_acl: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=_utcnow)
+    revoked_at: datetime | None = None
+
+
+class ConnectorSyncKind(StrEnum):
+    INCREMENTAL = "incremental"
+    FULL = "full"
+    RESYNC = "resync"
+
+
+class ConnectorSyncReceipt(BaseModel):
+    id: UUID = Field(default_factory=uuid4)
+    connector_id: UUID
+    kind: ConnectorSyncKind
+    items_fetched: int = 0
+    cursor_before: str = ""
+    cursor_after: str = ""
+    source_ids: list[UUID] = Field(default_factory=list)
+    ok: bool = True
+    detail: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=_utcnow)
 
 
@@ -272,6 +353,7 @@ class ContextBucket(StrEnum):
     INSTRUCTIONS = "instructions"
     TOOLS = "tools"
     EVIDENCE = "evidence"
+    MEMORY = "memory"
     HISTORY = "history"
     ARTIFACTS = "artifacts"
     OUTPUT_RESERVE = "output_reserve"
@@ -290,6 +372,7 @@ class ContextBlock(BaseModel):
     span_id: UUID | None = None
     artifact_id: UUID | None = None
     artifact_version: int | None = None
+    memory_id: UUID | None = None
 
 
 class TokenBudget(BaseModel):
@@ -298,6 +381,7 @@ class TokenBudget(BaseModel):
     instructions: int = 2_000
     tools: int = 1_000
     evidence: int = 3_000
+    memory: int = 1_500
     history: int = 4_000
     artifacts: int = 2_000
     output_reserve: int = 1_000
@@ -307,6 +391,7 @@ class TokenBudget(BaseModel):
             ContextBucket.INSTRUCTIONS: self.instructions,
             ContextBucket.TOOLS: self.tools,
             ContextBucket.EVIDENCE: self.evidence,
+            ContextBucket.MEMORY: self.memory,
             ContextBucket.HISTORY: self.history,
             ContextBucket.ARTIFACTS: self.artifacts,
             ContextBucket.OUTPUT_RESERVE: self.output_reserve,
@@ -317,6 +402,7 @@ class TokenBudget(BaseModel):
             self.instructions
             + self.tools
             + self.evidence
+            + self.memory
             + self.history
             + self.artifacts
             + self.output_reserve
