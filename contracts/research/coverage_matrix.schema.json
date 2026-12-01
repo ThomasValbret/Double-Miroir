@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://double-miroir.local/contracts/research/coverage_matrix.schema.json",
+  "title": "CoverageMatrix",
+  "type": "object",
+  "required": ["id", "question", "aspects", "cells"],
+  "properties": {
+    "id": { "type": "string", "format": "uuid" },
+    "job_id": { "type": ["string", "null"], "format": "uuid" },
+    "question": { "type": "string" },
+    "aspects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["key", "label"],
+        "properties": {
+          "key": { "type": "string" },
+          "label": { "type": "string" },
+          "required": { "type": "boolean" }
+        }
+      }
+    },
+    "cells": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["aspect_key", "status"],
+        "properties": {
+          "aspect_key": { "type": "string" },
+          "source_id": { "type": ["string", "null"], "format": "uuid" },
+          "span_id": { "type": ["string", "null"], "format": "uuid" },
+          "status": {
+            "type": "string",
+            "enum": ["uncovered", "partial", "covered", "contradicted"]
+          },
+          "note": { "type": "string" }
+        }
+      }
+    }
+  }
+}

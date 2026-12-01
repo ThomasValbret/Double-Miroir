@@ -17,6 +17,9 @@ Tome 1 sketched a Nim modular monolith. Phase 1 implements the same shape in **P
 | `src/app/context/` | `src/double_miroir/app/context/` |
 | `src/app/memory/` | `src/double_miroir/app/memory/` |
 | `src/workers/` (connectors) | `src/double_miroir/app/connectors/` |
+| `src/workers/` (research/multimodal) | `src/double_miroir/workers/` |
+| `src/app/` (research) | `src/double_miroir/app/research/` |
+| `src/app/` (multimodal) | `src/double_miroir/app/multimodal/` |
 | `src/adapters/providers/` | `src/double_miroir/adapters/providers/` |
 | `src/adapters/http/` | `src/double_miroir/adapters/http/` |
 | `src/sandboxd/` | `src/double_miroir/sandboxd/` |
@@ -44,3 +47,6 @@ Tome 1 sketched a Nim modular monolith. Phase 1 implements the same shape in **P
 - Memory writes are controlled: contradictions version / pending-resolve (never silent overwrite); explicit vs inferred preferences stay distinct.
 - Memory search always requires actor==profile ACL filters; project-scoped rows stay isolated.
 - Connectors use minimal OAuth scope stubs (opaque handles), incremental sync cursors, revoke, source ACL propagation, and resync.
+- Deep research diversifies source families, fills a coverage matrix, records contradictions, and stops on coverage / cost / no-progress — policy budgets cannot be raised by the model.
+- Research and multimodal workers persist checkpoints before continuing; resume restores working memory without hidden model state.
+- Multimodal image/ASR/TTS providers are stubs; voice sessions support barge-in interrupt under session policy. All retrieved / generated media content stays labeled untrusted.

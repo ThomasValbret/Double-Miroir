@@ -1,0 +1,330 @@
+"""Deep durable research service — coverage, evidence, contradictions, stop/cost."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+from uuid import UUID
+
+from double_miroir.app.research.contradictions import find_contradictions
+from double_miroir.app.research.cost_controls import QUERY_COST_USD, ResearchCostController
+from double_miroir.app.research.coverage import empty_matrix, mark_covered, match_aspects
+from double_miroir.app.research.sources import diversify_query_plan, search_family
+from double_miroir.app.research.stop_criteria import evaluate_stop
+from double_miroir.app.telemetry.costs import CostTracker
+from double_miroir.app.tools.evidence import EvidenceRegister
+from double_miroir.domain.entities import (
+    CoverageCellStatus,
+    CoverageMatrix,
+    ResearchBudget,
+    ResearchContradiction,
+    StopReason,
+    WorkerKind,
+    WorkerStatus,
+)
+from double_miroir.domain.errors import BudgetExceededError
+from double_miroir.domain.permissions import assert_untrusted_payload
+from double_miroir.workers.base import DurableWorkerStore
+
+
+@dataclass
+class DeepResearchResult:
+    job_id: UUID
+    question: str
+    stop_reason: StopReason
+    coverage: CoverageMatrix
+    contradictions: list[ResearchContradiction] = field(default_factory=list)
+    evidence_ids: list[UUID] = field(default_factory=list)
+    families_used: list[str] = field(default_factory=list)
+    cost: dict[str, Any] = field(default_factory=dict)
+    checkpoints: int = 0
+    untrusted: bool = True
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "untrusted": True,
+            "tool": "research.deep",
+            "job_id": str(self.job_id),
+            "question": self.question,
+            "stop_reason": self.stop_reason.value,
+            "coverage_ratio": self.coverage.coverage_ratio(),
+            "aspects": [
+                {"key": a.key, "label": a.label, "required": a.required}
+                for a in self.coverage.aspects
+            ],
+            "cells": [c.model_dump(mode="json") for c in self.coverage.cells],
+            "contradictions": [c.model_dump(mode="json") for c in self.contradictions],
+            "evidence_ids": [str(i) for i in self.evidence_ids],
+            "families_used": self.families_used,
+            "cost": self.cost,
+            "checkpoints": self.checkpoints,
+        }
+
+
+class DeepResearchService:
+    """Orchestrates diversified search with durable worker checkpoints."""
+
+    def __init__(
+        self,
+        *,
+        evidence: EvidenceRegister | None = None,
+        workers: DurableWorkerStore | None = None,
+        cost_tracker: CostTracker | None = None,
+        budget: ResearchBudget | None = None,
+    ) -> None:
+        self.evidence = evidence or EvidenceRegister()
+        self.workers = workers or DurableWorkerStore()
+        self.costs = cost_tracker or CostTracker()
+        self.default_budget = budget or ResearchBudget()
+        self._results: dict[UUID, DeepResearchResult] = {}
+        self._contradictions: list[ResearchContradiction] = []
+
+    def run(
+        self,
+        question: str,
+        *,
+        run_id: UUID | None = None,
+        profile_id: UUID | None = None,
+        project_id: UUID | None = None,
+        budget: ResearchBudget | None = None,
+        families: list[str] | None = None,
+        job_id: UUID | None = None,
+    ) -> DeepResearchResult:
+        assert_untrusted_payload({"query": question}, source="research.deep")
+        budget = (budget or self.default_budget).model_copy(deep=True)
+        controller = ResearchCostController(budget, cost_tracker=self.costs, run_id=run_id)
+
+        if job_id is not None:
+            job = self.workers.resume(job_id)
+            matrix = CoverageMatrix.model_validate(job.working_memory.get("matrix") or {})
+            if not matrix.aspects:
+                matrix = empty_matrix(question, job_id=job.id)
+            plan_offset = int(job.working_memory.get("plan_offset", 0))
+            evidence_ids = [UUID(x) for x in job.working_memory.get("evidence_ids", [])]
+            families_used = list(job.working_memory.get("families_used", []))
+            claim_rows = list(job.working_memory.get("claim_rows", []))
+            controller.budget.queries_used = int(job.working_memory.get("queries_used", 0))
+            controller.budget.steps_used = job.steps_used
+            controller.budget.cost_usd_used = job.cost_usd_used
+            controller.budget.no_progress_streak = int(
+                job.working_memory.get("no_progress_streak", 0)
+            )
+        else:
+            job = self.workers.create(
+                kind=WorkerKind.RESEARCH,
+                goal=question,
+                run_id=run_id,
+                profile_id=profile_id,
+                project_id=project_id,
+            )
+            job = self.workers.resume(job.id)
+            matrix = empty_matrix(question, job_id=job.id)
+            plan_offset = 0
+            evidence_ids = []
+            families_used = []
+            claim_rows = []
+
+        plan = diversify_query_plan(question, families=families)
+        stop_reason: StopReason | None = None
+        checkpoints = job.checkpoint_seq
+        resumable = False
+
+        while plan_offset < len(plan):
+            stop_reason = evaluate_stop(
+                controller.budget,
+                matrix,
+                new_evidence_count=1,  # evaluated after each step via streak
+            )
+            # Only honor coverage/cost stops here; NO_PROGRESS checked after step.
+            if stop_reason in {
+                StopReason.COVERAGE_MET,
+                StopReason.MAX_COST,
+                StopReason.MAX_QUERIES,
+                StopReason.MAX_STEPS,
+            }:
+                resumable = stop_reason != StopReason.COVERAGE_MET
+                break
+
+            step = plan[plan_offset]
+            plan_offset += 1
+            family = str(step["family"])
+            query = str(step["query"])
+
+            try:
+                controller.authorize_query(estimated_cost=QUERY_COST_USD)
+            except BudgetExceededError as exc:
+                stop_reason = ResearchCostController.stop_from_error(exc)
+                resumable = True
+                # Persist progress; leave job checkpointed so a higher budget can resume.
+                break
+
+            new_hits = 0
+            seen_uris = set(job.working_memory.get("seen_uris", []))
+            for source, span in search_family(
+                family,
+                query,
+                profile_id=profile_id,
+                project_id=project_id,
+            ):
+                if source.uri in seen_uris:
+                    continue
+                entry = self.evidence.record(
+                    source=source,
+                    span=span,
+                    run_id=run_id,
+                    tool_name="research.deep",
+                    claim=f"Deep research hit for '{query}' via {family}",
+                )
+                evidence_ids.append(entry.id)
+                seen_uris.add(source.uri)
+                job.working_memory["seen_uris"] = list(seen_uris)
+                if family not in families_used:
+                    families_used.append(family)
+                new_hits += 1
+
+                for aspect in match_aspects(span.text, matrix.aspects):
+                    matrix = mark_covered(
+                        matrix,
+                        aspect_key=aspect.key,
+                        source_id=source.id,
+                        span_id=span.id,
+                        status=CoverageCellStatus.COVERED,
+                        note=f"query={query}",
+                    )
+                claim_rows.append(
+                    {
+                        "source_id": str(source.id),
+                        "span_id": str(span.id),
+                        "text": span.text,
+                    }
+                )
+
+            controller.record_query(cost_usd=QUERY_COST_USD)
+            controller.record_progress(new_evidence=new_hits)
+
+            # Detect contradictions among collected claims.
+            span_triples = []
+            for row in claim_rows:
+                try:
+                    span = self.evidence.get_span(UUID(row["span_id"]))
+                    span_triples.append((UUID(row["source_id"]), span, row["text"]))
+                except Exception:
+                    continue
+            fresh = find_contradictions(
+                span_triples, job_id=job.id, aspect_key="aspect:overall"
+            )
+            # Keep unique by claim pair text.
+            existing_keys = {
+                (c.claim_a, c.claim_b, str(c.source_id_a), str(c.source_id_b))
+                for c in self._contradictions
+                if c.job_id == job.id
+            }
+            for c in fresh:
+                key = (c.claim_a, c.claim_b, str(c.source_id_a), str(c.source_id_b))
+                if key not in existing_keys:
+                    self._contradictions.append(c)
+                    # Mark contradicted cells when applicable.
+                    matrix = mark_covered(
+                        matrix,
+                        aspect_key=c.aspect_key or "aspect:overall",
+                        source_id=c.source_id_a,
+                        span_id=c.span_id_a,
+                        status=CoverageCellStatus.CONTRADICTED,
+                        note="contradiction detected",
+                    )
+
+            mem = {
+                "matrix": matrix.model_dump(mode="json"),
+                "plan_offset": plan_offset,
+                "evidence_ids": [str(i) for i in evidence_ids],
+                "families_used": families_used,
+                "claim_rows": claim_rows,
+                "queries_used": controller.budget.queries_used,
+                "no_progress_streak": controller.budget.no_progress_streak,
+                "seen_uris": list(job.working_memory.get("seen_uris", [])),
+            }
+            cp = self.workers.checkpoint(
+                job.id,
+                working_memory=mem,
+                cost_usd_used=controller.budget.cost_usd_used,
+                steps_used=controller.budget.steps_used,
+                status=WorkerStatus.CHECKPOINTED,
+            )
+            checkpoints = cp.seq
+            job = self.workers.resume(job.id)
+
+            stop_reason = evaluate_stop(
+                controller.budget,
+                matrix,
+                new_evidence_count=new_hits,
+            )
+            if stop_reason is not None:
+                resumable = stop_reason not in {
+                    StopReason.COVERAGE_MET,
+                    StopReason.COMPLETE,
+                }
+                break
+
+        if stop_reason is None:
+            stop_reason = StopReason.COMPLETE
+            resumable = False
+
+        contradictions = [c for c in self._contradictions if c.job_id == job.id]
+        result = DeepResearchResult(
+            job_id=job.id,
+            question=question,
+            stop_reason=stop_reason,
+            coverage=matrix,
+            contradictions=contradictions,
+            evidence_ids=evidence_ids,
+            families_used=families_used,
+            cost=controller.snapshot(),
+            checkpoints=checkpoints,
+        )
+        final_mem = {
+            "matrix": matrix.model_dump(mode="json"),
+            "plan_offset": plan_offset,
+            "evidence_ids": [str(i) for i in evidence_ids],
+            "families_used": families_used,
+            "claim_rows": claim_rows,
+            "queries_used": controller.budget.queries_used,
+            "no_progress_streak": controller.budget.no_progress_streak,
+            "seen_uris": list(job.working_memory.get("seen_uris", [])),
+            "stop_reason": stop_reason.value,
+        }
+        if resumable:
+            self.workers.checkpoint(
+                job.id,
+                working_memory=final_mem,
+                cost_usd_used=controller.budget.cost_usd_used,
+                steps_used=controller.budget.steps_used,
+                status=WorkerStatus.CHECKPOINTED,
+            )
+        else:
+            self.workers.complete(
+                job.id,
+                result=result.as_dict(),
+                working_memory=final_mem,
+            )
+        self._results[job.id] = result
+        return result
+
+    def status(self, job_id: UUID) -> dict[str, Any]:
+        job = self.workers.get(job_id)
+        result = self._results.get(job_id)
+        payload: dict[str, Any] = {
+            "ok": True,
+            "untrusted": True,
+            "tool": "research.status",
+            "job": job.model_dump(mode="json"),
+            "checkpoints": [
+                c.model_dump(mode="json") for c in self.workers.list_checkpoints(job_id)
+            ],
+        }
+        if result is not None:
+            payload["result"] = result.as_dict()
+        return payload
+
+    def get_result(self, job_id: UUID) -> DeepResearchResult | None:
+        return self._results.get(job_id)

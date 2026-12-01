@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://double-miroir.local/contracts/multimodal/media_artifact.schema.json",
+  "title": "MediaArtifact",
+  "type": "object",
+  "required": ["id", "profile_id", "modality", "untrusted"],
+  "properties": {
+    "id": { "type": "string", "format": "uuid" },
+    "profile_id": { "type": "string", "format": "uuid" },
+    "project_id": { "type": ["string", "null"], "format": "uuid" },
+    "run_id": { "type": ["string", "null"], "format": "uuid" },
+    "modality": {
+      "type": "string",
+      "enum": ["image", "audio", "voice", "other"]
+    },
+    "title": { "type": "string" },
+    "content_ref": { "type": "string" },
+    "content_hash": { "type": "string" },
+    "mime_type": { "type": "string" },
+    "provider": { "type": "string" },
+    "untrusted": { "type": "boolean" },
+    "metadata": { "type": "object" }
+  }
+}
