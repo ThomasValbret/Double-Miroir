@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://double-miroir.dev/schemas/sandbox/environment_recipe.json",
+  "title": "EnvironmentRecipe",
+  "type": "object",
+  "required": ["name", "version", "base"],
+  "properties": {
+    "name": { "type": "string", "minLength": 1 },
+    "version": { "type": "string" },
+    "base": { "type": "string" },
+    "description": { "type": "string" },
+    "packages": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "env": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "network_default": {
+      "type": "string",
+      "enum": ["off", "proxy_allowlist", "on"]
+    },
+    "notes": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "additionalProperties": false
+}

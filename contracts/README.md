@@ -13,3 +13,4 @@ with these documents; regenerate client types from here when the web UI lands.
 - `sources/` — Source, SourceSpan
 - `artifacts/` — Artifact
 - `context/` — ContextAssembly
+- `sandbox/` — EnvironmentRecipe

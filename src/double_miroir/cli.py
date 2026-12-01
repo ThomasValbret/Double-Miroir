@@ -138,6 +138,123 @@ def cmd_demo_read(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_demo_exec(_: argparse.Namespace) -> int:
+    """Phase-4 smoke: sandbox exec, task branch, secrets/tests, approval before push."""
+    from uuid import uuid4
+
+    from double_miroir.app.tools import build_execution_tool_stack
+    from double_miroir.domain.errors import PolicyDeniedError
+
+    stack = build_execution_tool_stack()
+    iso = stack.invoker.invoke(
+        "sandbox.isolation_status",
+        {},
+        idempotency_key="demo-iso",
+    )
+    env = stack.invoker.invoke(
+        "sandbox.env.create",
+        {"recipe": "python-basic"},
+        idempotency_key="demo-env",
+    )
+    code = stack.invoker.invoke(
+        "code.exec",
+        {"source": "print(2 + 2)\n"},
+        idempotency_key="demo-code",
+    )
+    branch = stack.invoker.invoke(
+        "git.branch",
+        {"branch": "cursor/demo-task-9d30"},
+        idempotency_key="demo-branch",
+    )
+    task_id = branch.output["task_id"]
+    stack.invoker.invoke(
+        "git.write",
+        {
+            "task_id": task_id,
+            "path": "hello.py",
+            "content": "def add(a, b):\n    return a + b\n",
+        },
+        idempotency_key="demo-write",
+    )
+    stack.invoker.invoke(
+        "git.write",
+        {
+            "task_id": task_id,
+            "path": "test_smoke.py",
+            "content": "from hello import add\nassert add(2, 2) == 4\nprint('ok')\n",
+        },
+        idempotency_key="demo-write-test",
+    )
+    diff = stack.invoker.invoke(
+        "git.diff",
+        {"task_id": task_id, "summary": "add hello.py helper"},
+        idempotency_key="demo-diff",
+    )
+    secrets = stack.invoker.invoke(
+        "git.secrets_scan",
+        {"task_id": task_id},
+        idempotency_key="demo-secrets",
+    )
+    tests = stack.invoker.invoke(
+        "git.run_tests",
+        {"task_id": task_id},
+        idempotency_key="demo-tests",
+    )
+    commit = stack.invoker.invoke(
+        "git.commit",
+        {"task_id": task_id, "message": "feat: hello helper"},
+        idempotency_key="demo-commit",
+    )
+    run_id = uuid4()
+    # Push toward protected main without approval must fail.
+    denied = False
+    try:
+        stack.invoker.invoke(
+            "git.push",
+            {"task_id": task_id, "target_branch": "main"},
+            idempotency_key="demo-push-denied",
+        )
+    except PolicyDeniedError:
+        denied = True
+    approval = stack.invoker.invoke(
+        "git.request_push_approval",
+        {"task_id": task_id, "run_id": str(run_id), "target_branch": "main"},
+        idempotency_key="demo-approval-req",
+    )
+    stack.invoker.invoke(
+        "git.decide_approval",
+        {"approval_id": approval.output["approval_id"], "approved": True},
+        idempotency_key="demo-approval-ok",
+    )
+    pushed = stack.invoker.invoke(
+        "git.push",
+        {
+            "task_id": task_id,
+            "target_branch": "main",
+            "approval_id": approval.output["approval_id"],
+        },
+        idempotency_key="demo-push-ok",
+    )
+    # Task-branch push (non-protected) needs no Approval.
+    task_push = stack.invoker.invoke(
+        "git.push",
+        {"task_id": task_id},
+        idempotency_key="demo-push-task",
+    )
+    stack.git.close()
+    print(f"isolation={iso.output.get('backend')} microvm={iso.output.get('microvm_available')}")
+    print(f"env={env.output['environment']['image_ref']}")
+    print(f"code_ok={code.output.get('ok')} stdout={code.output.get('stdout', '').strip()!r}")
+    print(f"branch={branch.output.get('branch')} hooks_auto={branch.output['hooks']['auto_execute_hooks']}")
+    print(f"diff_files={diff.output['review']['files_changed']}")
+    print(f"secrets_clean={secrets.output.get('clean')} tests_passed={tests.output.get('tests_passed')}")
+    print(f"commit={commit.output['commit']['id']} hooks_skipped={commit.output['hooks']['action']}")
+    print(f"push_denied_without_approval={denied}")
+    print(f"push_protected_ok={pushed.output.get('ok')} simulated={pushed.output.get('simulated_remote')}")
+    print(f"push_task_ok={task_push.output.get('ok')}")
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -186,6 +303,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Phase-3 read tools, artefacts, and context builder smoke path",
     )
     p_read.set_defaults(func=cmd_demo_read)
+
+    p_exec = sub.add_parser(
+        "demo-exec",
+        help="Phase-4 sandbox execution, Git review, and push approval smoke path",
+    )
+    p_exec.set_defaults(func=cmd_demo_exec)
 
     p_serve = sub.add_parser("serve", help="Start the HTTP + SSE API")
     p_serve.add_argument("--host", default="127.0.0.1")

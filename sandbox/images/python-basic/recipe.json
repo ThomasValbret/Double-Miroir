@@ -1,0 +1,16 @@
+{
+  "name": "python-basic",
+  "version": "0.4.0",
+  "base": "python:3.12-slim",
+  "description": "Minimal Python 3.12 recipe for sandboxed execution.",
+  "packages": ["pytest==8.3.3"],
+  "env": {
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "PYTHONNOUSERSITE": "1"
+  },
+  "network_default": "off",
+  "notes": [
+    "Pinned for reproducibility; dependency installs must run inside the sandbox only.",
+    "Network is off by default; enable only via policy + allowlist proxy later."
+  ]
+}

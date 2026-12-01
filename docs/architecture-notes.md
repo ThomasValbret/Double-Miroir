@@ -17,6 +17,8 @@ Tome 1 sketched a Nim modular monolith. Phase 1 implements the same shape in **P
 | `src/app/context/` | `src/double_miroir/app/context/` |
 | `src/adapters/providers/` | `src/double_miroir/adapters/providers/` |
 | `src/adapters/http/` | `src/double_miroir/adapters/http/` |
+| `src/sandboxd/` | `src/double_miroir/sandboxd/` |
+| `sandbox/images/` | `sandbox/images/` |
 | `db/migrations/` | `db/migrations/` |
 | `evals/` | `evals/` |
 
@@ -34,3 +36,6 @@ Tome 1 sketched a Nim modular monolith. Phase 1 implements the same shape in **P
 - Tool observations and evidence sources stay `untrusted=True`; citations require a retrieved `SourceSpan`.
 - Context builder applies ACL, per-bucket token budgets, provenance, and an assembly hash.
 - Artifacts are versioned outside the message thread (object-store content refs).
+- Sandbox network is off by default; execution tools declare `EffectClass` and go through policy + receipts.
+- Git: dedicated `cursor/` task branch, hooks never auto-executed, secret scan + tests before commit, Approval required before push toward protected branches.
+- Repo instruction files are untrusted guidance and cannot elevate permissions.
