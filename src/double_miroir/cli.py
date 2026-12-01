@@ -255,6 +255,102 @@ def cmd_demo_exec(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_demo_memory(_: argparse.Namespace) -> int:
+    """Phase-5 smoke: memory taxonomy/ACL + connector sync/revoke + context."""
+    from uuid import uuid4
+
+    from double_miroir.app.connectors import ConnectorService
+    from double_miroir.app.context import ContextBuilder
+    from double_miroir.app.memory import MemoryService
+    from double_miroir.domain.entities import (
+        ConnectorKind,
+        MemoryKind,
+        PreferenceOrigin,
+        Profile,
+        Project,
+    )
+    from double_miroir.domain.errors import IsolationError
+
+    mem = MemoryService()
+    alice, bob = uuid4(), uuid4()
+    project = uuid4()
+    mem.write(
+        actor=alice,
+        profile_id=alice,
+        kind=MemoryKind.SEMANTIC,
+        content="Prefer French answers",
+        preference_origin=PreferenceOrigin.EXPLICIT,
+        subject_key="pref:lang",
+    )
+    contradicted = mem.write(
+        actor=alice,
+        profile_id=alice,
+        kind=MemoryKind.SEMANTIC,
+        content="Prefer English answers",
+        preference_origin=PreferenceOrigin.EXPLICIT,
+        subject_key="pref:lang",
+    )
+    winner = mem.resolve_contradiction(
+        actor=alice, winner_id=contradicted.item.id
+    )
+    mem.write(
+        actor=alice,
+        profile_id=alice,
+        kind=MemoryKind.PROJECT,
+        content="Project uses hexagonal layout",
+        project_id=project,
+        subject_key="proj:arch",
+    )
+    leak_blocked = False
+    try:
+        mem.search(actor=bob, profile_id=alice, query="French")
+    except IsolationError:
+        leak_blocked = True
+
+    evidence_shared = None
+    connectors = ConnectorService()
+    c = connectors.connect(
+        actor=alice,
+        profile_id=alice,
+        provider_name="calendar-stub",
+        kind=ConnectorKind.CALENDAR,
+        project_id=project,
+    )
+    oauth_stub = c.oauth_handle.startswith("oauth-stub:")
+    scopes = list(c.scopes)
+    connectors.seed_remote_items(
+        c.id,
+        [{"title": "Standup", "text": "Daily standup at 10:00"}],
+        actor=alice,
+    )
+    sync = connectors.sync_incremental(c.id, actor=alice)
+    propagated = connectors.propagate_source_acl(
+        c.id, actor=alice, source_acl={"team": "core"}
+    )
+    deleted = connectors.delete_synced_data(c.id, actor=alice)
+    revoked = connectors.revoke(c.id, actor=alice)
+    evidence_shared = connectors.evidence
+
+    profile = Profile(id=alice, account_id=uuid4(), display_name="Alice")
+    proj = Project(id=project, owner_profile_id=alice, name="Demo")
+    assembly = ContextBuilder(memory=mem, evidence=evidence_shared).build(
+        profile=profile,
+        project=proj,
+    )
+    exported = mem.export(actor=alice, profile_id=alice, project_id=project)
+    print(f"contradiction_pending={contradicted.pending_resolution} winner_v={winner.version}")
+    print(f"cross_profile_blocked={leak_blocked}")
+    print(f"connector_scopes={scopes} oauth_stub={oauth_stub}")
+    print(f"sync_items={sync.items_fetched} acl_propagated={len(propagated)} deleted={deleted}")
+    print(f"revoked={revoked.status.value} handle_cleared={revoked.oauth_handle == ''}")
+    print(f"export_rows={len(exported)} assembly_hash={assembly.assembly_hash}")
+    print(
+        f"memory_blocks="
+        f"{sum(1 for b in assembly.blocks if b.bucket.value == 'memory')}"
+    )
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -309,6 +405,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Phase-4 sandbox execution, Git review, and push approval smoke path",
     )
     p_exec.set_defaults(func=cmd_demo_exec)
+
+    p_memory = sub.add_parser(
+        "demo-memory",
+        help="Phase-5 memory taxonomy/ACL and connector sync/revoke smoke path",
+    )
+    p_memory.set_defaults(func=cmd_demo_memory)
 
     p_serve = sub.add_parser("serve", help="Start the HTTP + SSE API")
     p_serve.add_argument("--host", default="127.0.0.1")

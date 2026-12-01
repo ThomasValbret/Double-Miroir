@@ -2,7 +2,7 @@
 
 Durable **agentic execution** platform (Python modular monolith).
 
-Phase 4: sandbox execution, reproducible recipes, Git task branches with review / secret scan / tests / approval before protected push.
+Phase 5: advanced memory taxonomy (write / contradiction / expire / forget / export) with real profile/project ACL isolation, plus connector OAuth stubs (incremental sync, revoke, ACL propagation, resync) wired into the context builder.
 
 ## Quick start
 
@@ -15,6 +15,7 @@ dm demo-run
 dm demo-chat
 dm demo-read
 dm demo-exec
+dm demo-memory
 pytest
 ```
 
@@ -41,11 +42,13 @@ dm migrate
 
 ## Layout
 
-- `contracts/` — JSON Schema (events, tools, API, providers, sources, artefacts, context, sandbox)
+- `contracts/` — JSON Schema (events, tools, API, providers, sources, artefacts, context, sandbox, memory, connectors)
 - `src/double_miroir/domain/` — entities + ReAct FSM (no provider imports)
 - `src/double_miroir/app/run/` — orchestrator, journal, checkpoints
 - `src/double_miroir/app/prompt/` — versioned instruction compiler
-- `src/double_miroir/app/context/` — ACL + token budgets + assembly hash
+- `src/double_miroir/app/context/` — ACL + token budgets + assembly hash (+ memory bucket)
+- `src/double_miroir/app/memory/` — controlled write, contradiction, search, expiration, isolation
+- `src/double_miroir/app/connectors/` — OAuth stubs, sync, revoke, ACL propagation
 - `src/double_miroir/app/artifacts/` — versioned canvas / documents
 - `src/double_miroir/app/conversation/` — vertical slice service
 - `src/double_miroir/app/tools/` — registry, policy, receipts, read + execution tools
@@ -55,7 +58,7 @@ dm migrate
 - `src/double_miroir/adapters/http/` — Starlette API + SSE
 - `src/double_miroir/adapters/persistence/` — workspace isolation + PG + stubs
 - `sandbox/images/` — reproducible environment recipes
-- `db/migrations/` — schema for runs, messages, sources, artefacts, environments
+- `db/migrations/` — schema for runs, messages, sources, artefacts, environments, memory, connectors
 - `evals/` — reference + adversarial cases
 
 ## Status
@@ -72,12 +75,15 @@ dm migrate
 | Cited search + evidence register | Real (local corpus; deep research later) |
 | File detect / parse | Real for text/md/json/html; PDF/image OCR **stub** |
 | Versioned artefacts / canvas | Real (in-memory + object-store stub refs) |
-| Context builder (ACL, budgets, hash) | Real |
+| Context builder (ACL, budgets, hash) | Real (+ memory bucket) |
 | Sandbox supervisor + code.exec | Real (reinforced subprocess; microVM driver **stub**/unavailable in CI) |
 | Environment recipes | Real (`sandbox/images` + builtin catalog) |
 | Git task branch / diff / secrets / tests / commit | Real (ephemeral worktree; remote push **simulated**) |
 | Approval before protected push | Real |
 | Repo hooks auto-run | Never (explicitly skipped) |
+| Memory taxonomy / contradiction / expire / forget / export | Real (in-memory service; PG migration anchors) |
+| Memory ACL anti-leak filters | Real |
+| Connectors OAuth | **Stub** handles + minimal scopes (no live IdP) |
+| Connector incremental sync / revoke / ACL / resync | Real against stub remote queue |
 | Object / vector stores / costs | Stubs |
-| Memory avancée / connecteurs | Not started (phase 5) |
 | UI | Not started |

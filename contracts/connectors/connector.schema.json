@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://double-miroir.dev/contracts/connectors/connector.schema.json",
+  "title": "Connector",
+  "type": "object",
+  "required": ["id", "profile_id", "provider_name", "scopes", "status"],
+  "properties": {
+    "id": { "type": "string", "format": "uuid" },
+    "profile_id": { "type": "string", "format": "uuid" },
+    "project_id": { "type": ["string", "null"], "format": "uuid" },
+    "kind": {
+      "type": "string",
+      "enum": ["calendar", "mail", "drive", "chat", "other"]
+    },
+    "provider_name": { "type": "string" },
+    "scopes": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "status": {
+      "type": "string",
+      "enum": ["connected", "revoked", "error"]
+    },
+    "oauth_handle": { "type": "string" },
+    "sync_cursor": { "type": "string" },
+    "source_acl": { "type": "object" }
+  },
+  "additionalProperties": true
+}
