@@ -17,6 +17,14 @@ Short security notes aligned with Architecture Tome 1. Not a full threat model.
 3. **Budget escape** — only the orchestrator advances state; budgets are enforced outside the model.
 4. **Sycophancy / false premises** — adversarial eval cases must reward disagreement with confident false claims.
 
-## Out of scope for this milestone
+## Phase 4 sandbox / Git notes
 
-Sandbox escape, full KMS, OAuth connector ACL propagation, and production observability redaction — deferred to later phases.
+- Prefer microVM isolation for hostile code; CI falls back to reinforced subprocess and **documents** that it is not a hard multi-tenant boundary (`sandbox/images/README.md`, `sandbox.isolation_status`).
+- No Docker socket is mounted into the guest; host env secrets are scrubbed from the sandbox environment.
+- Repository hooks are never auto-executed (`core.hooksPath=/dev/null` + `--no-verify` when a real git binary is used).
+- Push toward `main` / other protected branches requires an approved `Approval` receipt; task-branch pushes are still `WRITE_EXTERNAL` with idempotent receipts.
+- Remote push is simulated in this milestone (no live remotes from the agent harness).
+
+## Still deferred
+
+Full KMS, OAuth connector ACL propagation, production observability redaction, and a production microVM driver — later phases.

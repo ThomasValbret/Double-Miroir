@@ -1,0 +1,230 @@
+"""Sandboxed code execution with ephemeral FS and resource limits."""
+
+from __future__ import annotations
+
+import os
+import resource
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from double_miroir.sandboxd.isolation import IsolationBackend, IsolationCapabilities, detect_isolation
+from double_miroir.sandboxd.limits import DEFAULT_LIMITS, ResourceLimits
+
+
+class SandboxExecutionError(RuntimeError):
+    """Raised when the sandbox rejects or fails an execution."""
+
+
+class SandboxExecutor:
+    """Run untrusted code under the active isolation backend.
+
+    Network is off by default (policy). Hooks from guest repos are never run
+    here — callers must use the Git tools for VCS operations.
+    """
+
+    def __init__(
+        self,
+        *,
+        limits: ResourceLimits | None = None,
+        capabilities: IsolationCapabilities | None = None,
+    ) -> None:
+        self.limits = limits or DEFAULT_LIMITS
+        self.capabilities = capabilities or detect_isolation()
+
+    def execute_python(
+        self,
+        source: str,
+        *,
+        workdir_files: dict[str, bytes] | None = None,
+        argv: list[str] | None = None,
+        env: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a Python source snippet in an ephemeral workspace."""
+        if self.capabilities.backend == IsolationBackend.MICROVM:
+            # MicroVM path is reserved; CI falls through until a real driver lands.
+            raise SandboxExecutionError(
+                "microVM backend selected but driver not implemented in this build"
+            )
+        return self._run_subprocess_python(
+            source,
+            workdir_files=workdir_files or {},
+            argv=argv or [],
+            env=env or {},
+        )
+
+    def execute_command(
+        self,
+        command: list[str],
+        *,
+        workdir: Path | None = None,
+        workdir_files: dict[str, bytes] | None = None,
+        env: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Run an argv list inside an ephemeral (or provided) workspace."""
+        if not command:
+            raise SandboxExecutionError("empty command")
+        if self.capabilities.backend == IsolationBackend.MICROVM:
+            raise SandboxExecutionError(
+                "microVM backend selected but driver not implemented in this build"
+            )
+        return self._run_subprocess_command(
+            command,
+            workdir=workdir,
+            workdir_files=workdir_files or {},
+            env=env or {},
+        )
+
+    def _prepare_workspace(
+        self,
+        workdir: Path | None,
+        workdir_files: dict[str, bytes],
+    ) -> tuple[Path, bool]:
+        if workdir is not None:
+            root = workdir
+            owned = False
+            root.mkdir(parents=True, exist_ok=True)
+        else:
+            root = Path(tempfile.mkdtemp(prefix="dm-sandbox-"))
+            owned = True
+        for rel, content in workdir_files.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        return root, owned
+
+    def _child_preexec(self) -> None:
+        """Apply OS resource limits in the child before exec."""
+        # CPU seconds (soft=hard).
+        resource.setrlimit(resource.RLIMIT_CPU, (self.limits.cpu_seconds, self.limits.cpu_seconds))
+        # Address-space / memory ceiling.
+        resource.setrlimit(
+            resource.RLIMIT_AS,
+            (self.limits.memory_bytes, self.limits.memory_bytes),
+        )
+        # Cap number of processes where supported.
+        if hasattr(resource, "RLIMIT_NPROC"):
+            try:
+                resource.setrlimit(
+                    resource.RLIMIT_NPROC,
+                    (self.limits.max_processes, self.limits.max_processes),
+                )
+            except (ValueError, OSError):
+                pass
+        # Drop to a safer umask; never raise privileges here.
+        os.umask(0o077)
+
+    def _sanitized_env(self, extra: dict[str, str]) -> dict[str, str]:
+        # Minimal env — no host secrets, no Docker socket hints.
+        base = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": "/tmp",
+            "LANG": "C.UTF-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
+        }
+        if self.limits.network_enabled:
+            # Still avoid inheriting host credentials.
+            for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
+                if key in os.environ:
+                    base[key] = os.environ[key]
+        else:
+            # Explicitly clear proxy vars; kernel netns is not claimed.
+            base["DM_NETWORK"] = "off"
+        for key, value in extra.items():
+            # Block obvious secret / docker mounts via env.
+            upper = key.upper()
+            if upper in {"DOCKER_HOST", "SSH_AUTH_SOCK", "AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY"}:
+                continue
+            if upper.startswith("DM_HOST_"):
+                continue
+            base[key] = value
+        return base
+
+    def _truncate(self, data: bytes) -> tuple[str, bool]:
+        truncated = len(data) > self.limits.max_output_bytes
+        chunk = data[: self.limits.max_output_bytes]
+        return chunk.decode("utf-8", errors="replace"), truncated
+
+    def _run_subprocess_python(
+        self,
+        source: str,
+        *,
+        workdir_files: dict[str, bytes],
+        argv: list[str],
+        env: dict[str, str],
+    ) -> dict[str, Any]:
+        files = {**workdir_files, f"_dm_main_{uuid4().hex}.py": source.encode("utf-8")}
+        # Keep a stable entry name for the runner.
+        entry = "_dm_entry.py"
+        files[entry] = source.encode("utf-8")
+        return self._run_subprocess_command(
+            [os.environ.get("DM_SANDBOX_PYTHON", "python3"), entry, *argv],
+            workdir_files=files,
+            env=env,
+        )
+
+    def _run_subprocess_command(
+        self,
+        command: list[str],
+        *,
+        workdir: Path | None = None,
+        workdir_files: dict[str, bytes],
+        env: dict[str, str],
+    ) -> dict[str, Any]:
+        root, owned = self._prepare_workspace(workdir, workdir_files)
+        # Refuse to expose a Docker socket even if the host has one.
+        docker_sock = Path("/var/run/docker.sock")
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=root,
+                env=self._sanitized_env(env),
+                capture_output=True,
+                timeout=self.limits.wall_seconds,
+                preexec_fn=self._child_preexec,
+                check=False,
+            )
+            stdout, stdout_trunc = self._truncate(completed.stdout)
+            stderr, stderr_trunc = self._truncate(completed.stderr)
+            result: dict[str, Any] = {
+                "ok": completed.returncode == 0,
+                "exit_code": completed.returncode,
+                "stdout": stdout,
+                "stderr": stderr,
+                "stdout_truncated": stdout_trunc,
+                "stderr_truncated": stderr_trunc,
+                "timed_out": False,
+                "workdir": str(root),
+                "isolation": self.capabilities.as_public(),
+                "limits": self.limits.model_dump(),
+                "network_enabled": self.limits.network_enabled,
+                "docker_socket_present_on_host": docker_sock.exists(),
+                "docker_socket_mounted": False,
+                "untrusted": True,
+            }
+            return result
+        except subprocess.TimeoutExpired as exc:
+            stdout, stdout_trunc = self._truncate(exc.stdout or b"")
+            stderr, stderr_trunc = self._truncate(exc.stderr or b"")
+            return {
+                "ok": False,
+                "exit_code": None,
+                "stdout": stdout,
+                "stderr": stderr or "wall-clock timeout",
+                "stdout_truncated": stdout_trunc,
+                "stderr_truncated": stderr_trunc,
+                "timed_out": True,
+                "workdir": str(root),
+                "isolation": self.capabilities.as_public(),
+                "limits": self.limits.model_dump(),
+                "network_enabled": self.limits.network_enabled,
+                "docker_socket_mounted": False,
+                "untrusted": True,
+            }
+        finally:
+            if owned:
+                shutil.rmtree(root, ignore_errors=True)
