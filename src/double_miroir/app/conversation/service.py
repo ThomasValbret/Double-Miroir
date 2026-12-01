@@ -74,20 +74,45 @@ class ConversationService:
         context_builder: ContextBuilder | None = None,
         tools: ReadToolStack | None = None,
         inference: ChatInferenceConfig | None = None,
+        embeddings: Any | None = None,
+        classifiers: Any | None = None,
+        attachments: Any | None = None,
+        auth: Any | None = None,
     ) -> None:
         self.workspace = workspace or WorkspaceStore()
         self.orchestrator = orchestrator or RunOrchestrator()
         self.gateway = gateway or ProviderGateway()
         self.compiler = compiler or PromptCompiler()
-        self.memory = memory or MemoryService()
+        if embeddings is None:
+            from double_miroir.app.embeddings import EmbeddingService
+
+            embeddings = EmbeddingService(self.gateway)
+        self.embeddings = embeddings
+        self.memory = memory or MemoryService(embeddings=self.embeddings)
         self.context_builder = context_builder or ContextBuilder(memory=self.memory)
         self.tools = tools or build_read_tool_stack()
         self.inference = inference or config_from_env()
+        if classifiers is None:
+            from double_miroir.app.classifiers import ClassifierService
+
+            classifiers = ClassifierService(self.gateway)
+        self.classifiers = classifiers
+        if attachments is None:
+            from double_miroir.app.attachments import AttachmentService
+
+            attachments = AttachmentService()
+        self.attachments = attachments
+        if auth is None:
+            from double_miroir.app.auth import AuthService
+
+            auth = AuthService()
+        self.auth = auth
         self._ensure_memory_recall_tool()
         self._packages: dict[UUID, PromptPackage] = {}
         self._stream_buffers: dict[UUID, str] = {}
         self._token_stream_done: set[UUID] = set()
         self._postprocess: dict[UUID, dict[str, Any]] = {}
+
 
     def _ensure_memory_recall_tool(self) -> None:
         """Expose memory.recall on the shared typed registry (phase-5 backed)."""
@@ -458,6 +483,8 @@ class ConversationService:
             project_id=run.project_id,
             query=str(working.get("rewritten_query") or run.goal),
             limit=12,
+            hybrid=True,
+            embedding_provider=self.inference.aux_provider or None,
         )
         memory_lines = [m.content for m in memory_rows]
         memory_header = format_memory_header(memory_lines)

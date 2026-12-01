@@ -252,7 +252,7 @@ def from_env() -> GeminiProvider | None:
     ).strip()
     if not api_key:
         return None
-    model = (os.environ.get("GEMINI_MODEL") or "gemini-2.0-flash").strip()
+    model = (os.environ.get("GEMINI_MODEL") or "gemini-3.8-flash").strip()
     base_url = (
         os.environ.get("GEMINI_BASE_URL")
         or "https://generativelanguage.googleapis.com/v1beta"

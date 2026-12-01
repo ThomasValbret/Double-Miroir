@@ -26,3 +26,14 @@ jobs:
           dm demo-memory
           dm demo-research
           dm demo-ops
+          dm seed-admin --email ci@localhost --password 'ci-password-ok'
+      - name: Gemini smoke (optional)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -n "${GEMINI_API_KEY:-}" ]; then
+            dm smoke-gemini
+          else
+            echo "GEMINI_API_KEY not set in CI secrets — skip live smoke"
+          fi
+

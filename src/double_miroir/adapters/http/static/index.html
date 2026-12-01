@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Double-Miroir</title>
+  <link rel="stylesheet" href="/assets/app.css" />
+  <script src="https://cdn.jsdelivr.net/npm/jsencrypt@3.3.2/bin/jsencrypt.min.js"></script>
+</head>
+<body>
+  <div id="app">
+    <section id="view-login" class="panel hero">
+      <div class="brand">Double-Miroir</div>
+      <p class="lede">Connexion chiffrée — le mot de passe ne part jamais en clair.</p>
+      <form id="login-form" class="stack">
+        <label>Email <input name="email" type="email" required value="admin@localhost" /></label>
+        <label>Mot de passe <input name="password" type="password" required /></label>
+        <div class="row">
+          <button type="submit">Connexion</button>
+          <button type="button" id="btn-register">Créer un compte</button>
+        </div>
+        <p id="login-error" class="error" hidden></p>
+      </form>
+    </section>
+
+    <section id="view-app" hidden>
+      <header class="top">
+        <div class="brand-sm">Double-Miroir</div>
+        <nav>
+          <button data-tab="overview" class="active">Overview</button>
+          <button data-tab="settings">Réglages</button>
+          <button data-tab="providers">Providers</button>
+          <button data-tab="library">Bibliothèque</button>
+        </nav>
+        <button id="btn-logout" class="ghost">Déconnexion</button>
+      </header>
+
+      <main>
+        <section data-panel="overview" class="panel">
+          <h1>Chat</h1>
+          <div id="chat-log" class="chat-log"></div>
+          <form id="chat-form" class="row">
+            <input id="chat-input" placeholder="Message…" autocomplete="off" />
+            <select id="chat-provider"></select>
+            <button type="submit">Envoyer</button>
+          </form>
+        </section>
+
+        <section data-panel="settings" class="panel" hidden>
+          <h1>Réglages</h1>
+          <form id="password-form" class="stack">
+            <h2>Changer le mot de passe</h2>
+            <label>Actuel <input name="current" type="password" required /></label>
+            <label>Nouveau <input name="next" type="password" required minlength="8" /></label>
+            <button type="submit">Mettre à jour</button>
+          </form>
+          <form id="account-form" class="stack">
+            <h2>Créer un compte</h2>
+            <label>Email <input name="email" type="email" required /></label>
+            <label>Nom <input name="display_name" required /></label>
+            <label>Mot de passe <input name="password" type="password" required minlength="8" /></label>
+            <button type="submit">Créer</button>
+          </form>
+          <form id="prompts-form" class="stack">
+            <h2>Prompts profil</h2>
+            <textarea name="profile_instructions" rows="6"></textarea>
+            <button type="submit">Enregistrer</button>
+          </form>
+        </section>
+
+        <section data-panel="providers" class="panel" hidden>
+          <h1>Providers / API</h1>
+          <div id="providers-list" class="cards"></div>
+        </section>
+
+        <section data-panel="library" class="panel" hidden>
+          <h1>Bibliothèque</h1>
+          <p class="hint">Fichiers stockés sur le serveur, parsés de façon déterministe avant tout LLM.</p>
+          <form id="upload-form" class="row">
+            <input type="file" name="file" required />
+            <button type="submit">Verser</button>
+          </form>
+          <ul id="library-list" class="list"></ul>
+        </section>
+      </main>
+    </section>
+  </div>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

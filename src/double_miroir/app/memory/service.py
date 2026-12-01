@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Sequence
-from uuid import UUID
+from uuid import UUID  # EmbeddingService injected optionally for hybrid search
 
 from double_miroir.domain.entities import (
     MemoryItem,
@@ -38,8 +38,10 @@ class MemoryWriteResult:
 class MemoryService:
     """Process-local memory store with real profile/project isolation."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, embeddings: Any | None = None) -> None:
         self._items: dict[UUID, MemoryItem] = {}
+        self._embeddings = embeddings  # EmbeddingService | None (lazy typed)
+
 
     # --- write path ----------------------------------------------------------
 
@@ -155,8 +157,10 @@ class MemoryService:
         include_inferred: bool = True,
         include_history: bool = False,
         limit: int = 20,
+        hybrid: bool = True,
+        embedding_provider: str | None = None,
     ) -> list[MemoryItem]:
-        """Hybrid-ish text search with mandatory ACL filters (anti-leak)."""
+        """Hybrid retrieval (lexical + embeddings) with mandatory ACL filters."""
         # ACL obligatory: actor must match the profile being searched.
         if actor != profile_id:
             raise IsolationError("Memory search ACL: actor must equal profile_id")
@@ -164,7 +168,7 @@ class MemoryService:
         now = _utcnow()
         q = query.strip().lower()
         kind_set = set(kinds) if kinds else None
-        out: list[MemoryItem] = []
+        candidates: list[MemoryItem] = []
         for item in self._items.values():
             if item.purged:
                 continue
@@ -208,12 +212,59 @@ class MemoryService:
                 and item.preference_origin == PreferenceOrigin.INFERRED
             ):
                 continue
-            if q and q not in item.content.lower() and q not in item.subject_key.lower():
-                continue
-            out.append(item)
+            candidates.append(item)
 
-        out.sort(key=lambda m: m.created_at, reverse=True)
-        return out[: max(0, limit)]
+        if not q:
+            candidates.sort(key=lambda m: m.created_at, reverse=True)
+            return candidates[: max(0, limit)]
+
+        # Lexical hits
+        lexical = [
+            m
+            for m in candidates
+            if q in m.content.lower() or q in m.subject_key.lower()
+        ]
+        if not hybrid or self._embeddings is None:
+            lexical.sort(key=lambda m: m.created_at, reverse=True)
+            return lexical[: max(0, limit)]
+
+        # Embedding / vector hits (tenant = profile)
+        try:
+            for m in candidates:
+                self._embeddings.upsert_memory_vector(
+                    memory_id=m.id,
+                    text=m.content,
+                    tenant_id=str(profile_id),
+                    provider=embedding_provider,
+                    metadata={"subject_key": m.subject_key},
+                )
+            vector_hits = self._embeddings.search(
+                query,
+                tenant_id=str(profile_id),
+                provider=embedding_provider,
+                limit=max(limit, 8),
+            )
+        except Exception:
+            vector_hits = []
+
+        by_id = {m.id: m for m in candidates}
+        ranked: list[tuple[float, MemoryItem]] = []
+        seen: set[UUID] = set()
+        for m in lexical:
+            ranked.append((1.0, m))
+            seen.add(m.id)
+        for hit in vector_hits:
+            try:
+                mid = UUID(str(hit["id"]))
+            except ValueError:
+                continue
+            if mid in seen or mid not in by_id:
+                continue
+            ranked.append((float(hit.get("score") or 0.0), by_id[mid]))
+            seen.add(mid)
+        ranked.sort(key=lambda x: x[0], reverse=True)
+        return [m for _, m in ranked[: max(0, limit)]]
+
 
     def get(self, memory_id: UUID, *, actor: UUID) -> MemoryItem:
         return self._require(memory_id, actor=actor)

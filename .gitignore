@@ -29,6 +29,10 @@ htmlcov/
 *.db
 data/
 tmp/
+.dm-data/
+web/node_modules/
+web/dist/
+
 
 # Legacy Nim artifacts (repo was initially empty/Nim-oriented)
 nimcache/

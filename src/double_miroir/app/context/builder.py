@@ -63,7 +63,11 @@ class ContextBuilder:
         run_id: UUID | None = None,
         instructions_extra: str = "",
         memory_query: str = "",
+        attachment_refs: Sequence[dict] = (),
     ) -> ContextAssembly:
+        """Assemble context. Frontier §3.3 order is applied by ConversationService
+        when building provider messages; this method selects/budget-cuts blocks.
+        """
         log: list[str] = []
         blocks: list[ContextBlock] = []
         used: dict[str, int] = {b.value: 0 for b in ContextBucket}
@@ -164,9 +168,30 @@ class ContextBuilder:
                     span_id=span.id,
                 )
             )
+        # Attachment references (untrusted) — deterministic parse only, pre-LLM.
+        for ref in attachment_refs:
+            content = (
+                f"[UNTRUSTED ATTACHMENT] {ref.get('filename')} ({ref.get('format')})\n"
+                f"hash={ref.get('content_hash')}\n"
+                f"{ref.get('warning', 'UNTRUSTED')}\n"
+                f"{ref.get('text') or ''}"
+            )
+            evidence_blocks.append(
+                ContextBlock(
+                    bucket=ContextBucket.EVIDENCE,
+                    content=content,
+                    token_estimate=estimate_tokens(content),
+                    provenance={
+                        "attachment_id": ref.get("attachment_id"),
+                        "content_hash": ref.get("content_hash"),
+                        "format": ref.get("format"),
+                    },
+                    untrusted=True,
+                )
+            )
         blocks.extend(self._fit_bucket(ContextBucket.EVIDENCE, evidence_blocks, used, log))
 
-        # 4) Memory — ACL via MemoryService.search (mandatory profile filter)
+        # 4) Memory — ACL via MemoryService.search (mandatory profile filter; hybrid)
         if memories is not None:
             mem_rows = list(memories)
         else:
