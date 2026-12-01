@@ -298,7 +298,226 @@ class SourceKind(StrEnum):
     FILE = "file"
     CORPUS = "corpus"
     ARTIFACT = "artifact"
+    CONNECTOR = "connector"
     OTHER = "other"
+
+
+class WorkerKind(StrEnum):
+    RESEARCH = "research"
+    MULTIMODAL = "multimodal"
+    OCR = "ocr"
+    OTHER = "other"
+
+
+class WorkerStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    CHECKPOINTED = "checkpointed"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    BUDGET_EXCEEDED = "budget_exceeded"
+
+
+class WorkerJob(BaseModel):
+    """Durable worker job — resumes from last checkpoint, never hidden model state."""
+
+    id: UUID = Field(default_factory=uuid4)
+    kind: WorkerKind
+    run_id: UUID | None = None
+    profile_id: UUID | None = None
+    project_id: UUID | None = None
+    status: WorkerStatus = WorkerStatus.PENDING
+    goal: str = ""
+    checkpoint_id: str | None = None
+    checkpoint_seq: int = 0
+    working_memory: dict[str, Any] = Field(default_factory=dict)
+    cost_usd_used: float = 0.0
+    steps_used: int = 0
+    result: dict[str, Any] = Field(default_factory=dict)
+    error: str = ""
+    created_at: datetime = Field(default_factory=_utcnow)
+    updated_at: datetime = Field(default_factory=_utcnow)
+
+
+class WorkerCheckpoint(BaseModel):
+    """Portable worker checkpoint (objective + validated progress only)."""
+
+    id: str = Field(default_factory=lambda: str(uuid4()))
+    job_id: UUID
+    seq: int
+    status: WorkerStatus
+    working_memory: dict[str, Any] = Field(default_factory=dict)
+    cost_usd_used: float = 0.0
+    steps_used: int = 0
+    created_at: datetime = Field(default_factory=_utcnow)
+
+
+class CoverageCellStatus(StrEnum):
+    UNCOVERED = "uncovered"
+    PARTIAL = "partial"
+    COVERED = "covered"
+    CONTRADICTED = "contradicted"
+
+
+class CoverageAspect(BaseModel):
+    """One facet of the research question that must be covered by evidence."""
+
+    id: UUID = Field(default_factory=uuid4)
+    key: str
+    label: str
+    required: bool = True
+
+
+class CoverageCell(BaseModel):
+    aspect_key: str
+    source_id: UUID | None = None
+    span_id: UUID | None = None
+    status: CoverageCellStatus = CoverageCellStatus.UNCOVERED
+    note: str = ""
+
+
+class CoverageMatrix(BaseModel):
+    """Aspect × source coverage — stop when required aspects are covered."""
+
+    id: UUID = Field(default_factory=uuid4)
+    job_id: UUID | None = None
+    question: str = ""
+    aspects: list[CoverageAspect] = Field(default_factory=list)
+    cells: list[CoverageCell] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=_utcnow)
+    updated_at: datetime = Field(default_factory=_utcnow)
+
+    def coverage_ratio(self) -> float:
+        required = [a for a in self.aspects if a.required]
+        if not required:
+            return 1.0
+        covered = 0
+        for aspect in required:
+            statuses = [c.status for c in self.cells if c.aspect_key == aspect.key]
+            if any(s == CoverageCellStatus.COVERED for s in statuses):
+                covered += 1
+            elif any(s == CoverageCellStatus.CONTRADICTED for s in statuses):
+                # Contradicted still counts as "addressed" for stop math,
+                # but flagged separately for the verifier.
+                covered += 1
+        return covered / len(required)
+
+    def uncovered_required(self) -> list[CoverageAspect]:
+        out: list[CoverageAspect] = []
+        for aspect in self.aspects:
+            if not aspect.required:
+                continue
+            statuses = [c.status for c in self.cells if c.aspect_key == aspect.key]
+            if not statuses or all(s == CoverageCellStatus.UNCOVERED for s in statuses):
+                out.append(aspect)
+        return out
+
+
+class ResearchContradiction(BaseModel):
+    """Conflicting claims across retrieved spans — never silently resolved."""
+
+    id: UUID = Field(default_factory=uuid4)
+    job_id: UUID | None = None
+    aspect_key: str = ""
+    claim_a: str
+    claim_b: str
+    source_id_a: UUID
+    source_id_b: UUID
+    span_id_a: UUID
+    span_id_b: UUID
+    resolved: bool = False
+    resolution_note: str = ""
+    created_at: datetime = Field(default_factory=_utcnow)
+
+
+class StopReason(StrEnum):
+    COVERAGE_MET = "coverage_met"
+    MAX_STEPS = "max_steps"
+    MAX_COST = "max_cost"
+    MAX_QUERIES = "max_queries"
+    NO_PROGRESS = "no_progress"
+    CANCELLED = "cancelled"
+    COMPLETE = "complete"
+
+
+class ResearchBudget(BaseModel):
+    """Cost / depth controls for deep research — policy enforces, model cannot raise."""
+
+    max_queries: int = 12
+    max_steps: int = 16
+    max_cost_usd: float = 0.5
+    min_coverage: float = 0.8
+    max_no_progress_steps: int = 3
+    queries_used: int = 0
+    steps_used: int = 0
+    cost_usd_used: float = 0.0
+    no_progress_streak: int = 0
+
+    def would_exceed(
+        self,
+        *,
+        extra_cost: float = 0.0,
+        extra_queries: int = 0,
+        extra_steps: int = 0,
+    ) -> StopReason | None:
+        if self.queries_used + extra_queries > self.max_queries:
+            return StopReason.MAX_QUERIES
+        if self.steps_used + extra_steps > self.max_steps:
+            return StopReason.MAX_STEPS
+        if self.cost_usd_used + extra_cost > self.max_cost_usd:
+            return StopReason.MAX_COST
+        return None
+
+
+class MediaModality(StrEnum):
+    IMAGE = "image"
+    AUDIO = "audio"
+    VOICE = "voice"
+    OTHER = "other"
+
+
+class MediaArtifact(BaseModel):
+    """Generated or derived multimodal artefact (object-store ref friendly)."""
+
+    id: UUID = Field(default_factory=uuid4)
+    profile_id: UUID
+    project_id: UUID | None = None
+    run_id: UUID | None = None
+    modality: MediaModality
+    title: str = ""
+    content_ref: str = ""
+    content_hash: str = ""
+    mime_type: str = ""
+    provider: str = "stub"
+    untrusted: bool = True
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=_utcnow)
+
+
+class VoiceSessionStatus(StrEnum):
+    IDLE = "idle"
+    LISTENING = "listening"
+    SPEAKING = "speaking"
+    INTERRUPTED = "interrupted"
+    CLOSED = "closed"
+
+
+class VoiceSession(BaseModel):
+    """Interruptible voice conversation session (architecture + stub backends)."""
+
+    id: UUID = Field(default_factory=uuid4)
+    profile_id: UUID
+    project_id: UUID | None = None
+    run_id: UUID | None = None
+    status: VoiceSessionStatus = VoiceSessionStatus.IDLE
+    turn: int = 0
+    barge_in_enabled: bool = True
+    last_transcript: str = ""
+    last_utterance_ref: str = ""
+    history: list[dict[str, Any]] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=_utcnow)
+    updated_at: datetime = Field(default_factory=_utcnow)
 
 
 class Source(BaseModel):

@@ -16,3 +16,6 @@ with these documents; regenerate client types from here when the web UI lands.
 - `sandbox/` — EnvironmentRecipe
 - `memory/` — MemoryItem
 - `connectors/` — Connector
+- `research/` — CoverageMatrix
+- `workers/` — WorkerJob
+- `multimodal/` — MediaArtifact

@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "double-miroir"
-version = "0.5.0"
-description = "Durable agentic execution platform — advanced memory and connectors"
+version = "0.6.0"
+description = "Durable agentic execution platform — deep research, voice, and multimodal"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }

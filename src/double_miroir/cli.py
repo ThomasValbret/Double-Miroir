@@ -351,6 +351,101 @@ def cmd_demo_memory(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_demo_research(_: argparse.Namespace) -> int:
+    """Phase-6 deep research + multimodal stubs smoke path."""
+    from uuid import uuid4
+
+    from double_miroir.app.tools import build_phase6_tool_stack
+    from double_miroir.domain.entities import Profile, Project, ResearchBudget
+
+    stack = build_phase6_tool_stack()
+    profile_id = uuid4()
+    project_id = uuid4()
+    run_id = uuid4()
+
+    # Tight budget first → checkpointed stop, then resume with higher limits.
+    tight = ResearchBudget(max_queries=2, max_steps=4, max_cost_usd=0.05, min_coverage=0.99)
+    first = stack.research.run(
+        "How do durable research checkpoints and untrusted citations work?",
+        run_id=run_id,
+        profile_id=profile_id,
+        project_id=project_id,
+        budget=tight,
+    )
+    job = stack.workers.get(first.job_id)
+    resumed = stack.research.run(
+        first.question,
+        run_id=run_id,
+        profile_id=profile_id,
+        project_id=project_id,
+        budget=ResearchBudget(max_queries=12, max_steps=16, max_cost_usd=0.5, min_coverage=0.6),
+        job_id=first.job_id,
+    )
+
+    img = stack.invoker.invoke(
+        "image.generate",
+        {"prompt": "diagram of coverage matrix", "profile_id": str(profile_id)},
+        run_id=run_id,
+    )
+    tts = stack.invoker.invoke(
+        "audio.tts",
+        {"text": "Research complete.", "profile_id": str(profile_id)},
+        run_id=run_id,
+    )
+    voice_open = stack.invoker.invoke(
+        "voice.open",
+        {"profile_id": str(profile_id)},
+        run_id=run_id,
+    )
+    session_id = voice_open.output["session"]["id"]
+    stack.invoker.invoke(
+        "voice.speak",
+        {"session_id": session_id, "text": "Hello from the voice stub."},
+        run_id=run_id,
+    )
+    interrupted = stack.invoker.invoke(
+        "voice.interrupt",
+        {"session_id": session_id, "reason": "barge_in"},
+        run_id=run_id,
+    )
+    transcript = stack.invoker.invoke(
+        "audio.transcribe",
+        {"audio_ref": "stub://audio/demo.wav", "profile_id": str(profile_id)},
+        run_id=run_id,
+    )
+
+    profile = Profile(id=profile_id, account_id=uuid4(), display_name="Researcher")
+    project = Project(id=project_id, owner_profile_id=profile_id, name="Phase6")
+    assembly = stack.context.build(
+        profile=profile,
+        project=project,
+        run_id=run_id,
+        tool_schemas=["research.deep", "image.generate", "voice.interrupt"],
+    )
+    evidence_count = len(stack.evidence.list_entries(run_id=run_id))
+    print(f"first_stop={first.stop_reason.value} first_status={job.status.value}")
+    print(
+        f"resume_stop={resumed.stop_reason.value} "
+        f"coverage={resumed.coverage.coverage_ratio():.2f} "
+        f"families={resumed.families_used} checkpoints={resumed.checkpoints}"
+    )
+    print(f"contradictions={len(resumed.contradictions)} evidence={evidence_count}")
+    print(
+        f"image_stub={img.output.get('stub')} "
+        f"tts_ref={tts.output.get('media', {}).get('content_ref', '')[:32]}"
+    )
+    print(
+        f"voice_interrupted={interrupted.output.get('interrupted')} "
+        f"transcript_untrusted={transcript.output.get('untrusted')}"
+    )
+    print(
+        f"assembly_hash={assembly.assembly_hash} "
+        f"evidence_blocks="
+        f"{sum(1 for b in assembly.blocks if b.bucket.value == 'evidence')}"
+    )
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -411,6 +506,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Phase-5 memory taxonomy/ACL and connector sync/revoke smoke path",
     )
     p_memory.set_defaults(func=cmd_demo_memory)
+
+    p_research = sub.add_parser(
+        "demo-research",
+        help="Phase-6 deep research, durable workers, and multimodal stubs smoke path",
+    )
+    p_research.set_defaults(func=cmd_demo_research)
 
     p_serve = sub.add_parser("serve", help="Start the HTTP + SSE API")
     p_serve.add_argument("--host", default="127.0.0.1")

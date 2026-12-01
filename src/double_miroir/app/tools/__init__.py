@@ -11,6 +11,7 @@ from double_miroir.app.tools.registry import ToolDefinition, ToolRegistry
 __all__ = [
     "EvidenceRegister",
     "ExecutionToolStack",
+    "Phase6ToolStack",
     "ReadToolStack",
     "ReceiptLedger",
     "ToolDefinition",
@@ -18,5 +19,18 @@ __all__ = [
     "ToolPolicy",
     "ToolRegistry",
     "build_execution_tool_stack",
+    "build_phase6_tool_stack",
     "build_read_tool_stack",
 ]
+
+
+def __getattr__(name: str):
+    # Lazy export to avoid circular imports with context.builder.
+    if name in {"Phase6ToolStack", "build_phase6_tool_stack"}:
+        from double_miroir.app.tools.phase6 import Phase6ToolStack, build_phase6_tool_stack
+
+        return {
+            "Phase6ToolStack": Phase6ToolStack,
+            "build_phase6_tool_stack": build_phase6_tool_stack,
+        }[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
