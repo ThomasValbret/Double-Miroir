@@ -1,0 +1,256 @@
+"""File format detection and basic parsing (OCR advanced = stub)."""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+from enum import StrEnum
+from pathlib import PurePosixPath
+from typing import Any
+from uuid import UUID
+
+from double_miroir.app.tools.evidence import EvidenceRegister
+from double_miroir.domain.entities import Source, SourceKind, SourceSpan
+from double_miroir.domain.permissions import assert_untrusted_payload
+
+
+class FileFormat(StrEnum):
+    TEXT = "text"
+    MARKDOWN = "markdown"
+    JSON = "json"
+    HTML = "html"
+    PDF = "pdf"
+    IMAGE = "image"
+    ARCHIVE = "archive"
+    BINARY = "binary"
+    UNKNOWN = "unknown"
+
+
+_EXT_MAP: dict[str, FileFormat] = {
+    ".txt": FileFormat.TEXT,
+    ".md": FileFormat.MARKDOWN,
+    ".markdown": FileFormat.MARKDOWN,
+    ".json": FileFormat.JSON,
+    ".html": FileFormat.HTML,
+    ".htm": FileFormat.HTML,
+    ".pdf": FileFormat.PDF,
+    ".png": FileFormat.IMAGE,
+    ".jpg": FileFormat.IMAGE,
+    ".jpeg": FileFormat.IMAGE,
+    ".gif": FileFormat.IMAGE,
+    ".webp": FileFormat.IMAGE,
+    ".zip": FileFormat.ARCHIVE,
+    ".tar": FileFormat.ARCHIVE,
+    ".gz": FileFormat.ARCHIVE,
+}
+
+
+def detect_format(filename: str, *, content: bytes | None = None) -> dict[str, Any]:
+    """Basic format detection from extension (+ light magic sniff)."""
+    path = PurePosixPath(filename)
+    ext = path.suffix.lower()
+    fmt = _EXT_MAP.get(ext, FileFormat.UNKNOWN)
+    mime, _ = mimetypes.guess_type(filename)
+    magic_hint = None
+    if content:
+        if content.startswith(b"%PDF"):
+            fmt = FileFormat.PDF
+            magic_hint = "pdf"
+        elif content.startswith(b"\x89PNG"):
+            fmt = FileFormat.IMAGE
+            magic_hint = "png"
+        elif content.startswith(b"PK\x03\x04"):
+            fmt = FileFormat.ARCHIVE
+            magic_hint = "zip"
+        elif content[:1] in (b"{", b"[") and fmt is FileFormat.UNKNOWN:
+            fmt = FileFormat.JSON
+            magic_hint = "json-like"
+    return {
+        "filename": path.name,
+        "extension": ext,
+        "format": fmt.value,
+        "mime": mime or "application/octet-stream",
+        "magic_hint": magic_hint,
+        "ocr_available": False,  # advanced OCR intentionally stubbed
+    }
+
+
+def parse_content(fmt: FileFormat, content: bytes, *, max_chars: int = 8_000) -> dict[str, Any]:
+    """Parse / read supported formats; OCR and rich PDF are stubs."""
+    if fmt in (FileFormat.TEXT, FileFormat.MARKDOWN, FileFormat.HTML):
+        text = content.decode("utf-8", errors="replace")
+        truncated = text[:max_chars]
+        return {
+            "ok": True,
+            "format": fmt.value,
+            "text": truncated,
+            "truncated": len(text) > max_chars,
+            "structure": {"kind": "plain"},
+            "ocr": None,
+        }
+    if fmt is FileFormat.JSON:
+        raw = content.decode("utf-8", errors="replace")
+        try:
+            data = json.loads(raw)
+            pretty = json.dumps(data, indent=2, ensure_ascii=False)[:max_chars]
+            return {
+                "ok": True,
+                "format": fmt.value,
+                "text": pretty,
+                "truncated": len(pretty) >= max_chars,
+                "structure": {"kind": "json", "type": type(data).__name__},
+                "ocr": None,
+            }
+        except json.JSONDecodeError as exc:
+            return {
+                "ok": False,
+                "format": fmt.value,
+                "error": f"invalid_json: {exc}",
+                "text": raw[:max_chars],
+                "truncated": True,
+                "structure": {"kind": "json", "valid": False},
+                "ocr": None,
+            }
+    if fmt is FileFormat.PDF:
+        # Structural PDF / OCR workers arrive in a later phase.
+        return {
+            "ok": True,
+            "format": fmt.value,
+            "text": "",
+            "truncated": False,
+            "structure": {"kind": "pdf", "pages": None, "stub": True},
+            "ocr": {"status": "stub", "message": "Advanced OCR not implemented"},
+        }
+    if fmt is FileFormat.IMAGE:
+        return {
+            "ok": True,
+            "format": fmt.value,
+            "text": "",
+            "truncated": False,
+            "structure": {"kind": "image", "stub": True},
+            "ocr": {"status": "stub", "message": "Image OCR not implemented"},
+        }
+    if fmt is FileFormat.ARCHIVE:
+        return {
+            "ok": True,
+            "format": fmt.value,
+            "text": "",
+            "truncated": False,
+            "structure": {"kind": "archive", "entries": None, "stub": True},
+            "ocr": None,
+        }
+    return {
+        "ok": False,
+        "format": fmt.value,
+        "error": "unsupported_or_binary",
+        "text": "",
+        "truncated": False,
+        "structure": {"kind": "unknown"},
+        "ocr": None,
+    }
+
+
+class FileReadTool:
+    """Read tool: detect + parse local/in-memory bytes into untrusted spans."""
+
+    def __init__(self, evidence: EvidenceRegister) -> None:
+        self.evidence = evidence
+        # filename -> bytes (demo / test fixture store)
+        self._files: dict[str, bytes] = {}
+
+    def put_fixture(self, filename: str, content: bytes) -> None:
+        self._files[filename] = content
+
+    def detect(self, filename: str) -> dict[str, Any]:
+        content = self._files.get(filename)
+        result = detect_format(filename, content=content)
+        result["untrusted"] = True
+        result["tool"] = "files.detect"
+        return result
+
+    def read(
+        self,
+        filename: str,
+        *,
+        run_id: UUID | None = None,
+        profile_id: UUID | None = None,
+        project_id: UUID | None = None,
+        max_chars: int = 8_000,
+    ) -> dict[str, Any]:
+        assert_untrusted_payload({"filename": filename}, source="files.read")
+        content = self._files.get(filename)
+        if content is None:
+            return {
+                "ok": False,
+                "untrusted": True,
+                "tool": "files.read",
+                "error": "not_found",
+                "filename": filename,
+            }
+        detection = detect_format(filename, content=content)
+        fmt = FileFormat(detection["format"])
+        parsed = parse_content(fmt, content, max_chars=max_chars)
+        text = str(parsed.get("text") or "")
+        source = Source(
+            uri=f"file://{filename}",
+            title=filename,
+            kind=SourceKind.FILE,
+            profile_id=profile_id,
+            project_id=project_id,
+            untrusted=True,
+            metadata={"format": fmt.value, "mime": detection["mime"]},
+        )
+        span = SourceSpan(
+            source_id=source.id,
+            start=0,
+            end=len(text),
+            text=text,
+            locator=f"file:{filename}:0-{len(text)}",
+        )
+        entry = None
+        if text:
+            entry = self.evidence.record(
+                source=source,
+                span=span,
+                run_id=run_id,
+                tool_name="files.read",
+            )
+        return {
+            "ok": bool(parsed.get("ok")),
+            "untrusted": True,
+            "tool": "files.read",
+            "filename": filename,
+            "detection": detection,
+            "parsed": {
+                k: v
+                for k, v in parsed.items()
+                if k != "text"  # text lives on the span / excerpt
+            },
+            "excerpt": text[:500],
+            "source_id": str(source.id),
+            "span_id": str(span.id) if text else None,
+            "evidence_id": str(entry.id) if entry else None,
+        }
+
+    def as_detect_handler(self) -> Any:
+        def handler(payload: dict[str, Any]) -> dict[str, Any]:
+            assert_untrusted_payload(payload, source="files.detect")
+            return self.detect(str(payload.get("filename", "")))
+
+        return handler
+
+    def as_read_handler(self) -> Any:
+        def handler(payload: dict[str, Any]) -> dict[str, Any]:
+            assert_untrusted_payload(payload, source="files.read")
+            run_raw = payload.get("run_id")
+            profile_raw = payload.get("profile_id")
+            project_raw = payload.get("project_id")
+            return self.read(
+                str(payload.get("filename", "")),
+                run_id=UUID(str(run_raw)) if run_raw else None,
+                profile_id=UUID(str(profile_raw)) if profile_raw else None,
+                project_id=UUID(str(project_raw)) if project_raw else None,
+                max_chars=int(payload.get("max_chars", 8_000)),
+            )
+
+        return handler

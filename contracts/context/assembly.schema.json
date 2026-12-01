@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://double-miroir.dev/schemas/context/assembly.json",
+  "title": "ContextAssembly",
+  "type": "object",
+  "required": ["id", "profile_id", "assembly_hash", "tokens_used"],
+  "properties": {
+    "id": { "type": "string", "format": "uuid" },
+    "run_id": { "type": ["string", "null"], "format": "uuid" },
+    "profile_id": { "type": "string", "format": "uuid" },
+    "project_id": { "type": ["string", "null"], "format": "uuid" },
+    "assembly_hash": { "type": "string", "minLength": 8 },
+    "tokens_used": { "type": "object" },
+    "decision_log": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "additionalProperties": true
+}

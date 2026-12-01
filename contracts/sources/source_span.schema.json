@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://double-miroir.dev/schemas/sources/source_span.json",
+  "title": "SourceSpan",
+  "type": "object",
+  "required": ["id", "source_id", "start", "end", "text"],
+  "properties": {
+    "id": { "type": "string", "format": "uuid" },
+    "source_id": { "type": "string", "format": "uuid" },
+    "start": { "type": "integer", "minimum": 0 },
+    "end": { "type": "integer", "minimum": 0 },
+    "text": { "type": "string" },
+    "page": { "type": ["integer", "null"], "minimum": 0 },
+    "locator": { "type": "string" }
+  },
+  "additionalProperties": false
+}

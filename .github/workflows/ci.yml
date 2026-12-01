@@ -21,3 +21,4 @@ jobs:
         run: |
           dm demo-run
           dm demo-chat
+          dm demo-read

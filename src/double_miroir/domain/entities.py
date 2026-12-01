@@ -157,13 +157,28 @@ class RunEvent(BaseModel):
     created_at: datetime = Field(default_factory=_utcnow)
 
 
+class ArtifactKind(StrEnum):
+    DOCUMENT = "document"
+    CODE = "code"
+    CANVAS = "canvas"
+    SPREADSHEET = "spreadsheet"
+    SLIDE = "slide"
+    SCHEMA = "schema"
+    OTHER = "other"
+
+
 class Artifact(BaseModel):
+    """Canvas / document referenced outside the message thread."""
+
     id: UUID = Field(default_factory=uuid4)
+    profile_id: UUID
     project_id: UUID | None = None
     conversation_id: UUID | None = None
-    kind: str
+    kind: ArtifactKind = ArtifactKind.DOCUMENT
     title: str
+    latest_version: int = 0
     created_at: datetime = Field(default_factory=_utcnow)
+    updated_at: datetime = Field(default_factory=_utcnow)
 
 
 class ArtifactVersion(BaseModel):
@@ -171,6 +186,9 @@ class ArtifactVersion(BaseModel):
     artifact_id: UUID
     version: int
     content_ref: str  # object-store handle (stub-friendly)
+    content_hash: str = ""
+    summary: str = ""
+    created_by_run_id: UUID | None = None
     created_at: datetime = Field(default_factory=_utcnow)
 
 
@@ -194,20 +212,130 @@ class MemoryItem(BaseModel):
     created_at: datetime = Field(default_factory=_utcnow)
 
 
+class SourceKind(StrEnum):
+    WEB = "web"
+    FILE = "file"
+    CORPUS = "corpus"
+    ARTIFACT = "artifact"
+    OTHER = "other"
+
+
 class Source(BaseModel):
     id: UUID = Field(default_factory=uuid4)
     uri: str
     title: str = ""
+    kind: SourceKind = SourceKind.OTHER
+    profile_id: UUID | None = None
+    project_id: UUID | None = None
     retrieved_at: datetime = Field(default_factory=_utcnow)
+    # Retrieved content is always untrusted — never elevates permissions.
     untrusted: bool = True
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class SourceSpan(BaseModel):
+    """Contiguous excerpt retrieved from a Source — citations must point here."""
+
     id: UUID = Field(default_factory=uuid4)
     source_id: UUID
     start: int
     end: int
     text: str
+    page: int | None = None
+    locator: str = ""
+
+
+class Citation(BaseModel):
+    """Claim support linked to a retrieved SourceSpan (not free-form)."""
+
+    id: UUID = Field(default_factory=uuid4)
+    source_id: UUID
+    span_id: UUID
+    claim: str = ""
+    created_at: datetime = Field(default_factory=_utcnow)
+
+
+class EvidenceEntry(BaseModel):
+    """Minimal evidence-register row: source + span (+ optional citation)."""
+
+    id: UUID = Field(default_factory=uuid4)
+    run_id: UUID | None = None
+    source_id: UUID
+    span_id: UUID
+    citation_id: UUID | None = None
+    tool_name: str = ""
+    untrusted: bool = True
+    created_at: datetime = Field(default_factory=_utcnow)
+
+
+class ContextBucket(StrEnum):
+    INSTRUCTIONS = "instructions"
+    TOOLS = "tools"
+    EVIDENCE = "evidence"
+    HISTORY = "history"
+    ARTIFACTS = "artifacts"
+    OUTPUT_RESERVE = "output_reserve"
+
+
+class ContextBlock(BaseModel):
+    """One selected block with provenance for the context assembler."""
+
+    id: UUID = Field(default_factory=uuid4)
+    bucket: ContextBucket
+    content: str
+    token_estimate: int = 0
+    provenance: dict[str, Any] = Field(default_factory=dict)
+    untrusted: bool = False
+    source_id: UUID | None = None
+    span_id: UUID | None = None
+    artifact_id: UUID | None = None
+    artifact_version: int | None = None
+
+
+class TokenBudget(BaseModel):
+    """Separate token budgets for context assembly (Tome §4)."""
+
+    instructions: int = 2_000
+    tools: int = 1_000
+    evidence: int = 3_000
+    history: int = 4_000
+    artifacts: int = 2_000
+    output_reserve: int = 1_000
+
+    def for_bucket(self, bucket: ContextBucket) -> int:
+        return {
+            ContextBucket.INSTRUCTIONS: self.instructions,
+            ContextBucket.TOOLS: self.tools,
+            ContextBucket.EVIDENCE: self.evidence,
+            ContextBucket.HISTORY: self.history,
+            ContextBucket.ARTIFACTS: self.artifacts,
+            ContextBucket.OUTPUT_RESERVE: self.output_reserve,
+        }[bucket]
+
+    def total(self) -> int:
+        return (
+            self.instructions
+            + self.tools
+            + self.evidence
+            + self.history
+            + self.artifacts
+            + self.output_reserve
+        )
+
+
+class ContextAssembly(BaseModel):
+    """Logged decision of a context construction pass."""
+
+    id: UUID = Field(default_factory=uuid4)
+    run_id: UUID | None = None
+    profile_id: UUID
+    project_id: UUID | None = None
+    blocks: list[ContextBlock] = Field(default_factory=list)
+    token_budget: TokenBudget = Field(default_factory=TokenBudget)
+    tokens_used: dict[str, int] = Field(default_factory=dict)
+    assembly_hash: str = ""
+    decision_log: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=_utcnow)
 
 
 class ToolGrant(BaseModel):
