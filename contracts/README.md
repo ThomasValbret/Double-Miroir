@@ -1,7 +1,12 @@
 # Contracts
 
-JSON Schema contracts for events, tools, and base API shapes.
+JSON Schema contracts for events, tools, providers, and API shapes.
 
 These schemas are the boundary between the Python control plane and future
 TypeScript/React clients (or other languages). Domain code should stay aligned
 with these documents; regenerate client types from here when the web UI lands.
+
+- `api/` — Run, Message
+- `events/` — RunEvent
+- `tools/` — ToolDefinition
+- `providers/` — CompatibilityPack

@@ -46,10 +46,16 @@ class Postgres:
             """
             INSERT INTO runs (
               id, conversation_id, profile_id, project_id, state, goal,
-              budget, checkpoint_id, cancel_requested, created_at, updated_at
+              budget, checkpoint_id, cancel_requested,
+              provider, model, prompt_package_id, instruction_versions,
+              user_message_id, assistant_message_id,
+              created_at, updated_at
             ) VALUES (
               %s, %s, %s, %s, %s, %s,
-              %s::jsonb, %s, %s, %s, %s
+              %s::jsonb, %s, %s,
+              %s, %s, %s, %s::jsonb,
+              %s, %s,
+              %s, %s
             )
             ON CONFLICT (id) DO UPDATE SET
               state = EXCLUDED.state,
@@ -57,6 +63,12 @@ class Postgres:
               budget = EXCLUDED.budget,
               checkpoint_id = EXCLUDED.checkpoint_id,
               cancel_requested = EXCLUDED.cancel_requested,
+              provider = EXCLUDED.provider,
+              model = EXCLUDED.model,
+              prompt_package_id = EXCLUDED.prompt_package_id,
+              instruction_versions = EXCLUDED.instruction_versions,
+              user_message_id = EXCLUDED.user_message_id,
+              assistant_message_id = EXCLUDED.assistant_message_id,
               updated_at = EXCLUDED.updated_at
             """,
             (
@@ -69,6 +81,12 @@ class Postgres:
                 run.budget.model_dump_json(),
                 run.checkpoint_id,
                 run.cancel_requested,
+                run.provider,
+                run.model,
+                str(run.prompt_package_id) if run.prompt_package_id else None,
+                json.dumps(run.instruction_versions),
+                str(run.user_message_id) if run.user_message_id else None,
+                str(run.assistant_message_id) if run.assistant_message_id else None,
                 run.created_at,
                 run.updated_at,
             ),

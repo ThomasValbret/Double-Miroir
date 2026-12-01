@@ -1,4 +1,4 @@
-"""Minimal CLI: version, demo run, evals list, migrations."""
+"""Minimal CLI: version, demo run, serve, evals list, migrations."""
 
 from __future__ import annotations
 
@@ -43,8 +43,55 @@ def cmd_demo_run(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_demo_chat(_: argparse.Namespace) -> int:
+    """End-to-end conversational slice with mock-alpha streaming."""
+    from double_miroir.app.conversation import ConversationService
+
+    svc = ConversationService()
+    profile, _ = svc.bootstrap_profile(
+        email="demo@example.com",
+        display_name="Demo",
+        instructions="Be brief.",
+    )
+    project = svc.create_project(
+        owner_profile_id=profile.id,
+        name="Demo project",
+        instructions="Project tone: technical.",
+    )
+    conv = svc.create_conversation(
+        profile_id=profile.id,
+        project_id=project.id,
+        title="Demo chat",
+    )
+    run, _msg = svc.send_message(
+        conversation_id=conv.id,
+        actor=profile.id,
+        content="Explain checkpoints",
+        provider="mock-alpha",
+    )
+    tokens: list[str] = []
+    for event in svc.stream_run(run.id):
+        if event.event_type == "message.token":
+            tokens.append(str(event.payload.get("text", "")))
+    run = svc.get_run(run.id)
+    print(f"run_id={run.id}")
+    print(f"provider={run.provider} model={run.model}")
+    print(f"state={run.state.value}")
+    print(f"assistant={''.join(tokens)}")
+    print(f"events={svc.orchestrator.journal.last_seq(run.id)}")
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from double_miroir.adapters.http import create_app
+
+    uvicorn.run(create_app(), host=args.host, port=args.port, log_level="info")
+    return 0
+
+
 def cmd_evals_list(_: argparse.Namespace) -> int:
-    # Import lazily so package install works without evals on PYTHONPATH issues.
     sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]))
     from evals.harness import load_cases
 
@@ -74,6 +121,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_demo = sub.add_parser("demo-run", help="Run an in-memory orchestrator smoke path")
     p_demo.set_defaults(func=cmd_demo_run)
+
+    p_chat = sub.add_parser("demo-chat", help="Conversational slice with mock provider")
+    p_chat.set_defaults(func=cmd_demo_chat)
+
+    p_serve = sub.add_parser("serve", help="Start the HTTP + SSE API")
+    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--port", type=int, default=8080)
+    p_serve.set_defaults(func=cmd_serve)
 
     p_evals = sub.add_parser("evals", help="Evaluation helpers")
     eval_sub = p_evals.add_subparsers(dest="evals_command", required=True)

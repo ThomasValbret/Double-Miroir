@@ -65,6 +65,14 @@ class RunOrchestrator:
         except KeyError as exc:
             raise DomainError(f"Unknown run {run_id}") from exc
 
+    def update_run(self, run: Run) -> Run:
+        """Replace stored run metadata (provider lock, message links, etc.)."""
+        if run.id not in self._runs:
+            raise DomainError(f"Unknown run {run.id}")
+        run = run.model_copy(update={"updated_at": datetime.now(timezone.utc)})
+        self._runs[run.id] = run
+        return run
+
     def request_cancel(self, run_id: UUID) -> Run:
         run = self.get(run_id)
         run = run.model_copy(

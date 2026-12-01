@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://double-miroir.dev/schemas/providers/compatibility_pack.json",
+  "title": "CompatibilityPack",
+  "type": "object",
+  "required": ["provider", "model", "capabilities", "prompt_adaptation"],
+  "properties": {
+    "provider": { "type": "string", "minLength": 1 },
+    "model": { "type": "string", "minLength": 1 },
+    "capabilities": {
+      "type": "object",
+      "properties": {
+        "tools": { "type": "boolean" },
+        "structured_json": { "type": "boolean" },
+        "vision": { "type": "boolean" },
+        "audio": { "type": "boolean" },
+        "context_tokens": { "type": "integer", "minimum": 1 },
+        "streaming": { "type": "boolean" },
+        "cache_prefix": { "type": "boolean" }
+      }
+    },
+    "prompt_adaptation": { "type": "string" },
+    "cost_per_1k_tokens_usd": { "type": "number", "minimum": 0 },
+    "resume_strategy": { "type": "string" }
+  },
+  "additionalProperties": true
+}

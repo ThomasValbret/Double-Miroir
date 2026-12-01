@@ -18,4 +18,6 @@ jobs:
       - name: Smoke tests
         run: pytest -q
       - name: Demo CLI
-        run: dm demo-run
+        run: |
+          dm demo-run
+          dm demo-chat
