@@ -12,15 +12,19 @@ from double_miroir.domain.errors import DomainError, NotFoundError
 
 
 class ProviderGateway:
-    """Registry of mockable providers with per-run lock-in."""
+    """Registry of mockable + HTTP providers with per-run lock-in."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, register_http: bool = True) -> None:
         self._providers: dict[str, Provider] = {}
         self._run_lock: dict[UUID, str] = {}
         self._unavailable: set[str] = set()
         self.register(MockAlphaProvider())
         self.register(MockBetaProvider())
         self.register(MockGammaProvider())
+        if register_http:
+            from double_miroir.adapters.providers.registry import register_http_providers
+
+            register_http_providers(self)
 
     def register(self, provider: Provider) -> None:
         self._providers[provider.pack.provider] = provider
@@ -88,3 +92,14 @@ class ProviderGateway:
 
     def unlock_run(self, run_id: UUID) -> None:
         self._run_lock.pop(run_id, None)
+
+    def resolve_aux(self, preferred: str | None = None) -> Provider:
+        """Pick a small/aux provider for intake helpers (same gateway path)."""
+        if preferred and self.is_available(preferred):
+            return self.get(preferred)
+        # Prefer ollama / openai-compatible / gamma for cheap aux calls.
+        for name in ("ollama", "openai-compatible", "mock-gamma", "mock-alpha"):
+            if self.is_available(name):
+                return self.get(name)
+        # Fall back to any registered provider.
+        return next(iter(self._providers.values()))

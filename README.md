@@ -2,7 +2,7 @@
 
 Durable **agentic execution** platform (Python modular monolith).
 
-Phase 7 (Tome 1 finale): provider compatibility packs + quality/cost/risk routing, portable-checkpoint failover with explicit degradation, light parity/canary evals, collaboration (roles, share, comments, reviews, approvals, audit, personal/team spaces), and exploitation hardening (quotas, rate limits, cost telemetry, retention/export).
+After Tome 1: **unified chat harness** — HTTP provider adapters (OpenAI, Anthropic, Gemini, Azure, Mistral, Groq, DeepSeek, Cohere, Ollama, OpenAI-compatible) plus intake/rewrite/compaction/§3.3 context/tool loop/postprocess wired into the existing ReAct `ConversationService` (no second agent loop; no moderation).
 
 ## Quick start
 
@@ -57,12 +57,12 @@ dm migrate
 - `src/double_miroir/app/collaboration/` — roles, share, comments, reviews, approvals, audit, spaces
 - `src/double_miroir/app/ops/` — quotas, rate limits, retention/export
 - `src/double_miroir/app/artifacts/` — versioned canvas / documents
-- `src/double_miroir/app/conversation/` — vertical slice service
+- `src/double_miroir/app/conversation/` — single chat harness (intake, compaction, tools, postprocess) on ReAct
 - `src/double_miroir/app/tools/` — registry, policy, receipts, read + execution + phase-6 tools
 - `src/double_miroir/app/git/` — task branches, diff review, secrets, push approvals
 - `src/double_miroir/workers/` — durable research / multimodal workers with checkpoint resume
 - `src/double_miroir/sandboxd/` — environment supervision + sandboxed execution
-- `src/double_miroir/adapters/providers/` — gateway + mock-alpha / mock-beta / mock-gamma
+- `src/double_miroir/adapters/providers/` — gateway + mocks + HTTP adapters (env-gated)
 - `src/double_miroir/adapters/http/` — Starlette API + SSE
 - `src/double_miroir/adapters/persistence/` — workspace isolation + PG + stubs
 - `sandbox/images/` — reproducible environment recipes
@@ -77,7 +77,8 @@ dm migrate
 | Event journal + checkpoints | Real (in-memory; PG writer) |
 | Prompt compiler (platform/project/profile) | Real |
 | Profile / project isolation in storage | Real (in-memory workspace) |
-| Providers + compatibility packs | Mock adapters (`mock-alpha`, `mock-beta`, `mock-gamma`) |
+| Providers + compatibility packs | Mocks always; HTTP adapters when env keys/base_url set |
+| Chat harness (intake→post) on ReAct | Real (aux + frontier via same gateway; no censorship) |
 | Quality / cost / risk routing | Real (policy-owned) |
 | Failover via portable checkpoint | Real (explicit degradation; no silent tool reuse) |
 | Parity / canary evals | Real (light harness) |

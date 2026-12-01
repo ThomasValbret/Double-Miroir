@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 
 
 @dataclass(frozen=True)
@@ -41,18 +41,52 @@ class CompatibilityPack:
     available: bool = True
 
 
+@dataclass(frozen=True)
+class ToolCallDelta:
+    """Normalized tool call fragment from a provider stream or completion."""
+
+    id: str
+    name: str
+    arguments: str  # JSON string (may be partial while streaming)
+
+
 @dataclass
 class StreamChunk:
-    """One streamed unit (usually a token)."""
+    """One streamed unit (token, tool call, or terminal marker)."""
 
     text: str
     index: int
     done: bool = False
     usage: dict = field(default_factory=dict)
+    tool_calls: list[ToolCallDelta] = field(default_factory=list)
+    finish_reason: str = ""  # stop | tool_calls | length | error | ""
+    # Internal/reasoning content is never shown to the user (filtered upstream).
+    internal: bool = False
+
+
+@dataclass(frozen=True)
+class CompletionRequest:
+    """Normalized non-streaming request for aux models (intent, rewrite, …)."""
+
+    messages: list[dict[str, str]]
+    temperature: float = 0.0
+    max_tokens: int = 256
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
+    response_format: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class CompletionResult:
+    text: str
+    tool_calls: list[ToolCallDelta] = field(default_factory=list)
+    usage: dict = field(default_factory=dict)
+    finish_reason: str = "stop"
+    raw: dict[str, Any] = field(default_factory=dict)
 
 
 class Provider(Protocol):
-    """Normalized streaming provider surface."""
+    """Normalized streaming + completion provider surface."""
 
     @property
     def pack(self) -> CompatibilityPack: ...
@@ -62,6 +96,10 @@ class Provider(Protocol):
         messages: list[dict[str, str]],
         *,
         cancel_check: Callable[[], bool] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]: ...
 
     def astream(
@@ -69,4 +107,10 @@ class Provider(Protocol):
         messages: list[dict[str, str]],
         *,
         cancel_check: Callable[[], bool] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamChunk]: ...
+
+    def complete(self, request: CompletionRequest) -> CompletionResult: ...

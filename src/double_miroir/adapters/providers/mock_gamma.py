@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Iterator
+from typing import Any
 
 from double_miroir.adapters.providers.base import (
     CompatibilityPack,
+    CompletionRequest,
+    CompletionResult,
     ProviderCapabilities,
     StreamChunk,
 )
@@ -16,6 +19,7 @@ PACK = CompatibilityPack(
     capabilities=ProviderCapabilities(
         streaming=True,
         tools=False,
+        structured_json=True,
         context_tokens=2048,
     ),
     prompt_adaptation=(
@@ -51,23 +55,48 @@ class MockGammaProvider:
         snippet = (current.strip() or "hello")[:40]
         return f"gamma: {snippet}"
 
+    def complete(self, request: CompletionRequest) -> CompletionResult:
+        return CompletionResult(
+            text=self._reply(request.messages),
+            usage={"output_tokens": 1},
+            finish_reason="stop",
+        )
+
     def stream(
         self,
         messages: list[dict[str, str]],
         *,
         cancel_check: Callable[[], bool] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]:
+        del temperature, max_tokens, tools, tool_choice
         text = self._reply(messages)
         if cancel_check and cancel_check():
             return
         yield StreamChunk(text=text, index=0, done=False)
-        yield StreamChunk(text="", index=1, done=True, usage={"output_tokens": 1})
+        yield StreamChunk(
+            text="", index=1, done=True, usage={"output_tokens": 1}, finish_reason="stop"
+        )
 
     async def astream(
         self,
         messages: list[dict[str, str]],
         *,
         cancel_check: Callable[[], bool] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamChunk]:
-        for chunk in self.stream(messages, cancel_check=cancel_check):
+        for chunk in self.stream(
+            messages,
+            cancel_check=cancel_check,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tools=tools,
+            tool_choice=tool_choice,
+        ):
             yield chunk
