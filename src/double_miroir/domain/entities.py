@@ -26,6 +26,8 @@ class Profile(BaseModel):
     id: UUID = Field(default_factory=uuid4)
     account_id: UUID
     display_name: str
+    instructions: str = ""
+    instructions_version: str = "profile:1"
     created_at: datetime = Field(default_factory=_utcnow)
 
 
@@ -34,6 +36,7 @@ class Project(BaseModel):
     owner_profile_id: UUID
     name: str
     instructions: str = ""
+    instructions_version: str = "project:1"
     created_at: datetime = Field(default_factory=_utcnow)
 
 
@@ -56,10 +59,47 @@ class MessageRole(StrEnum):
 class Message(BaseModel):
     id: UUID = Field(default_factory=uuid4)
     conversation_id: UUID
+    profile_id: UUID
     role: MessageRole
     content: str
     # Tool / retrieved content is untrusted — never elevates permissions.
     untrusted: bool = False
+    # Link to the producing run and journal sequence (assistant / tool messages).
+    run_id: UUID | None = None
+    run_event_seq: int | None = None
+    created_at: datetime = Field(default_factory=_utcnow)
+
+
+class InstructionLayer(StrEnum):
+    PLATFORM = "platform"
+    PROVIDER = "provider"
+    CONTRACT = "contract"
+    PROJECT = "project"
+    PROFILE = "profile"
+    TASK = "task"
+    HISTORY = "history"
+    CURRENT = "current"
+
+
+class InstructionVersion(BaseModel):
+    """Versioned instruction blob retained on each run."""
+
+    id: UUID = Field(default_factory=uuid4)
+    layer: InstructionLayer
+    version: str
+    content: str
+    untrusted: bool = False
+    created_at: datetime = Field(default_factory=_utcnow)
+
+
+class PromptPackage(BaseModel):
+    """Compiled, versioned prompt package for one provider/model."""
+
+    id: UUID = Field(default_factory=uuid4)
+    provider: str
+    model: str
+    layers: list[InstructionVersion] = Field(default_factory=list)
+    prompt_hash: str = ""
     created_at: datetime = Field(default_factory=_utcnow)
 
 
@@ -94,6 +134,13 @@ class Run(BaseModel):
     budget: Budget = Field(default_factory=Budget)
     checkpoint_id: str | None = None
     cancel_requested: bool = False
+    # Provider is locked for the lifetime of the run (failover uses a new run + portable checkpoint).
+    provider: str | None = None
+    model: str | None = None
+    prompt_package_id: UUID | None = None
+    instruction_versions: dict[str, str] = Field(default_factory=dict)
+    user_message_id: UUID | None = None
+    assistant_message_id: UUID | None = None
     created_at: datetime = Field(default_factory=_utcnow)
     updated_at: datetime = Field(default_factory=_utcnow)
 

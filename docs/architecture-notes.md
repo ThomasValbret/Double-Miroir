@@ -13,6 +13,9 @@ Tome 1 sketched a Nim modular monolith. Phase 1 implements the same shape in **P
 | `src/app/run/` | `src/double_miroir/app/run/` |
 | `src/app/tools/` | `src/double_miroir/app/tools/` |
 | `src/adapters/persistence/` | `src/double_miroir/adapters/persistence/` |
+| `src/app/prompt/` | `src/double_miroir/app/prompt/` |
+| `src/adapters/providers/` | `src/double_miroir/adapters/providers/` |
+| `src/adapters/http/` | `src/double_miroir/adapters/http/` |
 | `db/migrations/` | `db/migrations/` |
 | `evals/` | `evals/` |
 
@@ -23,3 +26,7 @@ Tome 1 sketched a Nim modular monolith. Phase 1 implements the same shape in **P
 - Tool content checked against privilege escalation keys.
 - Side effects go through an idempotent receipt ledger.
 - Orchestrator owns cancel, budget, checkpoint, resume.
+- Provider is locked for the lifetime of a run (gateway refuses switch).
+- Prompt layers are versioned; history/tool content is tagged untrusted.
+- Workspace reads require an acting profile (isolation errors on cross-access).
+- SSE `id` equals `RunEvent.seq` for resume after disconnect.

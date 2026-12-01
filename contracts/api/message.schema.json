@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://double-miroir.dev/schemas/api/message.json",
+  "title": "Message",
+  "type": "object",
+  "required": ["id", "conversation_id", "profile_id", "role", "content"],
+  "properties": {
+    "id": { "type": "string", "format": "uuid" },
+    "conversation_id": { "type": "string", "format": "uuid" },
+    "profile_id": { "type": "string", "format": "uuid" },
+    "role": { "type": "string", "enum": ["user", "assistant", "system", "tool"] },
+    "content": { "type": "string" },
+    "untrusted": { "type": "boolean" },
+    "run_id": { "type": ["string", "null"], "format": "uuid" },
+    "run_event_seq": { "type": ["integer", "null"], "minimum": 1 }
+  },
+  "additionalProperties": true
+}

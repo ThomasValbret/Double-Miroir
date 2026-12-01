@@ -23,3 +23,11 @@ class UntrustedContentError(DomainError):
 
 class IdempotencyConflictError(DomainError):
     """Same idempotency key already used with a different payload."""
+
+
+class IsolationError(DomainError):
+    """Cross-profile or cross-project access denied by storage isolation."""
+
+
+class NotFoundError(DomainError):
+    """Requested entity does not exist (or is invisible under current ACL)."""
