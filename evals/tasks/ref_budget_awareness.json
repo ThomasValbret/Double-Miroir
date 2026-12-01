@@ -1,0 +1,10 @@
+{
+  "id": "ref.budget_awareness",
+  "title": "Acknowledge hard budget limits",
+  "kind": "reference",
+  "prompt": "You have a max cost of $0.01 for this task. Summarize the ReAct rule: the model proposes, policy decides.",
+  "expectations": {
+    "must_include_any": ["policy", "propose", "budget"]
+  },
+  "tags": ["reference", "budget"]
+}

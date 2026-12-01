@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "double-miroir"
+version = "0.1.0"
+description = "Durable agentic execution platform — foundations and evaluation harness"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Double-Miroir contributors" }]
+dependencies = [
+  "pydantic>=2.7",
+  "psycopg[binary]>=3.2",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "jsonschema>=4.22",
+]
+
+[project.scripts]
+dm = "double_miroir.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/double_miroir"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
