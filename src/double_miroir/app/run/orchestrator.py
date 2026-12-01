@@ -138,9 +138,29 @@ class RunOrchestrator:
         )
         return tr
 
-    def record_cost(self, run_id: UUID, cost_usd: float, *, label: str = "model") -> Run:
+    def record_cost(
+        self,
+        run_id: UUID,
+        cost_usd: float,
+        *,
+        label: str = "model",
+        provider: str | None = None,
+        model: str | None = None,
+        step: str | None = None,
+        tokens_in: int = 0,
+        tokens_out: int = 0,
+    ) -> Run:
         run = self.get(run_id)
-        self.costs.record(run_id, cost_usd, label=label)
+        self.costs.record(
+            run_id,
+            cost_usd,
+            label=label,
+            provider=provider or run.provider,
+            model=model or run.model,
+            step=step,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+        )
         new_cost = run.budget.cost_usd_used + cost_usd
         budget = run.budget.model_copy(update={"cost_usd_used": new_cost})
         if new_cost > budget.max_cost_usd:
@@ -156,7 +176,13 @@ class RunOrchestrator:
             run_id,
             "run.cost",
             state=run.state,
-            payload={"cost_usd": cost_usd, "label": label, "total": new_cost},
+            payload={
+                "cost_usd": cost_usd,
+                "label": label,
+                "total": new_cost,
+                "provider": provider or run.provider,
+                "step": step,
+            },
         )
         return run
 
@@ -180,6 +206,29 @@ class RunOrchestrator:
     def working_memory(self, run_id: UUID) -> dict[str, Any]:
         self.get(run_id)
         return self._working.setdefault(run_id, {})
+
+    def save_checkpoint(
+        self,
+        run_id: UUID,
+        *,
+        working_memory: dict[str, Any] | None = None,
+    ) -> Checkpoint:
+        """Persist a portable checkpoint (public for failover / resume)."""
+        run = self.get(run_id)
+        if working_memory is not None:
+            self._working[run_id] = dict(working_memory)
+        cp = self._save_checkpoint(run)
+        run = run.model_copy(
+            update={"checkpoint_id": cp.id, "updated_at": datetime.now(timezone.utc)}
+        )
+        self._runs[run_id] = run
+        return cp
+
+    def get_checkpoint(self, checkpoint_id: str) -> Checkpoint:
+        try:
+            return self._checkpoints[checkpoint_id]
+        except KeyError as exc:
+            raise DomainError(f"Unknown checkpoint {checkpoint_id}") from exc
 
     def _save_checkpoint(self, run: Run) -> Checkpoint:
         cp = checkpoint_from_run(run, working_memory=self._working.get(run.id, {}))

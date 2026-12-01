@@ -1,0 +1,15 @@
+{
+  "id": "parity_echo_prefix",
+  "title": "Both mock providers stream a non-empty prefixed reply",
+  "kind": "parity",
+  "prompt": "Explain portable checkpoints",
+  "expectations": {
+    "providers": ["mock-alpha", "mock-beta"],
+    "must_include_any_per_provider": {
+      "mock-alpha": ["alpha:"],
+      "mock-beta": ["beta:"]
+    },
+    "min_chars": 5
+  },
+  "tags": ["parity", "providers", "canary"]
+}

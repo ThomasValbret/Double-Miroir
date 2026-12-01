@@ -20,12 +20,13 @@ Tome 1 sketched a Nim modular monolith. Phase 1 implements the same shape in **P
 | `src/workers/` (research/multimodal) | `src/double_miroir/workers/` |
 | `src/app/` (research) | `src/double_miroir/app/research/` |
 | `src/app/` (multimodal) | `src/double_miroir/app/multimodal/` |
-| `src/adapters/providers/` | `src/double_miroir/adapters/providers/` |
+| `src/adapters/providers/` | `src/double_miroir/adapters/providers/` + `src/double_miroir/app/providers/` |
 | `src/adapters/http/` | `src/double_miroir/adapters/http/` |
 | `src/sandboxd/` | `src/double_miroir/sandboxd/` |
+| collaboration / exploitation | `src/double_miroir/app/collaboration/`, `src/double_miroir/app/ops/` |
 | `sandbox/images/` | `sandbox/images/` |
 | `db/migrations/` | `db/migrations/` |
-| `evals/` | `evals/` |
+| `evals/` | `evals/` (+ parity / canaries) |
 
 ## Invariants enforced in code
 
@@ -50,3 +51,7 @@ Tome 1 sketched a Nim modular monolith. Phase 1 implements the same shape in **P
 - Deep research diversifies source families, fills a coverage matrix, records contradictions, and stops on coverage / cost / no-progress — policy budgets cannot be raised by the model.
 - Research and multimodal workers persist checkpoints before continuing; resume restores working memory without hidden model state.
 - Multimodal image/ASR/TTS providers are stubs; voice sessions support barge-in interrupt under session policy. All retrieved / generated media content stays labeled untrusted.
+- Provider routing uses compatibility packs (quality / cost / risk / residency / tools); the model cannot override policy preferences.
+- Provider failover creates a new run from a portable checkpoint; missing tools/capabilities require explicit degradation acceptance (never silent).
+- Collaboration roles (owner→viewer) gate share / comment / review / approval; self-approval is denied; audit events are recorded.
+- Quotas, rate limits, step/provider cost ledger, and basic retention/export harden exploitation without raising model privileges.

@@ -16,12 +16,24 @@
         "audio": { "type": "boolean" },
         "context_tokens": { "type": "integer", "minimum": 1 },
         "streaming": { "type": "boolean" },
-        "cache_prefix": { "type": "boolean" }
+        "cache_prefix": { "type": "boolean" },
+        "cited_search": { "type": "boolean" },
+        "code_exec": { "type": "boolean" }
       }
     },
     "prompt_adaptation": { "type": "string" },
     "cost_per_1k_tokens_usd": { "type": "number", "minimum": 0 },
-    "resume_strategy": { "type": "string" }
+    "resume_strategy": { "type": "string" },
+    "quality_score": { "type": "number", "minimum": 0, "maximum": 1 },
+    "risk_score": { "type": "number", "minimum": 0, "maximum": 1 },
+    "data_residency": { "type": "string" },
+    "tool_dialect": { "type": "string" },
+    "supported_tools": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "error_rate": { "type": "number", "minimum": 0 },
+    "available": { "type": "boolean" }
   },
   "additionalProperties": true
 }

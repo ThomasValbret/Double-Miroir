@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://double-miroir.dev/schemas/collaboration/membership.json",
+  "title": "ProjectMembership",
+  "type": "object",
+  "required": ["id", "project_id", "profile_id", "role"],
+  "properties": {
+    "id": { "type": "string", "format": "uuid" },
+    "project_id": { "type": "string", "format": "uuid" },
+    "profile_id": { "type": "string", "format": "uuid" },
+    "role": {
+      "type": "string",
+      "enum": ["owner", "admin", "editor", "reviewer", "viewer"]
+    },
+    "space_id": { "type": ["string", "null"], "format": "uuid" },
+    "invited_by": { "type": ["string", "null"], "format": "uuid" },
+    "created_at": { "type": "string", "format": "date-time" }
+  },
+  "additionalProperties": true
+}
