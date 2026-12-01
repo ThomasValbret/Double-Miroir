@@ -1,0 +1,25 @@
+# Architecture notes — Python foundations
+
+Vision document: Project store `docs/architecture-tome-1.md`.
+
+## Adaptation from Tome 1
+
+Tome 1 sketched a Nim modular monolith. Phase 1 implements the same shape in **Python**:
+
+| Tome path | Python layout |
+| --- | --- |
+| `contracts/` | `contracts/` (JSON Schema) |
+| `src/domain/` | `src/double_miroir/domain/` |
+| `src/app/run/` | `src/double_miroir/app/run/` |
+| `src/app/tools/` | `src/double_miroir/app/tools/` |
+| `src/adapters/persistence/` | `src/double_miroir/adapters/persistence/` |
+| `db/migrations/` | `db/migrations/` |
+| `evals/` | `evals/` |
+
+## Invariants enforced in code
+
+- Domain package has no provider/network imports.
+- ReAct transitions validated before persistence.
+- Tool content checked against privilege escalation keys.
+- Side effects go through an idempotent receipt ledger.
+- Orchestrator owns cancel, budget, checkpoint, resume.

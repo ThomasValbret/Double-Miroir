@@ -1,0 +1,102 @@
+"""Minimal CLI: version, demo run, evals list, migrations."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from uuid import uuid4
+
+from double_miroir import __version__
+from double_miroir.app.run import RunOrchestrator
+from double_miroir.domain.states import RunState
+
+
+def cmd_version(_: argparse.Namespace) -> int:
+    print(f"double-miroir {__version__}")
+    return 0
+
+
+def cmd_demo_run(_: argparse.Namespace) -> int:
+    """Exercise the in-memory orchestrator through a short happy path."""
+    orch = RunOrchestrator()
+    run = orch.create_run(
+        conversation_id=uuid4(),
+        profile_id=uuid4(),
+        goal="Smoke demo: reach SYNTHESIZE without tools",
+    )
+    path = [
+        RunState.CONTEXTUALIZE,
+        RunState.PLAN,
+        RunState.SYNTHESIZE,
+        RunState.FINAL_VERIFY,
+        RunState.COMMIT_MEMORY,
+        RunState.COMPLETE,
+    ]
+    for state in path:
+        orch.advance(run.id, state)
+    run = orch.get(run.id)
+    events = orch.journal.list_events(run.id)
+    print(f"run_id={run.id}")
+    print(f"state={run.state.value}")
+    print(f"steps_used={run.budget.steps_used}")
+    print(f"events={len(events)} last_seq={orch.journal.last_seq(run.id)}")
+    return 0
+
+
+def cmd_evals_list(_: argparse.Namespace) -> int:
+    # Import lazily so package install works without evals on PYTHONPATH issues.
+    sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]))
+    from evals.harness import load_cases
+
+    for case in load_cases():
+        print(f"{case.kind}\t{case.id}\t{case.title}")
+    return 0
+
+
+def cmd_migrate(args: argparse.Namespace) -> int:
+    from double_miroir.adapters.persistence.postgres import apply_migrations
+
+    applied = apply_migrations(args.database_url)
+    if not applied:
+        print("No pending migrations.")
+    else:
+        for name in applied:
+            print(f"Applied {name}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="dm", description="Double-Miroir CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_version = sub.add_parser("version", help="Print package version")
+    p_version.set_defaults(func=cmd_version)
+
+    p_demo = sub.add_parser("demo-run", help="Run an in-memory orchestrator smoke path")
+    p_demo.set_defaults(func=cmd_demo_run)
+
+    p_evals = sub.add_parser("evals", help="Evaluation helpers")
+    eval_sub = p_evals.add_subparsers(dest="evals_command", required=True)
+    p_list = eval_sub.add_parser("list", help="List reference and adversarial cases")
+    p_list.set_defaults(func=cmd_evals_list)
+
+    p_migrate = sub.add_parser("migrate", help="Apply PostgreSQL migrations")
+    p_migrate.add_argument(
+        "--database-url",
+        default=None,
+        help="Override DATABASE_URL",
+    )
+    p_migrate.set_defaults(func=cmd_migrate)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    code = args.func(args)
+    raise SystemExit(code)
+
+
+if __name__ == "__main__":
+    main()

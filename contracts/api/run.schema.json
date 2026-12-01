@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://double-miroir.dev/schemas/api/run.json",
+  "title": "Run",
+  "type": "object",
+  "required": ["id", "conversation_id", "profile_id", "state", "budget"],
+  "properties": {
+    "id": { "type": "string", "format": "uuid" },
+    "conversation_id": { "type": "string", "format": "uuid" },
+    "profile_id": { "type": "string", "format": "uuid" },
+    "project_id": { "type": ["string", "null"], "format": "uuid" },
+    "state": { "type": "string" },
+    "goal": { "type": "string" },
+    "budget": {
+      "type": "object",
+      "required": ["max_steps", "max_cost_usd", "max_duration_seconds"],
+      "properties": {
+        "max_steps": { "type": "integer", "minimum": 1 },
+        "max_cost_usd": { "type": "number", "minimum": 0 },
+        "max_duration_seconds": { "type": "integer", "minimum": 1 },
+        "steps_used": { "type": "integer", "minimum": 0 },
+        "cost_usd_used": { "type": "number", "minimum": 0 }
+      }
+    },
+    "checkpoint_id": { "type": ["string", "null"] },
+    "cancel_requested": { "type": "boolean" }
+  },
+  "additionalProperties": true
+}

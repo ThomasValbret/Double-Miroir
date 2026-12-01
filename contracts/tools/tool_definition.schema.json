@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://double-miroir.dev/schemas/tools/tool_definition.json",
+  "title": "ToolDefinition",
+  "type": "object",
+  "required": ["name", "version", "effect_class"],
+  "properties": {
+    "name": { "type": "string", "minLength": 1 },
+    "version": { "type": "string" },
+    "description": { "type": "string" },
+    "input_schema": { "type": "object" },
+    "output_schema": { "type": "object" },
+    "effect_class": {
+      "type": "string",
+      "enum": ["read", "write_reversible", "write_external", "sensitive"]
+    },
+    "requires_approval": { "type": "boolean" },
+    "idempotent": { "type": "boolean" },
+    "timeout_seconds": { "type": "integer", "minimum": 1 },
+    "estimated_cost_usd": { "type": "number", "minimum": 0 }
+  },
+  "additionalProperties": false
+}
