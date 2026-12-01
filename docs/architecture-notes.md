@@ -14,6 +14,7 @@ Tome 1 sketched a Nim modular monolith. Phase 1 implements the same shape in **P
 | `src/app/tools/` | `src/double_miroir/app/tools/` |
 | `src/adapters/persistence/` | `src/double_miroir/adapters/persistence/` |
 | `src/app/prompt/` | `src/double_miroir/app/prompt/` |
+| `src/app/context/` | `src/double_miroir/app/context/` |
 | `src/adapters/providers/` | `src/double_miroir/adapters/providers/` |
 | `src/adapters/http/` | `src/double_miroir/adapters/http/` |
 | `db/migrations/` | `db/migrations/` |
@@ -30,3 +31,6 @@ Tome 1 sketched a Nim modular monolith. Phase 1 implements the same shape in **P
 - Prompt layers are versioned; history/tool content is tagged untrusted.
 - Workspace reads require an acting profile (isolation errors on cross-access).
 - SSE `id` equals `RunEvent.seq` for resume after disconnect.
+- Tool observations and evidence sources stay `untrusted=True`; citations require a retrieved `SourceSpan`.
+- Context builder applies ACL, per-bucket token budgets, provenance, and an assembly hash.
+- Artifacts are versioned outside the message thread (object-store content refs).

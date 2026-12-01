@@ -10,3 +10,6 @@ with these documents; regenerate client types from here when the web UI lands.
 - `events/` — RunEvent
 - `tools/` — ToolDefinition
 - `providers/` — CompatibilityPack
+- `sources/` — Source, SourceSpan
+- `artifacts/` — Artifact
+- `context/` — ContextAssembly

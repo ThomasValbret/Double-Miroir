@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://double-miroir.dev/schemas/sources/source.json",
+  "title": "Source",
+  "type": "object",
+  "required": ["id", "uri", "untrusted"],
+  "properties": {
+    "id": { "type": "string", "format": "uuid" },
+    "uri": { "type": "string", "minLength": 1 },
+    "title": { "type": "string" },
+    "kind": {
+      "type": "string",
+      "enum": ["web", "file", "corpus", "artifact", "other"]
+    },
+    "profile_id": { "type": ["string", "null"], "format": "uuid" },
+    "project_id": { "type": ["string", "null"], "format": "uuid" },
+    "untrusted": { "type": "boolean", "const": true },
+    "metadata": { "type": "object" }
+  },
+  "additionalProperties": true
+}

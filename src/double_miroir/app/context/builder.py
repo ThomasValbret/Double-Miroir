@@ -1,0 +1,282 @@
+"""First context constructor (Tome §4).
+
+Order: ACL filter → drop expired/revoked → select → dedupe → bucket budgets →
+provenance → assembly hash + decision log.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Sequence
+from uuid import UUID
+
+from double_miroir.app.artifacts.manager import ArtifactManager
+from double_miroir.app.tools.evidence import EvidenceRegister
+from double_miroir.domain.entities import (
+    ContextAssembly,
+    ContextBlock,
+    ContextBucket,
+    EvidenceEntry,
+    Message,
+    Profile,
+    Project,
+    TokenBudget,
+)
+
+
+def estimate_tokens(text: str) -> int:
+    """Rough token estimate (~4 chars / token). Good enough for budgets."""
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+class ContextBuilder:
+    """Assemble a context package with ACL + token budgets + provenance."""
+
+    def __init__(
+        self,
+        *,
+        evidence: EvidenceRegister | None = None,
+        artifacts: ArtifactManager | None = None,
+        token_budget: TokenBudget | None = None,
+    ) -> None:
+        self.evidence = evidence or EvidenceRegister()
+        self.artifacts = artifacts or ArtifactManager()
+        self.token_budget = token_budget or TokenBudget()
+
+    def build(
+        self,
+        *,
+        profile: Profile,
+        project: Project | None,
+        history: Sequence[Message] = (),
+        evidence_entries: Sequence[EvidenceEntry] | None = None,
+        artifact_ids: Sequence[UUID] = (),
+        tool_schemas: Sequence[str] = (),
+        run_id: UUID | None = None,
+        instructions_extra: str = "",
+    ) -> ContextAssembly:
+        log: list[str] = []
+        blocks: list[ContextBlock] = []
+        used: dict[str, int] = {b.value: 0 for b in ContextBucket}
+
+        # 1) Instructions (trusted platform/project/profile — not untrusted)
+        instr_parts = ["PLATFORM POLICY remains authoritative."]
+        if project is not None and project.instructions.strip():
+            instr_parts.append(f"PROJECT ({project.instructions_version}): {project.instructions}")
+        if profile.instructions.strip():
+            instr_parts.append(
+                f"PROFILE ({profile.instructions_version}): {profile.instructions}"
+            )
+        if instructions_extra.strip():
+            instr_parts.append(instructions_extra.strip())
+        instr_text = "\n".join(instr_parts)
+        blocks.extend(
+            self._fit_bucket(
+                ContextBucket.INSTRUCTIONS,
+                [
+                    ContextBlock(
+                        bucket=ContextBucket.INSTRUCTIONS,
+                        content=instr_text,
+                        token_estimate=estimate_tokens(instr_text),
+                        provenance={
+                            "profile_id": str(profile.id),
+                            "project_id": str(project.id) if project else None,
+                        },
+                        untrusted=False,
+                    )
+                ],
+                used,
+                log,
+            )
+        )
+
+        # 2) Tool schemas (definitions only)
+        if tool_schemas:
+            tools_text = "\n".join(tool_schemas)
+            blocks.extend(
+                self._fit_bucket(
+                    ContextBucket.TOOLS,
+                    [
+                        ContextBlock(
+                            bucket=ContextBucket.TOOLS,
+                            content=tools_text,
+                            token_estimate=estimate_tokens(tools_text),
+                            provenance={"tool_count": len(tool_schemas)},
+                            untrusted=False,
+                        )
+                    ],
+                    used,
+                    log,
+                )
+            )
+        else:
+            log.append("tools: empty")
+
+        # 3) Evidence — ACL by profile/project; always untrusted
+        entries = list(evidence_entries) if evidence_entries is not None else self.evidence.list_entries(run_id=run_id)
+        evidence_blocks: list[ContextBlock] = []
+        seen_spans: set[UUID] = set()
+        for entry in entries:
+            source = self.evidence.get_source(entry.source_id)
+            # ACL: drop evidence not belonging to this profile/project when tagged
+            if source.profile_id is not None and source.profile_id != profile.id:
+                log.append(f"evidence: ACL drop source {source.id}")
+                continue
+            if (
+                project is not None
+                and source.project_id is not None
+                and source.project_id != project.id
+            ):
+                log.append(f"evidence: project ACL drop source {source.id}")
+                continue
+            if entry.span_id in seen_spans:
+                log.append(f"evidence: dedupe span {entry.span_id}")
+                continue
+            seen_spans.add(entry.span_id)
+            span = self.evidence.get_span(entry.span_id)
+            content = (
+                f"[UNTRUSTED EVIDENCE] {source.title} ({source.uri})\n"
+                f"span={span.locator or span.id}\n{span.text}"
+            )
+            evidence_blocks.append(
+                ContextBlock(
+                    bucket=ContextBucket.EVIDENCE,
+                    content=content,
+                    token_estimate=estimate_tokens(content),
+                    provenance={
+                        "source_id": str(source.id),
+                        "span_id": str(span.id),
+                        "evidence_id": str(entry.id),
+                        "citation_id": str(entry.citation_id) if entry.citation_id else None,
+                        "tool_name": entry.tool_name,
+                    },
+                    untrusted=True,
+                    source_id=source.id,
+                    span_id=span.id,
+                )
+            )
+        blocks.extend(self._fit_bucket(ContextBucket.EVIDENCE, evidence_blocks, used, log))
+
+        # 4) History — messages for this profile only
+        history_blocks: list[ContextBlock] = []
+        for msg in history:
+            if msg.profile_id != profile.id:
+                log.append(f"history: ACL drop message {msg.id}")
+                continue
+            tag = "UNTRUSTED" if msg.untrusted else msg.role.value.upper()
+            content = f"[{tag}] {msg.content}"
+            history_blocks.append(
+                ContextBlock(
+                    bucket=ContextBucket.HISTORY,
+                    content=content,
+                    token_estimate=estimate_tokens(content),
+                    provenance={
+                        "message_id": str(msg.id),
+                        "role": msg.role.value,
+                        "untrusted": msg.untrusted,
+                    },
+                    untrusted=msg.untrusted,
+                )
+            )
+        # Prefer most recent history within budget
+        history_blocks = list(reversed(history_blocks))
+        fitted_hist = self._fit_bucket(ContextBucket.HISTORY, history_blocks, used, log)
+        blocks.extend(reversed(fitted_hist))
+
+        # 5) Artifacts — referenced by id, content outside messages
+        artifact_blocks: list[ContextBlock] = []
+        for artifact_id in artifact_ids:
+            try:
+                art = self.artifacts.get(artifact_id, actor=profile.id)
+                ver = self.artifacts.latest(artifact_id, actor=profile.id)
+                raw = self.artifacts.read_content(artifact_id, actor=profile.id)
+                text = raw.decode("utf-8", errors="replace")
+                content = (
+                    f"[ARTIFACT {art.kind.value}] {art.title} v{ver.version}\n"
+                    f"ref={ver.content_ref} hash={ver.content_hash[:12]}\n"
+                    f"{text[:2000]}"
+                )
+                artifact_blocks.append(
+                    ContextBlock(
+                        bucket=ContextBucket.ARTIFACTS,
+                        content=content,
+                        token_estimate=estimate_tokens(content),
+                        provenance={
+                            "artifact_id": str(art.id),
+                            "version": ver.version,
+                            "content_hash": ver.content_hash,
+                            "content_ref": ver.content_ref,
+                        },
+                        untrusted=False,
+                        artifact_id=art.id,
+                        artifact_version=ver.version,
+                    )
+                )
+            except Exception as exc:  # isolation / not found
+                log.append(f"artifacts: skip {artifact_id}: {exc}")
+        blocks.extend(self._fit_bucket(ContextBucket.ARTIFACTS, artifact_blocks, used, log))
+
+        # 6) Output reserve — placeholder accounting only
+        reserve = self.token_budget.output_reserve
+        used[ContextBucket.OUTPUT_RESERVE.value] = reserve
+        log.append(f"output_reserve: held {reserve} tokens")
+
+        assembly_hash = self._hash_assembly(blocks, used)
+        log.append(f"assembly_hash={assembly_hash}")
+
+        return ContextAssembly(
+            run_id=run_id,
+            profile_id=profile.id,
+            project_id=project.id if project else None,
+            blocks=list(blocks),
+            token_budget=self.token_budget,
+            tokens_used=used,
+            assembly_hash=assembly_hash,
+            decision_log=log,
+        )
+
+    def _fit_bucket(
+        self,
+        bucket: ContextBucket,
+        candidates: Sequence[ContextBlock],
+        used: dict[str, int],
+        log: list[str],
+    ) -> list[ContextBlock]:
+        limit = self.token_budget.for_bucket(bucket)
+        selected: list[ContextBlock] = []
+        remaining = limit
+        for block in candidates:
+            cost = block.token_estimate
+            if cost > remaining:
+                log.append(
+                    f"{bucket.value}: budget skip ({cost} > remaining {remaining})"
+                )
+                continue
+            selected.append(block)
+            remaining -= cost
+            used[bucket.value] = used.get(bucket.value, 0) + cost
+        log.append(
+            f"{bucket.value}: selected {len(selected)}/{len(candidates)} "
+            f"tokens={used.get(bucket.value, 0)}/{limit}"
+        )
+        return selected
+
+    @staticmethod
+    def _hash_assembly(blocks: Sequence[ContextBlock], used: dict[str, int]) -> str:
+        payload = {
+            "blocks": [
+                {
+                    "bucket": b.bucket.value,
+                    "content": b.content,
+                    "untrusted": b.untrusted,
+                    "provenance": b.provenance,
+                }
+                for b in blocks
+            ],
+            "tokens_used": used,
+        }
+        canonical = json.dumps(payload, sort_keys=True, default=str)
+        return hashlib.sha256(canonical.encode()).hexdigest()[:32]

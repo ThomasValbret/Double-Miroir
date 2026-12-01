@@ -82,6 +82,62 @@ def cmd_demo_chat(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_demo_read(_: argparse.Namespace) -> int:
+    """Phase-3 smoke: cited search, file read, artifact, context assembly."""
+    from double_miroir.app.context import ContextBuilder
+    from double_miroir.app.tools import build_read_tool_stack
+    from double_miroir.domain.entities import ArtifactKind, Profile, Project
+
+    stack = build_read_tool_stack()
+    profile = Profile(account_id=__import__("uuid").uuid4(), display_name="Demo")
+    project = Project(owner_profile_id=profile.id, name="Read demo")
+
+    search = stack.invoker.invoke(
+        "search.cited",
+        {
+            "query": "assembly hash",
+            "profile_id": str(profile.id),
+            "project_id": str(project.id),
+        },
+        idempotency_key="demo-search",
+    )
+    stack.files.put_fixture(
+        "brief.md",
+        b"# Brief\n\nCitations must match retrieved spans.\n",
+    )
+    file_read = stack.invoker.invoke(
+        "files.read",
+        {
+            "filename": "brief.md",
+            "profile_id": str(profile.id),
+            "project_id": str(project.id),
+        },
+        idempotency_key="demo-file",
+    )
+    art, ver = stack.artifacts.create(
+        profile_id=profile.id,
+        project_id=project.id,
+        title="Canvas notes",
+        content="Artifact content stays outside messages.",
+        kind=ArtifactKind.CANVAS,
+    )
+    assembly = ContextBuilder(
+        evidence=stack.evidence,
+        artifacts=stack.artifacts,
+    ).build(
+        profile=profile,
+        project=project,
+        artifact_ids=[art.id],
+        tool_schemas=[t.name for t in stack.registry.list()],
+    )
+    print(f"search_hits={search.output.get('hit_count')}")
+    print(f"file_ok={file_read.output.get('ok')} untrusted={file_read.output.get('untrusted')}")
+    print(f"artifact={art.id} v{ver.version} ref={ver.content_ref}")
+    print(f"assembly_hash={assembly.assembly_hash}")
+    print(f"blocks={len(assembly.blocks)} evidence_entries={len(stack.evidence.list_entries())}")
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -124,6 +180,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_chat = sub.add_parser("demo-chat", help="Conversational slice with mock provider")
     p_chat.set_defaults(func=cmd_demo_chat)
+
+    p_read = sub.add_parser(
+        "demo-read",
+        help="Phase-3 read tools, artefacts, and context builder smoke path",
+    )
+    p_read.set_defaults(func=cmd_demo_read)
 
     p_serve = sub.add_parser("serve", help="Start the HTTP + SSE API")
     p_serve.add_argument("--host", default="127.0.0.1")
