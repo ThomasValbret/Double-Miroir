@@ -553,12 +553,162 @@ def cmd_demo_ops(_: argparse.Namespace) -> int:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    import os
+
     import uvicorn
 
     from double_miroir.adapters.http import create_app
 
-    uvicorn.run(create_app(), host=args.host, port=args.port, log_level="info")
+    kwargs: dict = {
+        "host": args.host,
+        "port": args.port,
+        "log_level": "info",
+    }
+    if args.tls or args.ssl_certfile:
+        os.environ["DM_TLS"] = "1"
+        cert = args.ssl_certfile
+        key = args.ssl_keyfile
+        if not cert or not key:
+            raise SystemExit("--tls requires --ssl-certfile and --ssl-keyfile")
+        kwargs["ssl_certfile"] = cert
+        kwargs["ssl_keyfile"] = key
+    uvicorn.run(create_app(), **kwargs)
     return 0
+
+
+def cmd_seed_admin(args: argparse.Namespace) -> int:
+    import os
+    from uuid import uuid4
+
+    os.environ["DM_ALLOW_PLAIN_PASSWORD"] = "1"
+    from double_miroir.app.auth import AuthService, PasswordHasher
+
+    auth = AuthService()
+    account, profile = auth.seed_admin(
+        email=args.email, password=args.password, display_name=args.display_name
+    )
+    print(f"admin_email={account.email}")
+    print(f"admin_account_id={account.id}")
+    print(f"admin_profile_id={profile.id}")
+
+    dsn = args.database_url or os.environ.get("DATABASE_URL")
+    if dsn:
+        try:
+            from double_miroir.adapters.persistence.postgres import Postgres
+
+            pg = Postgres(dsn)
+            pw_hash = PasswordHasher().hash(args.password)
+            pg.execute(
+                """
+                INSERT INTO accounts (id, email, password_hash, password_algo, is_admin)
+                VALUES (%s, %s, %s, 'scrypt', true)
+                ON CONFLICT (email) DO UPDATE SET
+                  password_hash = EXCLUDED.password_hash,
+                  password_algo = EXCLUDED.password_algo,
+                  is_admin = true,
+                  updated_at = now()
+                """,
+                (str(account.id), account.email, pw_hash),
+            )
+            pg.execute(
+                """
+                INSERT INTO profiles (id, account_id, display_name)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (id) DO NOTHING
+                """,
+                (str(profile.id), str(account.id), args.display_name),
+            )
+            # If account id collided on email, ensure a profile row exists for that account.
+            rows = pg.fetchall(
+                "SELECT id FROM accounts WHERE email = %s",
+                (account.email,),
+            )
+            if rows:
+                acc_id = str(rows[0][0])
+                existing = pg.fetchall(
+                    "SELECT id FROM profiles WHERE account_id = %s LIMIT 1",
+                    (acc_id,),
+                )
+                if not existing:
+                    pg.execute(
+                        """
+                        INSERT INTO profiles (id, account_id, display_name)
+                        VALUES (%s, %s, %s)
+                        """,
+                        (str(uuid4()), acc_id, args.display_name),
+                    )
+            pg.close()
+            print("postgres_seed=ok")
+        except Exception as exc:  # noqa: BLE001
+            print(f"postgres_seed=skipped ({type(exc).__name__})")
+    else:
+        print("postgres_seed=skipped (no DATABASE_URL)")
+    return 0
+
+
+
+def cmd_smoke_gemini(_: argparse.Namespace) -> int:
+    """Real Gemini smoke: embedding + classify + short chat. Never logs the key."""
+    import os
+
+    from double_miroir.adapters.providers.gemini import from_env
+    from double_miroir.adapters.providers.gateway import ProviderGateway
+    from double_miroir.app.classifiers import ClassifierService
+    from double_miroir.app.embeddings import EmbeddingService
+
+    present = bool(
+        (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+    )
+    print(f"gemini_key_present={present}")
+    provider = from_env()
+    if provider is None:
+        print("gemini_provider=unavailable")
+        print("smoke_ok=false")
+        return 1
+    print(f"gemini_model={provider.pack.model}")
+
+    gateway = ProviderGateway()
+    emb = EmbeddingService(gateway, default_provider="gemini")
+    emb_res = emb.embed("Double-Miroir smoke embedding", provider="gemini")
+    print(
+        f"embedding_provider={emb_res.provider} dims={emb_res.dims} stub={emb_res.stub}"
+    )
+
+    clf = ClassifierService(gateway, default_provider="gemini")
+    clf_res = clf.classify_intent("Lis le fichier notes.md et résume", provider="gemini")
+    print(
+        f"classify_provider={clf_res.provider} stub={clf_res.stub} "
+        f"fichiers={clf_res.labels.get('fichiers')}"
+    )
+
+    text = ""
+    chat_error = ""
+    try:
+        from double_miroir.adapters.providers.base import CompletionRequest
+
+        chat = provider.complete(
+            CompletionRequest(
+                messages=[{"role": "user", "content": "Réponds en un seul mot: pong"}],
+                temperature=0.0,
+                # Gemini 3.x may spend budget on internal thoughts — keep headroom.
+                max_tokens=64,
+            )
+        )
+        text = (chat.text or "").strip()
+    except Exception as exc:  # noqa: BLE001 — report without secrets
+        chat_error = type(exc).__name__
+    print(f"chat_chars={len(text)} chat_preview={text[:80]!r} chat_error={chat_error or 'none'}")
+    real = (
+        (not emb_res.stub)
+        or (not clf_res.stub and bool(clf_res.raw_text))
+        or bool(text)
+    )
+    print(f"smoke_real={real}")
+    print(f"smoke_ok={real}")
+    return 0 if real else 1
+
+
+
 
 
 def cmd_evals_list(_: argparse.Namespace) -> int:
@@ -628,7 +778,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve = sub.add_parser("serve", help="Start the HTTP + SSE API")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8080)
+    p_serve.add_argument(
+        "--tls",
+        action="store_true",
+        help="Serve HTTPS (requires --ssl-certfile/--ssl-keyfile)",
+    )
+    p_serve.add_argument("--ssl-certfile", default=None)
+    p_serve.add_argument("--ssl-keyfile", default=None)
     p_serve.set_defaults(func=cmd_serve)
+
+    p_seed = sub.add_parser("seed-admin", help="Bootstrap a local admin account")
+    p_seed.add_argument("--email", default="admin@localhost")
+    p_seed.add_argument("--password", default="change-me-now")
+    p_seed.add_argument("--display-name", default="Admin")
+    p_seed.add_argument("--database-url", default=None)
+    p_seed.set_defaults(func=cmd_seed_admin)
+
+    p_smoke = sub.add_parser(
+        "smoke-gemini",
+        help="Real Gemini smoke (embedding/classify/chat); never prints the key",
+    )
+    p_smoke.set_defaults(func=cmd_smoke_gemini)
 
     p_evals = sub.add_parser("evals", help="Evaluation helpers")
     eval_sub = p_evals.add_subparsers(dest="evals_command", required=True)
@@ -644,6 +814,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_migrate.set_defaults(func=cmd_migrate)
 
     return parser
+
 
 
 def main(argv: list[str] | None = None) -> None:

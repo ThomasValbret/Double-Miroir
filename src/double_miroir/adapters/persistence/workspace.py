@@ -63,6 +63,11 @@ class WorkspaceStore:
         except KeyError as exc:
             raise NotFoundError(f"Unknown profile {profile_id}") from exc
 
+    def ensure_account_profile(self, account: Account, profile: Profile) -> None:
+        """Register an auth-created account/profile into the workspace ACL store."""
+        self._accounts[account.id] = account
+        self._profiles[profile.id] = profile
+
     # --- projects ------------------------------------------------------------
 
     def create_project(

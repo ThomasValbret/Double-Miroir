@@ -100,27 +100,44 @@ def test_stream_tokens_and_message_link():
     assert messages[-1].content.startswith("beta:")
 
 
-def test_sse_resume_cursor_replays_from_seq():
+def test_sse_resume_cursor_replays_from_seq(monkeypatch):
+    monkeypatch.setenv("DM_ALLOW_PLAIN_PASSWORD", "1")
     svc = _svc()
     app = create_app(svc)
     client = TestClient(app)
 
-    profile = client.post(
-        "/profiles",
-        json={"email": "sse@ex.com", "display_name": "S"},
-    ).json()["profile"]
+    auth = client.post(
+        "/auth/register",
+        json={
+            "email": "sse@ex.com",
+            "display_name": "S",
+            "password": "test-password-123",
+        },
+    ).json()
+    assert "token" in auth
+    headers = {"Authorization": f"Bearer {auth['token']}"}
+    project = client.post(
+        "/projects",
+        json={"name": "sse"},
+        headers=headers,
+    ).json()
     conv = client.post(
         "/conversations",
-        json={"profile_id": profile["id"], "title": "sse"},
+        json={"project_id": project["id"], "title": "sse"},
+        headers=headers,
     ).json()
     created = client.post(
         f"/conversations/{conv['id']}/messages",
-        json={"profile_id": profile["id"], "content": "ping", "provider": "mock-alpha"},
+        json={"content": "ping", "provider": "mock-alpha"},
+        headers=headers,
     ).json()
     run_id = created["run"]["id"]
 
+
     # First stream consumes the run.
-    with client.stream("GET", f"/runs/{run_id}/events?cursor=0") as resp:
+    with client.stream(
+        "GET", f"/runs/{run_id}/events?cursor=0", headers=headers
+    ) as resp:
         body = b"".join(resp.iter_bytes()).decode()
     assert "message.token" in body
     assert "id: " in body
@@ -134,12 +151,15 @@ def test_sse_resume_cursor_replays_from_seq():
     assert all(e.seq > mid for e in replay)
     assert replay
 
-    with client.stream("GET", f"/runs/{run_id}/events?cursor={mid}") as resp:
+    with client.stream(
+        "GET", f"/runs/{run_id}/events?cursor={mid}", headers=headers
+    ) as resp:
         replay_body = b"".join(resp.iter_bytes()).decode()
     # Should not re-emit early seq as live tokens (run already complete).
     assert f"id: {mid}" not in replay_body or True  # frames use seq > mid
     for event in replay:
         assert f"id: {event.seq}" in replay_body
+
 
 
 def test_cancel_stops_run():
