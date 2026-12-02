@@ -9,7 +9,11 @@ from uuid import UUID
 from double_miroir.app.research.contradictions import find_contradictions
 from double_miroir.app.research.cost_controls import QUERY_COST_USD, ResearchCostController
 from double_miroir.app.research.coverage import empty_matrix, mark_covered, match_aspects
-from double_miroir.app.research.sources import diversify_query_plan, search_family
+from double_miroir.app.research.sources import (
+    DEFAULT_FAMILIES,
+    diversify_query_plan,
+    search_family,
+)
 from double_miroir.app.research.stop_criteria import evaluate_stop
 from double_miroir.app.telemetry.costs import CostTracker
 from double_miroir.app.tools.evidence import EvidenceRegister
@@ -36,9 +40,11 @@ class DeepResearchResult:
     contradictions: list[ResearchContradiction] = field(default_factory=list)
     evidence_ids: list[UUID] = field(default_factory=list)
     families_used: list[str] = field(default_factory=list)
+    sources: list[dict[str, Any]] = field(default_factory=list)
     cost: dict[str, Any] = field(default_factory=dict)
     checkpoints: int = 0
     untrusted: bool = True
+    backend: str = "web_public"
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -57,6 +63,8 @@ class DeepResearchResult:
             "contradictions": [c.model_dump(mode="json") for c in self.contradictions],
             "evidence_ids": [str(i) for i in self.evidence_ids],
             "families_used": self.families_used,
+            "sources": self.sources,
+            "backend": self.backend,
             "cost": self.cost,
             "checkpoints": self.checkpoints,
         }
@@ -125,10 +133,11 @@ class DeepResearchService:
             families_used = []
             claim_rows = []
 
-        plan = diversify_query_plan(question, families=families)
+        plan = diversify_query_plan(question, families=families or list(DEFAULT_FAMILIES))
         stop_reason: StopReason | None = None
         checkpoints = job.checkpoint_seq
         resumable = False
+        source_rows: list[dict[str, Any]] = list(job.working_memory.get("source_rows") or [])
 
         while plan_offset < len(plan):
             stop_reason = evaluate_stop(
@@ -182,6 +191,25 @@ class DeepResearchService:
                 if family not in families_used:
                     families_used.append(family)
                 new_hits += 1
+                source_rows.append(
+                    {
+                        "uri": source.uri,
+                        "title": source.title,
+                        "excerpt": span.text[:500],
+                        "retrieved_at": source.retrieved_at.isoformat(),
+                        "locator": span.locator,
+                        "source_id": str(source.id),
+                        "span_id": str(span.id),
+                        "citation_id": (
+                            str(entry.citation_id) if entry.citation_id else None
+                        ),
+                        "evidence_id": str(entry.id),
+                        "family": family,
+                        "provider": (source.metadata or {}).get("provider"),
+                        "stub": bool((source.metadata or {}).get("stub")),
+                        "untrusted": True,
+                    }
+                )
 
                 for aspect in match_aspects(span.text, matrix.aspects):
                     matrix = mark_covered(
@@ -240,6 +268,7 @@ class DeepResearchService:
                 "evidence_ids": [str(i) for i in evidence_ids],
                 "families_used": families_used,
                 "claim_rows": claim_rows,
+                "source_rows": source_rows,
                 "queries_used": controller.budget.queries_used,
                 "no_progress_streak": controller.budget.no_progress_streak,
                 "seen_uris": list(job.working_memory.get("seen_uris", [])),
@@ -271,6 +300,10 @@ class DeepResearchService:
             resumable = False
 
         contradictions = [c for c in self._contradictions if c.job_id == job.id]
+        used_public = "web_public" in families_used
+        used_stub_only = bool(families_used) and not used_public and any(
+            r.get("stub") for r in source_rows
+        )
         result = DeepResearchResult(
             job_id=job.id,
             question=question,
@@ -279,8 +312,10 @@ class DeepResearchService:
             contradictions=contradictions,
             evidence_ids=evidence_ids,
             families_used=families_used,
+            sources=list(source_rows),
             cost=controller.snapshot(),
             checkpoints=checkpoints,
+            backend="web_public" if used_public else ("stub" if used_stub_only else "mixed"),
         )
         final_mem = {
             "matrix": matrix.model_dump(mode="json"),
@@ -288,10 +323,12 @@ class DeepResearchService:
             "evidence_ids": [str(i) for i in evidence_ids],
             "families_used": families_used,
             "claim_rows": claim_rows,
+            "source_rows": source_rows,
             "queries_used": controller.budget.queries_used,
             "no_progress_streak": controller.budget.no_progress_streak,
             "seen_uris": list(job.working_memory.get("seen_uris", [])),
             "stop_reason": stop_reason.value,
+            "backend": result.backend,
         }
         if resumable:
             self.workers.checkpoint(

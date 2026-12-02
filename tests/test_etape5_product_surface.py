@@ -15,18 +15,21 @@ from double_miroir.domain.entities import MessageRole, Source, SourceKind, Sourc
 from double_miroir.domain.states import RunState
 
 
-def test_capabilities_mark_deep_research_unavailable_without_web_backend(monkeypatch):
+def test_capabilities_mark_deep_research_harness_without_paid_api(monkeypatch):
     for key in (
         "TAVILY_API_KEY",
         "BRAVE_SEARCH_API_KEY",
         "SERPER_API_KEY",
         "BING_SEARCH_API_KEY",
+        "DM_RESEARCH_OFFLINE",
+        "DM_RESEARCH_STUB_FALLBACK",
     ):
         monkeypatch.delenv(key, raising=False)
     snap = capabilities_snapshot()
     by_id = {c["id"]: c for c in snap["capabilities"]}
-    assert by_id["research.deep"]["status"] == "unavailable"
-    assert by_id["research.deep"].get("demo_stub") is True
+    assert by_id["research.deep"]["status"] == "harness"
+    assert by_id["research.deep"].get("demo_stub") is not True
+    assert by_id["research.deep"].get("backend") == "web_public"
     assert by_id["chat.streaming"]["status"] == "qualified"
     assert "unavailable" in snap["legend"]
 

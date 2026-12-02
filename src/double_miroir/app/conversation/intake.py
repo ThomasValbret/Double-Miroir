@@ -55,6 +55,8 @@ class IntentRoute:
     def tool_names(self) -> list[str]:
         names: list[str] = []
         if self.recherche_web:
+            # Deep research (public web, no paid API) + light cited corpus search.
+            names.append("research.deep")
             names.append("search.cited")
         if self.code:
             names.append("code.exec")
@@ -88,7 +90,22 @@ def _extract_json(text: str) -> dict:
 
 def _heuristic_intent(message: str) -> IntentRoute:
     lower = message.lower()
-    web = any(k in lower for k in ("cherche", "search", "web", "actualité", "news"))
+    web = any(
+        k in lower
+        for k in (
+            "cherche",
+            "search",
+            "web",
+            "actualité",
+            "news",
+            "recherche approfondie",
+            "deep research",
+            "enquête",
+            "sources",
+            "cite",
+            "citations",
+        )
+    )
     code = any(k in lower for k in ("code", "python", "exécute", "execute", "script"))
     mem = any(k in lower for k in ("souviens", "mémoire", "memory", "rappelle"))
     files = any(k in lower for k in ("fichier", "file", "pdf", "document"))

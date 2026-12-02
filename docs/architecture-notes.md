@@ -52,7 +52,7 @@ Tome 1 sketched a Nim modular monolith. Phase 1 implements the same shape in **P
 - Canvas edits pin the chosen version (+diff) for the next turn’s context assembly (run/message/artefact linked).
 - Thread search is lexical over titles/messages (ACL-scoped); Markdown citation footnotes render from retrieved spans only.
 - Memory search always requires actor==profile ACL filters; project-scoped rows stay isolated.
-- Deep research still uses synthetic corpora until real search backends are wired; do not claim live web coverage.
+- Deep research uses a **public-web** backend by default (DuckDuckGo HTML + Wikipedia + page fetch) — no Tavily/Brave/Serper/Bing key required. Synthetic corpora remain for offline demos (`DM_RESEARCH_STUB_FALLBACK=1`). Capability status: `harness` (not qualified until broader live bake).
 - Étape 5 UI: Markdown/code fences, citations navigables, édition/régénération avec filiation (`parent_message_id` / `supersedes` / `hidden`), panneau `/capabilities` (qualified|harness|experimental|unavailable).
 - Stubs (OAuth, multimodal, deep research web) are demo-only — surfaced as experimental/unavailable, never as qualified.
 - Connectors use minimal OAuth scope stubs (opaque handles), incremental sync cursors, revoke, source ACL propagation, and resync.

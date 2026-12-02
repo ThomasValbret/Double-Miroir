@@ -24,9 +24,12 @@ def capability_catalog() -> list[dict[str, Any]]:
     gemini = _env("GEMINI_API_KEY", "GOOGLE_API_KEY")
     anthropic = _env("ANTHROPIC_API_KEY")
     mistral = _env("MISTRAL_API_KEY")
-    web_search_backend = _env(
+    # Paid search APIs are optional; public-web backend needs no key.
+    paid_web = _env(
         "TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "SERPER_API_KEY", "BING_SEARCH_API_KEY"
     )
+    offline = os.environ.get("DM_RESEARCH_OFFLINE", "0") == "1"
+    stub_fallback = os.environ.get("DM_RESEARCH_STUB_FALLBACK", "0") == "1"
 
     return [
         {
@@ -116,14 +119,30 @@ def capability_catalog() -> list[dict[str, Any]]:
         {
             "id": "research.deep",
             "label": "Deep research",
-            "status": "unavailable" if not web_search_backend else "experimental",
-            "detail": (
-                "Pas de backend web branchable (Tavily/Brave/Serper/Bing). "
-                "Le harnais utilise des corpus synthétiques réservés aux démos."
-                if not web_search_backend
-                else "Backend web détecté — activer avec prudence (expérimental)."
+            "status": (
+                "experimental"
+                if offline and stub_fallback
+                else ("unavailable" if offline else "harness")
             ),
-            "demo_stub": not web_search_backend,
+            "detail": (
+                "Mode offline + stub fallback (démo) — ne pas présenter comme qualified."
+                if offline and stub_fallback
+                else (
+                    "Recherche désactivée (DM_RESEARCH_OFFLINE=1)."
+                    if offline
+                    else (
+                        "Backend public sans clé payante : DuckDuckGo HTML + Wikipédia + "
+                        "fetch de pages. Citations liées aux SourceSpan. "
+                        + (
+                            "Clés Tavily/Brave optionnelles non requises."
+                            if not paid_web
+                            else "Clé search payante aussi détectée (optionnelle)."
+                        )
+                    )
+                )
+            ),
+            "demo_stub": bool(offline and stub_fallback),
+            "backend": "web_public" if not offline else ("stub_fallback" if stub_fallback else "off"),
         },
         {
             "id": "multimodal.media",

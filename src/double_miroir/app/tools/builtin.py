@@ -1,10 +1,13 @@
-"""Register phase-3 read tools into the existing registry + policy stack."""
+"""Register read + research tools into the existing registry + policy stack."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
+from uuid import UUID
 
 from double_miroir.app.artifacts.manager import ArtifactManager
+from double_miroir.app.research.deep_search import DeepResearchService
 from double_miroir.app.tools.evidence import EvidenceRegister
 from double_miroir.app.tools.files import FileReadTool
 from double_miroir.app.tools.invoke import ToolInvoker
@@ -12,7 +15,9 @@ from double_miroir.app.tools.policy import ToolPolicy
 from double_miroir.app.tools.receipts import ReceiptLedger
 from double_miroir.app.tools.registry import ToolDefinition, ToolRegistry
 from double_miroir.app.tools.search import CitedSearchTool
+from double_miroir.domain.entities import ResearchBudget
 from double_miroir.domain.receipts import EffectClass
+from double_miroir.workers.base import DurableWorkerStore
 
 
 @dataclass
@@ -27,6 +32,7 @@ class ReadToolStack:
     search: CitedSearchTool
     files: FileReadTool
     artifacts: ArtifactManager
+    research: DeepResearchService
 
 
 def build_read_tool_stack(*, allow_sensitive: bool = False) -> ReadToolStack:
@@ -34,6 +40,8 @@ def build_read_tool_stack(*, allow_sensitive: bool = False) -> ReadToolStack:
     search = CitedSearchTool(evidence)
     files = FileReadTool(evidence)
     artifacts = ArtifactManager()
+    workers = DurableWorkerStore()
+    research = DeepResearchService(evidence=evidence, workers=workers)
 
     registry = ToolRegistry()
     registry.register(
@@ -102,6 +110,84 @@ def build_read_tool_stack(*, allow_sensitive: bool = False) -> ReadToolStack:
         handler=files.as_read_handler(),
     )
 
+    def _uuid(raw: Any) -> UUID | None:
+        return UUID(str(raw)) if raw else None
+
+    def _research_deep(payload: dict[str, Any]) -> dict[str, Any]:
+        question = str(payload.get("question") or payload.get("query") or "")
+        if not question.strip():
+            return {"ok": False, "untrusted": True, "error": "question required"}
+        budget_raw = payload.get("budget") or {}
+        budget = ResearchBudget(
+            max_queries=int(budget_raw.get("max_queries", 8)),
+            max_steps=int(budget_raw.get("max_steps", 12)),
+            max_cost_usd=float(budget_raw.get("max_cost_usd", 0.5)),
+            min_coverage=float(budget_raw.get("min_coverage", 0.6)),
+            max_no_progress_steps=int(budget_raw.get("max_no_progress_steps", 3)),
+        )
+        families = payload.get("families")
+        result = research.run(
+            question,
+            run_id=_uuid(payload.get("run_id")),
+            profile_id=_uuid(payload.get("profile_id")),
+            project_id=_uuid(payload.get("project_id")),
+            budget=budget,
+            families=list(families) if isinstance(families, list) else None,
+            job_id=_uuid(payload.get("job_id")),
+        )
+        return result.as_dict()
+
+    def _research_status(payload: dict[str, Any]) -> dict[str, Any]:
+        job_id = _uuid(payload.get("job_id"))
+        if job_id is None:
+            return {"ok": False, "untrusted": True, "error": "job_id required"}
+        return research.status(job_id)
+
+    registry.register(
+        ToolDefinition(
+            name="research.deep",
+            version="0.9.0",
+            description=(
+                "Deep durable research without paid search APIs: public web "
+                "(DuckDuckGo HTML + Wikipedia + page fetch) + local corpus. "
+                "Returns sources with URL/title/excerpt/timestamp and span-linked citations."
+            ),
+            input_schema={
+                "type": "object",
+                "required": ["question"],
+                "properties": {
+                    "question": {"type": "string"},
+                    "query": {"type": "string"},
+                    "budget": {"type": "object"},
+                    "families": {"type": "array", "items": {"type": "string"}},
+                    "job_id": {"type": "string"},
+                    "run_id": {"type": "string"},
+                    "profile_id": {"type": "string"},
+                    "project_id": {"type": "string"},
+                },
+            },
+            effect_class=EffectClass.READ,
+            idempotent=False,
+            estimated_cost_usd=0.0,
+        ),
+        handler=_research_deep,
+    )
+    registry.register(
+        ToolDefinition(
+            name="research.status",
+            version="0.9.0",
+            description="Inspect deep-research job status, checkpoints, and coverage.",
+            input_schema={
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {"job_id": {"type": "string"}},
+            },
+            effect_class=EffectClass.READ,
+            idempotent=True,
+        ),
+        handler=_research_status,
+    )
+
     policy = ToolPolicy(registry, allow_sensitive=allow_sensitive)
     ledger = ReceiptLedger()
     invoker = ToolInvoker(registry, policy, ledger)
@@ -114,4 +200,5 @@ def build_read_tool_stack(*, allow_sensitive: bool = False) -> ReadToolStack:
         search=search,
         files=files,
         artifacts=artifacts,
+        research=research,
     )

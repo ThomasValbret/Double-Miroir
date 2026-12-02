@@ -1,8 +1,9 @@
-"""Diversified research sources — corpus + web/connector stubs (no live providers).
+"""Diversified research sources — public web + local corpus (+ optional stubs).
 
-Live deep research requires a real web-search backend (Tavily / Brave / Serper /
-Bing). None is wired by default: synthetic corpora stay reserved for demos and
-harness tests. See `app.capabilities` (`research.deep` → unavailable).
+Live deep research uses ``web_public`` (DuckDuckGo HTML + Wikipedia + page fetch)
+without paid search API keys. Synthetic ``web`` / ``connector`` corpora remain
+available for offline demos when ``DM_RESEARCH_STUB_FALLBACK=1`` or when the
+caller explicitly requests those families.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from double_miroir.app.tools.search import DEFAULT_CORPUS, _find_match
 from double_miroir.domain.entities import Source, SourceKind, SourceSpan
 
 
-# Additional diversified corpora so deep research is not single-source.
+# Additional diversified corpora so deep research is not single-source offline.
 WEB_STUB_CORPUS: list[dict[str, str]] = [
     {
         "uri": "https://example.invalid/docs/react-checkpoints",
@@ -57,19 +58,20 @@ CONNECTOR_STUB_CORPUS: list[dict[str, str]] = [
 
 SOURCE_FAMILIES: dict[str, tuple[SourceKind, list[dict[str, str]]]] = {
     "corpus": (SourceKind.CORPUS, list(DEFAULT_CORPUS)),
-    "web": (SourceKind.WEB, WEB_STUB_CORPUS),
+    "web": (SourceKind.WEB, WEB_STUB_CORPUS),  # synthetic — demo only
     "connector": (SourceKind.CONNECTOR, CONNECTOR_STUB_CORPUS),
 }
+
+# Default plan prefers public web (no paid API) then local corpus.
+DEFAULT_FAMILIES: list[str] = ["web_public", "corpus"]
 
 
 def diversify_query_plan(question: str, *, families: list[str] | None = None) -> list[dict[str, Any]]:
     """Build a round-robin query plan across source families."""
-    chosen = families or list(SOURCE_FAMILIES.keys())
+    chosen = families or list(DEFAULT_FAMILIES)
     plan: list[dict[str, Any]] = []
-    # First pass: full question against each family.
     for fam in chosen:
         plan.append({"family": fam, "query": question})
-    # Second pass: per-token probes for diversification.
     tokens = [t for t in question.lower().split() if len(t) >= 4][:4]
     for tok in tokens:
         for fam in chosen:
@@ -77,18 +79,17 @@ def diversify_query_plan(question: str, *, families: list[str] | None = None) ->
     return plan
 
 
-def search_family(
-    family: str,
-    query: str,
+def _hits_from_docs(
     *,
-    profile_id: UUID | None = None,
-    project_id: UUID | None = None,
-    limit: int = 3,
+    kind: SourceKind,
+    docs: list[dict[str, str]],
+    query: str,
+    profile_id: UUID | None,
+    project_id: UUID | None,
+    limit: int,
+    family: str,
+    stub: bool = False,
 ) -> list[tuple[Source, SourceSpan]]:
-    """Search one source family; returns Source/SourceSpan pairs (untrusted)."""
-    if family not in SOURCE_FAMILIES:
-        return []
-    kind, docs = SOURCE_FAMILIES[family]
     hits: list[tuple[Source, SourceSpan]] = []
     for doc in docs:
         offsets = _find_match(doc["text"], query)
@@ -105,7 +106,12 @@ def search_family(
             profile_id=profile_id,
             project_id=project_id,
             untrusted=True,
-            metadata={"family": family, "query": query, "provider": "stub"},
+            metadata={
+                "family": family,
+                "query": query,
+                "provider": "stub" if stub else family,
+                "stub": stub,
+            },
         )
         span = SourceSpan(
             source_id=source.id,
@@ -118,3 +124,76 @@ def search_family(
         if len(hits) >= limit:
             break
     return hits
+
+
+def search_web_public(
+    query: str,
+    *,
+    profile_id: UUID | None = None,
+    project_id: UUID | None = None,
+    limit: int = 3,
+) -> list[tuple[Source, SourceSpan]]:
+    """Live public-web search (DuckDuckGo HTML + Wikipedia + page fetch)."""
+    from double_miroir.app.research.web_public import get_public_backend
+
+    backend = get_public_backend()
+    public_hits = backend.search(query, limit=limit, enrich_pages=True)
+    out: list[tuple[Source, SourceSpan]] = []
+    for hit in public_hits:
+        text = hit.excerpt or hit.title
+        source = Source(
+            uri=hit.uri,
+            title=hit.title,
+            kind=SourceKind.WEB,
+            profile_id=profile_id,
+            project_id=project_id,
+            retrieved_at=hit.retrieved_at,
+            untrusted=True,
+            metadata={
+                "family": "web_public",
+                "query": query,
+                "provider": hit.provider,
+                "stub": hit.stub,
+                "retrieved_at": hit.retrieved_at.isoformat(),
+            },
+        )
+        span = SourceSpan(
+            source_id=source.id,
+            start=0,
+            end=len(text),
+            text=text,
+            locator=f"web_public:{hit.uri}",
+        )
+        out.append((source, span))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def search_family(
+    family: str,
+    query: str,
+    *,
+    profile_id: UUID | None = None,
+    project_id: UUID | None = None,
+    limit: int = 3,
+) -> list[tuple[Source, SourceSpan]]:
+    """Search one source family; returns Source/SourceSpan pairs (untrusted)."""
+    if family == "web_public":
+        return search_web_public(
+            query, profile_id=profile_id, project_id=project_id, limit=limit
+        )
+    if family not in SOURCE_FAMILIES:
+        return []
+    kind, docs = SOURCE_FAMILIES[family]
+    stub = family in {"web", "connector"}
+    return _hits_from_docs(
+        kind=kind,
+        docs=docs,
+        query=query,
+        profile_id=profile_id,
+        project_id=project_id,
+        limit=limit,
+        family=family,
+        stub=stub,
+    )

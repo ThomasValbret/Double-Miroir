@@ -29,10 +29,12 @@ def test_claims_conflict_detects_negation_polarity():
 def test_deep_research_diversifies_and_labels_untrusted():
     stack = build_phase6_tool_stack()
     profile = uuid4()
+    # Synthetic families keep this regression offline-deterministic.
     result = stack.research.run(
         "durable research checkpoints untrusted citations coverage",
         profile_id=profile,
         run_id=uuid4(),
+        families=["corpus", "web", "connector"],
         budget=ResearchBudget(max_queries=8, min_coverage=0.5, max_cost_usd=0.2),
     )
     assert result.untrusted is True
@@ -61,6 +63,7 @@ def test_research_budget_stops_and_resume_continues():
         question,
         profile_id=profile,
         run_id=run_id,
+        families=["corpus", "web"],
         budget=ResearchBudget(max_queries=2, max_steps=4, max_cost_usd=0.05, min_coverage=1.0),
     )
     job = stack.workers.get(first.job_id)
@@ -72,6 +75,7 @@ def test_research_budget_stops_and_resume_continues():
         profile_id=profile,
         run_id=run_id,
         job_id=first.job_id,
+        families=["corpus", "web"],
         budget=ResearchBudget(max_queries=10, max_steps=12, max_cost_usd=0.5, min_coverage=1.0),
     )
     assert second.job_id == first.job_id
