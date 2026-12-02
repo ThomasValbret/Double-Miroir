@@ -4,12 +4,40 @@
     token: localStorage.getItem("dm_token") || "",
     pubkey: "",
     profile: null,
-    conversationId: null,
-    projectId: null,
+    conversationId: localStorage.getItem("dm_conversation_id") || null,
+    projectId: localStorage.getItem("dm_project_id") || null,
     artifacts: [],
     activeArtifactId: null,
     railArtifactId: null,
+    activeRunId: null,
+    activeEs: null,
+    lastProvider: localStorage.getItem("dm_provider") || "",
   };
+
+  function persistWorkspace() {
+    if (state.conversationId) localStorage.setItem("dm_conversation_id", state.conversationId);
+    else localStorage.removeItem("dm_conversation_id");
+    if (state.projectId) localStorage.setItem("dm_project_id", state.projectId);
+    else localStorage.removeItem("dm_project_id");
+    if (state.lastProvider) localStorage.setItem("dm_provider", state.lastProvider);
+  }
+
+  function setChatStatus(text) {
+    const el = $("#chat-status");
+    if (el) el.textContent = text || "";
+  }
+
+  function setChatError(text) {
+    const el = $("#chat-error");
+    if (!el) return;
+    if (!text) {
+      el.hidden = true;
+      el.textContent = "";
+      return;
+    }
+    el.hidden = false;
+    el.textContent = text;
+  }
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => [...document.querySelectorAll(sel)];
@@ -77,18 +105,79 @@
     await loadPrompts();
   }
 
-  async function bootstrapWorkspace() {
-    const project = await api("/projects", {
-      method: "POST",
-      json: { name: "Personal", instructions: "" },
-    });
+  async function bootstrapWorkspace({ forceNew = false } = {}) {
+    if (!forceNew && state.projectId && state.conversationId) {
+      try {
+        const msgs = await api(`/conversations/${state.conversationId}/messages`);
+        renderThread(msgs.messages || []);
+        persistWorkspace();
+        setChatStatus(`Fil ${state.conversationId.slice(0, 8)} · modèle sélectionné ci-dessous`);
+        return;
+      } catch {
+        state.conversationId = null;
+        state.projectId = null;
+      }
+    }
+
+    let project = null;
+    if (!forceNew && state.projectId) {
+      try {
+        const listed = await api("/projects");
+        project = (listed.projects || []).find((p) => p.id === state.projectId) || null;
+      } catch {}
+    }
+    if (!project) {
+      const listed = await api("/projects");
+      project = (listed.projects || []).find((p) => p.name === "Personal") || null;
+    }
+    if (!project) {
+      project = await api("/projects", {
+        method: "POST",
+        json: { name: "Personal", instructions: "" },
+      });
+    }
     state.projectId = project.id;
+
+    if (!forceNew) {
+      const listed = await api("/conversations");
+      const existing = (listed.conversations || []).find(
+        (c) => c.project_id === state.projectId
+      );
+      if (existing) {
+        state.conversationId = existing.id;
+        const msgs = await api(`/conversations/${state.conversationId}/messages`);
+        renderThread(msgs.messages || []);
+        persistWorkspace();
+        setChatStatus(`Fil ${state.conversationId.slice(0, 8)}`);
+        return;
+      }
+    }
+
     const conv = await api("/conversations", {
       method: "POST",
-      json: { project_id: project.id, title: "Overview" },
+      json: { project_id: project.id, title: forceNew ? "Nouveau chat" : "Overview" },
     });
     state.conversationId = conv.id;
+    persistWorkspace();
     $("#chat-log").innerHTML = "";
+    setChatStatus(`Nouveau fil ${state.conversationId.slice(0, 8)}`);
+  }
+
+  function renderThread(messages) {
+    const log = $("#chat-log");
+    log.innerHTML = "";
+    for (const m of messages) {
+      const el = document.createElement("div");
+      el.className = `msg ${m.role}`;
+      if (m.role === "assistant") {
+        renderAssistantContent(el, m.content, m.artifact_refs || []);
+      } else {
+        el.textContent = m.content || "";
+      }
+      if (m.run_id) el.dataset.runId = m.run_id;
+      log.appendChild(el);
+    }
+    log.scrollTop = log.scrollHeight;
   }
 
   async function refreshProviders() {
@@ -137,6 +226,12 @@
     reqBox.querySelectorAll("[data-test-provider]").forEach((btn) => {
       btn.addEventListener("click", () => testProviderPack(btn.getAttribute("data-test-provider")));
     });
+    if (state.lastProvider) {
+      const opt = [...sel.options].find((o) => o.value === state.lastProvider);
+      if (opt) sel.value = state.lastProvider;
+    }
+    state.lastProvider = sel.value || state.lastProvider;
+    persistWorkspace();
   }
 
   async function testProviderPack(name) {
@@ -333,7 +428,34 @@
     try { await api("/auth/logout", { method: "POST" }); } catch {}
     state.token = "";
     localStorage.removeItem("dm_token");
+    // Keep conversation ids so a new login on the same browser can resume.
     showLogin();
+  });
+
+  $("#btn-new-chat")?.addEventListener("click", async () => {
+    if (state.activeEs) {
+      try { state.activeEs.close(); } catch {}
+      state.activeEs = null;
+    }
+    state.activeRunId = null;
+    $("#btn-cancel-run").hidden = true;
+    await bootstrapWorkspace({ forceNew: true });
+  });
+
+  $("#btn-cancel-run")?.addEventListener("click", async () => {
+    if (!state.activeRunId) return;
+    try {
+      await api(`/runs/${state.activeRunId}/cancel`, { method: "POST" });
+      setChatStatus("Arrêt demandé…");
+    } catch (ex) {
+      setChatError(String(ex.message || ex));
+    }
+  });
+
+  $("#chat-provider")?.addEventListener("change", () => {
+    state.lastProvider = $("#chat-provider").value;
+    persistWorkspace();
+    setChatStatus(`Modèle : ${state.lastProvider}`);
   });
 
   $("#chat-form").addEventListener("submit", async (e) => {
@@ -341,37 +463,87 @@
     const input = $("#chat-input");
     const content = input.value.trim();
     if (!content || !state.conversationId) return;
-    input.value = "";
+    setChatError("");
+    const provider = $("#chat-provider").value || "mock-alpha";
+    state.lastProvider = provider;
+    persistWorkspace();
+    const idempotencyKey =
+      (window.crypto && crypto.randomUUID && crypto.randomUUID()) ||
+      `k-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const log = $("#chat-log");
-    log.innerHTML += `<div class="msg user">${escapeHtml(content)}</div>`;
+    const userEl = document.createElement("div");
+    userEl.className = "msg user";
+    userEl.textContent = content;
+    log.appendChild(userEl);
     const assistant = document.createElement("div");
     assistant.className = "msg assistant";
     assistant.textContent = "";
     log.appendChild(assistant);
-    const posted = await api(`/conversations/${state.conversationId}/messages`, {
-      method: "POST",
-      json: { content, provider: $("#chat-provider").value || "mock-alpha" },
-    });
+    input.value = "";
+    let posted;
+    try {
+      posted = await api(`/conversations/${state.conversationId}/messages`, {
+        method: "POST",
+        json: { content, provider, idempotency_key: idempotencyKey },
+      });
+    } catch (ex) {
+      input.value = content;
+      assistant.remove();
+      userEl.remove();
+      setChatError(String(ex.message || ex));
+      return;
+    }
+    const runId = posted.run?.id;
+    state.activeRunId = runId;
+    assistant.dataset.runId = runId || "";
+    $("#btn-cancel-run").hidden = false;
+    setChatStatus(`Run ${String(runId || "").slice(0, 8)} · ${posted.run?.model || provider}`);
+
     let streamed = "";
+    let lastEventId = 0;
+    if (state.activeEs) {
+      try { state.activeEs.close(); } catch {}
+    }
     const es = new EventSource(posted.stream_url + `?cursor=0`, { withCredentials: true });
+    state.activeEs = es;
     // EventSource cannot set Authorization — rely on cookie set at login.
+    // Frames are default `message` events; event_type is inside JSON.
     es.onmessage = (ev) => {
       try {
         const data = JSON.parse(ev.data);
+        if (data.run_id && runId && data.run_id !== runId) return;
+        if (typeof data.seq === "number") lastEventId = data.seq;
         if (data.event_type === "message.token") {
           streamed += data.payload?.text || "";
           assistant.textContent = streamed;
           log.scrollTop = log.scrollHeight;
         }
-        if (data.event_type === "artifact.code_promoted") {
-          // Will refresh refs after completion via messages list.
+        if (data.event_type === "message.partial") {
+          setChatStatus("Résultat partiel (génération interrompue)");
         }
-        if (data.event_type === "run.completed" || data.event_type === "run.failed") {
+        const terminal = [
+          "run.completed",
+          "run.failed",
+          "run.cancelled",
+          "run.budget_exceeded",
+        ];
+        if (terminal.includes(data.event_type)) {
           es.close();
+          state.activeEs = null;
+          state.activeRunId = null;
+          $("#btn-cancel-run").hidden = true;
+          setChatStatus(
+            data.event_type === "run.completed"
+              ? `Terminé · ${posted.run?.model || provider}`
+              : `Fin : ${data.event_type}`
+          );
           (async () => {
             try {
               const msgs = await api(`/conversations/${state.conversationId}/messages`);
-              const last = (msgs.messages || []).slice().reverse().find((m) => m.role === "assistant");
+              const last = (msgs.messages || [])
+                .slice()
+                .reverse()
+                .find((m) => m.role === "assistant" && (!runId || m.run_id === runId));
               if (last) {
                 renderAssistantContent(assistant, last.content, last.artifact_refs || []);
                 if ((last.artifact_refs || []).length) {
@@ -381,13 +553,26 @@
                   await refreshArtifacts();
                   await refreshLibrary();
                 }
+              } else if (streamed) {
+                assistant.textContent = streamed;
               }
             } catch {}
           })();
         }
       } catch {}
     };
-    es.onerror = () => es.close();
+    es.onerror = () => {
+      // Keep draft text if the stream dies before any token.
+      if (!streamed) {
+        setChatError("Flux interrompu — la saisie a été conservée si l’envoi a échoué.");
+      } else {
+        setChatStatus(`Flux coupé après seq ${lastEventId} — résultat partiel affiché`);
+      }
+      try { es.close(); } catch {}
+      state.activeEs = null;
+      state.activeRunId = null;
+      $("#btn-cancel-run").hidden = true;
+    };
   });
 
   $("#rail-close")?.addEventListener("click", hideRail);

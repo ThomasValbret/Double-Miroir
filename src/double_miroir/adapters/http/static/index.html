@@ -38,7 +38,14 @@
 
       <main>
         <section data-panel="overview" class="panel">
-          <h1>Chat</h1>
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <h1>Chat</h1>
+            <div class="row">
+              <button type="button" id="btn-new-chat" class="ghost">Nouveau chat</button>
+              <button type="button" id="btn-cancel-run" class="ghost" hidden>Arrêter</button>
+            </div>
+          </div>
+          <p id="chat-status" class="hint"></p>
           <div class="chat-layout">
             <div class="chat-main">
               <div id="chat-log" class="chat-log"></div>
@@ -47,6 +54,7 @@
                 <select id="chat-provider"></select>
                 <button type="submit">Envoyer</button>
               </form>
+              <p id="chat-error" class="error" hidden></p>
             </div>
             <aside id="chat-canvas-rail" class="canvas-rail" hidden>
               <div class="canvas-rail-head">

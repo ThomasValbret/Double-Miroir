@@ -37,6 +37,27 @@ class InMemoryJournalStore:
         return list(self._events.get(run_id, []))
 
 
+class PostgresJournalStore:
+    """Journal backed by PostgreSQL run_events (atomic seq via FOR UPDATE)."""
+
+    def __init__(self, chat_store: object) -> None:
+        self._store = chat_store
+        self._cache: dict[UUID, list[RunEvent]] = {}
+
+    def next_seq(self, run_id: UUID) -> int:
+        return int(self._store.next_event_seq(run_id))
+
+    def append(self, event: RunEvent) -> RunEvent:
+        self._store.append_event(event)
+        self._cache.setdefault(event.run_id, []).append(event)
+        return event
+
+    def list_events(self, run_id: UUID) -> list[RunEvent]:
+        events = self._store.list_events(run_id)
+        self._cache[run_id] = list(events)
+        return list(events)
+
+
 class EventJournal:
     """Append-only monotone sequence of RunEvents."""
 

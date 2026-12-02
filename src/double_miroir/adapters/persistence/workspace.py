@@ -23,7 +23,8 @@ from double_miroir.domain.errors import IsolationError, NotFoundError
 class WorkspaceStore:
     """Process-local isolated store for accounts, profiles, projects, messages."""
 
-    def __init__(self) -> None:
+    def __init__(self, chat_store: object | None = None) -> None:
+        self.chat_store = chat_store
         self._accounts: dict[UUID, Account] = {}
         self._profiles: dict[UUID, Profile] = {}
         self._projects: dict[UUID, Project] = {}
@@ -58,15 +59,27 @@ class WorkspaceStore:
         return profile
 
     def get_profile(self, profile_id: UUID) -> Profile:
-        try:
+        if profile_id in self._profiles:
             return self._profiles[profile_id]
-        except KeyError as exc:
-            raise NotFoundError(f"Unknown profile {profile_id}") from exc
+        if self.chat_store is not None:
+            profile = self.chat_store.get_profile(profile_id)
+            if profile is not None:
+                self._profiles[profile.id] = profile
+                account = self.chat_store.get_account(profile.account_id)
+                if account is not None:
+                    self._accounts[account.id] = account
+                return profile
+        raise NotFoundError(f"Unknown profile {profile_id}")
 
     def ensure_account_profile(self, account: Account, profile: Profile) -> None:
         """Register an auth-created account/profile into the workspace ACL store."""
         self._accounts[account.id] = account
         self._profiles[profile.id] = profile
+        if self.chat_store is not None:
+            # Auth already persisted account/profile; keep workspace cache warm.
+            loaded = self.chat_store.get_profile(profile.id)
+            if loaded is not None:
+                self._profiles[loaded.id] = loaded
 
     # --- projects ------------------------------------------------------------
 
@@ -86,6 +99,8 @@ class WorkspaceStore:
         )
         self._projects[project.id] = project
         self._project_members[project.id] = {owner_profile_id}
+        if self.chat_store is not None:
+            self.chat_store.upsert_project(project)
         return project
 
     def add_project_member(self, project_id: UUID, profile_id: UUID, *, actor: UUID) -> None:
@@ -100,6 +115,12 @@ class WorkspaceStore:
 
     def list_projects(self, *, actor: UUID) -> list[Project]:
         self.get_profile(actor)
+        if self.chat_store is not None:
+            for project in self.chat_store.list_projects_for(actor):
+                self._projects[project.id] = project
+                members = self._project_members.setdefault(project.id, set())
+                members.add(actor)
+                members.add(project.owner_profile_id)
         out: list[Project] = []
         for project_id, members in self._project_members.items():
             if actor in members:
@@ -127,10 +148,18 @@ class WorkspaceStore:
         )
         self._conversations[conv.id] = conv
         self._messages[conv.id] = []
+        if self.chat_store is not None:
+            self.chat_store.upsert_conversation(conv)
         return conv
 
     def get_conversation(self, conversation_id: UUID, *, actor: UUID) -> Conversation:
         conv = self._conversations.get(conversation_id)
+        if conv is None and self.chat_store is not None:
+            conv = self.chat_store.get_conversation(conversation_id)
+            if conv is not None:
+                self._conversations[conv.id] = conv
+                if conv.id not in self._messages:
+                    self._messages[conv.id] = self.chat_store.list_messages(conv.id)
         if conv is None:
             raise NotFoundError(f"Unknown conversation {conversation_id}")
         if conv.profile_id != actor:
@@ -142,6 +171,9 @@ class WorkspaceStore:
 
     def list_conversations(self, *, actor: UUID) -> list[Conversation]:
         self.get_profile(actor)
+        if self.chat_store is not None:
+            for conv in self.chat_store.list_conversations_for(actor):
+                self._conversations[conv.id] = conv
         result: list[Conversation] = []
         for conv in self._conversations.values():
             if conv.profile_id == actor:
@@ -174,11 +206,15 @@ class WorkspaceStore:
             run_event_seq=run_event_seq,
             artifact_refs=list(artifact_refs or []),
         )
-        self._messages[conv.id].append(msg)
+        self._messages.setdefault(conv.id, []).append(msg)
+        if self.chat_store is not None:
+            self.chat_store.append_message(msg)
         return msg
 
     def list_messages(self, conversation_id: UUID, *, actor: UUID) -> list[Message]:
         self.get_conversation(conversation_id, actor=actor)
+        if self.chat_store is not None:
+            self._messages[conversation_id] = self.chat_store.list_messages(conversation_id)
         return list(self._messages.get(conversation_id, []))
 
     def update_message(
@@ -195,6 +231,8 @@ class WorkspaceStore:
             if msg.id == message_id:
                 updated = msg.model_copy(update=fields)
                 msgs[i] = updated
+                if self.chat_store is not None:
+                    self.chat_store.update_message(updated)
                 return updated
         raise NotFoundError(f"Unknown message {message_id}")
 
@@ -202,9 +240,21 @@ class WorkspaceStore:
 
     def _require_project_access(self, project_id: UUID, actor: UUID) -> Project:
         project = self._projects.get(project_id)
+        if project is None and self.chat_store is not None:
+            project = self.chat_store.get_project(project_id)
+            if project is not None:
+                self._projects[project.id] = project
+                members = self._project_members.setdefault(project.id, set())
+                members.add(project.owner_profile_id)
+                if self.chat_store.is_project_member(project_id, actor):
+                    members.add(actor)
         if project is None:
             raise NotFoundError(f"Unknown project {project_id}")
         members = self._project_members.get(project_id, set())
+        if actor not in members and self.chat_store is not None:
+            if self.chat_store.is_project_member(project_id, actor):
+                members.add(actor)
+                self._project_members[project_id] = members
         if actor not in members:
             raise IsolationError(
                 f"Profile {actor} is not a member of project {project_id}"

@@ -21,9 +21,11 @@ class RunOrchestrator:
         self,
         journal: EventJournal | None = None,
         cost_tracker: CostTracker | None = None,
+        chat_store: Any | None = None,
     ) -> None:
         self.journal = journal or EventJournal()
         self.costs = cost_tracker or CostTracker()
+        self.chat_store = chat_store
         self._runs: dict[UUID, Run] = {}
         self._checkpoints: dict[str, Checkpoint] = {}
         self._working: dict[UUID, dict[str, Any]] = {}
@@ -48,6 +50,7 @@ class RunOrchestrator:
         run.budget.started_at = datetime.now(timezone.utc)
         self._runs[run.id] = run
         self._working[run.id] = {}
+        self._persist_run(run)
         self.journal.append(
             run.id,
             "run.created",
@@ -57,20 +60,27 @@ class RunOrchestrator:
         cp = self._save_checkpoint(run)
         run = run.model_copy(update={"checkpoint_id": cp.id})
         self._runs[run.id] = run
+        self._persist_run(run)
         return run
 
     def get(self, run_id: UUID) -> Run:
-        try:
+        if run_id in self._runs:
             return self._runs[run_id]
-        except KeyError as exc:
-            raise DomainError(f"Unknown run {run_id}") from exc
+        if self.chat_store is not None:
+            run = self.chat_store.get_run(run_id)
+            if run is not None:
+                self._runs[run.id] = run
+                self._working.setdefault(run.id, {})
+                return run
+        raise DomainError(f"Unknown run {run_id}")
 
     def update_run(self, run: Run) -> Run:
         """Replace stored run metadata (provider lock, message links, etc.)."""
-        if run.id not in self._runs:
+        if run.id not in self._runs and self.chat_store is None:
             raise DomainError(f"Unknown run {run.id}")
         run = run.model_copy(update={"updated_at": datetime.now(timezone.utc)})
         self._runs[run.id] = run
+        self._persist_run(run)
         return run
 
     def request_cancel(self, run_id: UUID) -> Run:
@@ -79,6 +89,7 @@ class RunOrchestrator:
             update={"cancel_requested": True, "updated_at": datetime.now(timezone.utc)}
         )
         self._runs[run_id] = run
+        self._persist_run(run)
         self.journal.append(run_id, "run.cancel_requested", state=run.state)
         return run
 
@@ -123,6 +134,7 @@ class RunOrchestrator:
         cp = self._save_checkpoint(run)
         run = run.model_copy(update={"checkpoint_id": cp.id})
         self._runs[run_id] = run
+        self._persist_run(run)
 
         tr = tr.model_copy(update={"checkpoint_id": cp.id})
         self.journal.append(
@@ -244,3 +256,7 @@ class RunOrchestrator:
             payload={"checkpoint_id": cp.id},
         )
         return cp
+
+    def _persist_run(self, run: Run) -> None:
+        if self.chat_store is not None:
+            self.chat_store.upsert_run(run)

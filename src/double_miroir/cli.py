@@ -578,69 +578,22 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 def cmd_seed_admin(args: argparse.Namespace) -> int:
     import os
-    from uuid import uuid4
 
     os.environ["DM_ALLOW_PLAIN_PASSWORD"] = "1"
-    from double_miroir.app.auth import AuthService, PasswordHasher
+    from double_miroir.app.compose import compose_service
 
-    auth = AuthService()
-    account, profile = auth.seed_admin(
+    dsn = args.database_url or os.environ.get("DATABASE_URL")
+    svc = compose_service(database_url=dsn)
+    account, profile = svc.auth.seed_admin(
         email=args.email, password=args.password, display_name=args.display_name
     )
+    # Mirror into workspace ACL cache used by chat routes.
+    svc.workspace.ensure_account_profile(account, profile)
     print(f"admin_email={account.email}")
     print(f"admin_account_id={account.id}")
     print(f"admin_profile_id={profile.id}")
-
-    dsn = args.database_url or os.environ.get("DATABASE_URL")
     if dsn:
-        try:
-            from double_miroir.adapters.persistence.postgres import Postgres
-
-            pg = Postgres(dsn)
-            pw_hash = PasswordHasher().hash(args.password)
-            pg.execute(
-                """
-                INSERT INTO accounts (id, email, password_hash, password_algo, is_admin)
-                VALUES (%s, %s, %s, 'scrypt', true)
-                ON CONFLICT (email) DO UPDATE SET
-                  password_hash = EXCLUDED.password_hash,
-                  password_algo = EXCLUDED.password_algo,
-                  is_admin = true,
-                  updated_at = now()
-                """,
-                (str(account.id), account.email, pw_hash),
-            )
-            pg.execute(
-                """
-                INSERT INTO profiles (id, account_id, display_name)
-                VALUES (%s, %s, %s)
-                ON CONFLICT (id) DO NOTHING
-                """,
-                (str(profile.id), str(account.id), args.display_name),
-            )
-            # If account id collided on email, ensure a profile row exists for that account.
-            rows = pg.fetchall(
-                "SELECT id FROM accounts WHERE email = %s",
-                (account.email,),
-            )
-            if rows:
-                acc_id = str(rows[0][0])
-                existing = pg.fetchall(
-                    "SELECT id FROM profiles WHERE account_id = %s LIMIT 1",
-                    (acc_id,),
-                )
-                if not existing:
-                    pg.execute(
-                        """
-                        INSERT INTO profiles (id, account_id, display_name)
-                        VALUES (%s, %s, %s)
-                        """,
-                        (str(uuid4()), acc_id, args.display_name),
-                    )
-            pg.close()
-            print("postgres_seed=ok")
-        except Exception as exc:  # noqa: BLE001
-            print(f"postgres_seed=skipped ({type(exc).__name__})")
+        print("postgres_seed=ok")
     else:
         print("postgres_seed=skipped (no DATABASE_URL)")
     return 0

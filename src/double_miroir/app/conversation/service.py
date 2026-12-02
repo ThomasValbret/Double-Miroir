@@ -6,11 +6,14 @@ agent loop. Aux models use the same ProviderGateway as the frontier call.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import threading
 from collections.abc import Iterator
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
+from double_miroir.adapters.persistence.chat_store import InMemoryCommandStore
 from double_miroir.adapters.persistence.workspace import WorkspaceStore
 from double_miroir.adapters.providers.base import ToolCallDelta
 from double_miroir.adapters.providers.gateway import ProviderGateway
@@ -42,7 +45,7 @@ from double_miroir.domain.entities import (
     Run,
     RunEvent,
 )
-from double_miroir.domain.errors import DomainError, NotFoundError
+from double_miroir.domain.errors import DomainError, IsolationError, NotFoundError
 from double_miroir.domain.receipts import EffectClass
 from double_miroir.domain.states import RunState, TERMINAL_STATES, allowed_transitions
 
@@ -68,9 +71,11 @@ class ConversationService:
         classifiers: Any | None = None,
         attachments: Any | None = None,
         auth: Any | None = None,
+        chat_store: Any | None = None,
     ) -> None:
-        self.workspace = workspace or WorkspaceStore()
-        self.orchestrator = orchestrator or RunOrchestrator()
+        self.chat_store = chat_store
+        self.workspace = workspace or WorkspaceStore(chat_store=chat_store)
+        self.orchestrator = orchestrator or RunOrchestrator(chat_store=chat_store)
         self.gateway = gateway or ProviderGateway()
         self.compiler = compiler or PromptCompiler()
         if embeddings is None:
@@ -100,13 +105,19 @@ class ConversationService:
         if auth is None:
             from double_miroir.app.auth import AuthService
 
-            auth = AuthService()
+            auth = AuthService(chat_store=chat_store)
         self.auth = auth
+        self._commands = chat_store if chat_store is not None else InMemoryCommandStore()
         self._ensure_memory_recall_tool()
         self._packages: dict[UUID, PromptPackage] = {}
         self._stream_buffers: dict[UUID, str] = {}
         self._token_stream_done: set[UUID] = set()
         self._postprocess: dict[UUID, dict[str, Any]] = {}
+        self._executor_lock = threading.Lock()
+        self._executor_owners: dict[UUID, str] = {}
+        self._executor_threads: dict[UUID, threading.Thread] = {}
+        self._advance_locks: dict[UUID, threading.Lock] = {}
+        self._executor_id = f"exec-{uuid4().hex[:10]}"
 
 
     def _ensure_memory_recall_tool(self) -> None:
@@ -221,32 +232,49 @@ class ConversationService:
         provider: str = "mock-alpha",
         budget: Budget | None = None,
         debate_providers: list[str] | None = None,
+        idempotency_key: str | None = None,
+        parent_run_id: UUID | None = None,
+        start_executor: bool = False,
     ) -> tuple[Run, Message]:
-        """Persist user message, create run, bind provider, compile prompts."""
+        """Validate admission, persist user message + run, optionally start executor."""
         conv = self.workspace.get_conversation(conversation_id, actor=actor)
-        user_msg = self.workspace.append_message(
-            conversation_id=conversation_id,
-            actor=actor,
-            role=MessageRole.USER,
-            content=content,
-            untrusted=False,
-        )
+        if not content or not str(content).strip():
+            raise DomainError("content required")
+        # Validate provider / model BEFORE writing the user message.
+        try:
+            prov = self.gateway.get(provider)
+        except DomainError as exc:
+            raise DomainError(f"unknown provider: {provider}") from exc
+        pack = prov.pack
+
+        content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        if idempotency_key:
+            prior = self._commands.get_command(idempotency_key)
+            if prior is not None:
+                if (
+                    prior["conversation_id"] != conversation_id
+                    or prior["profile_id"] != actor
+                    or prior["provider"] != pack.provider
+                    or prior.get("content_hash") not in {"", content_hash}
+                ):
+                    raise DomainError("idempotency key reused with different command")
+                run = self.orchestrator.get(prior["run_id"])
+                messages = self.workspace.list_messages(conversation_id, actor=actor)
+                user_msg = next(m for m in messages if m.id == prior["user_message_id"])
+                if start_executor:
+                    self.ensure_executor(run.id)
+                return run, user_msg
+
         profile = self.workspace.get_profile(conv.profile_id)
         project = (
             self.workspace.get_project(conv.project_id, actor=actor)
             if conv.project_id
             else None
         )
-        history = [
-            m
-            for m in self.workspace.list_messages(conversation_id, actor=actor)
-            if m.id != user_msg.id
-        ]
+        history = self.workspace.list_messages(conversation_id, actor=actor)
 
         # Selecting a provider auto-applies its CompatibilityPack (prompt
         # adaptation, tool dialect, capabilities) on this single harness path.
-        prov = self.gateway.get(provider)
-        pack = prov.pack
         package = self.compiler.compile(
             provider=pack.provider,
             model=pack.model,
@@ -259,6 +287,14 @@ class ConversationService:
         )
         self._packages[package.id] = package
 
+        # Persist user message + run together (same admission unit).
+        user_msg = self.workspace.append_message(
+            conversation_id=conversation_id,
+            actor=actor,
+            role=MessageRole.USER,
+            content=content,
+            untrusted=False,
+        )
         run = self.orchestrator.create_run(
             conversation_id=conv.id,
             profile_id=conv.profile_id,
@@ -278,6 +314,23 @@ class ConversationService:
             }
         )
         run = self.orchestrator.update_run(run)
+        user_msg = self.workspace.update_message(
+            conversation_id,
+            user_msg.id,
+            actor=actor,
+            run_id=run.id,
+        )
+        key = idempotency_key or f"auto:{run.id}"
+        self._commands.save_command(
+            idempotency_key=key,
+            conversation_id=conversation_id,
+            profile_id=actor,
+            run_id=run.id,
+            user_message_id=user_msg.id,
+            provider=pack.provider,
+            content_hash=content_hash,
+            parent_run_id=parent_run_id,
+        )
         self.orchestrator.journal.append(
             run.id,
             "run.pack_applied",
@@ -313,6 +366,9 @@ class ConversationService:
         working["prompt_package_id"] = str(package.id)
         working["raw_user_message"] = content
         working["history_count"] = len(history)
+        working["idempotency_key"] = key
+        if parent_run_id:
+            working["parent_run_id"] = str(parent_run_id)
         working["active_pack"] = {
             "provider": pack.provider,
             "model": pack.model,
@@ -321,18 +377,78 @@ class ConversationService:
         }
         if debate_providers:
             working["debate_providers"] = list(debate_providers)
-        user_msg = self.workspace.update_message(
-            conversation_id,
-            user_msg.id,
-            actor=actor,
-            run_id=run.id,
-        )
+        if start_executor:
+            self.ensure_executor(run.id)
         return run, user_msg
 
-    def stream_run(self, run_id: UUID) -> Iterator[RunEvent]:
-        """Advance ReAct with intake/context/tools/stream/post — single harness."""
+    def ensure_executor(self, run_id: UUID) -> bool:
+        """Start at most one background executor for the run (bail / lease)."""
         run = self.orchestrator.get(run_id)
         if run.state in TERMINAL_STATES:
+            return False
+        with self._executor_lock:
+            existing = self._executor_threads.get(run_id)
+            if existing is not None and existing.is_alive():
+                return False
+            owner = self._executor_id
+            if self.chat_store is not None:
+                if not self.chat_store.try_acquire_lease(run_id, owner):
+                    return False
+            self._executor_owners[run_id] = owner
+
+            def _worker() -> None:
+                try:
+                    for _ in self.stream_run(run_id):
+                        pass
+                finally:
+                    with self._executor_lock:
+                        self._executor_owners.pop(run_id, None)
+                        self._executor_threads.pop(run_id, None)
+                    if self.chat_store is not None:
+                        try:
+                            self.chat_store.release_lease(run_id, owner)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+            thread = threading.Thread(
+                target=_worker, name=f"dm-run-{run_id}", daemon=True
+            )
+            self._executor_threads[run_id] = thread
+            thread.start()
+            return True
+
+    def assert_run_access(self, run_id: UUID, *, actor: UUID) -> Run:
+        run = self.orchestrator.get(run_id)
+        if run.profile_id == actor:
+            return run
+        if run.project_id is not None:
+            self.workspace.get_project(run.project_id, actor=actor)
+            return run
+        raise IsolationError("run belongs to another profile")
+
+    def stream_run(self, run_id: UUID) -> Iterator[RunEvent]:
+        """Advance ReAct with intake/context/tools/stream/post — single harness.
+
+        Only one caller may advance a given run; additional callers return
+        immediately so SSE subscribers stay journal readers.
+        """
+        run = self.orchestrator.get(run_id)
+        if run.state in TERMINAL_STATES:
+            self._ensure_terminal_event(run_id)
+            return
+
+        lock = self._advance_locks.setdefault(run_id, threading.Lock())
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            yield from self._stream_run_locked(run_id)
+        finally:
+            lock.release()
+
+    def _stream_run_locked(self, run_id: UUID) -> Iterator[RunEvent]:
+        run = self.orchestrator.get(run_id)
+        if run.state in TERMINAL_STATES:
+            self._ensure_terminal_event(run_id)
             return
 
         package_id = run.prompt_package_id
@@ -550,7 +666,7 @@ class ConversationService:
         working["context_assembly_hash"] = assembly.assembly_hash
         working["context_tokens_used"] = dict(assembly.tokens_used)
 
-        # Rebuild provider messages in §3.3 order for the main call.
+        # Main frontier call keeps the original user wording; rewrite feeds search.
         working["provider_messages"] = self._assemble_provider_messages(
             package=package,
             system=system,
@@ -558,7 +674,7 @@ class ConversationService:
             memory_header=memory_header,
             compaction=summary,
             recent=recent,
-            current=str(working.get("rewritten_query") or run.goal),
+            current=str(working.get("raw_user_message") or run.goal),
         )
 
         event = self.orchestrator.journal.append(
@@ -994,7 +1110,9 @@ class ConversationService:
 
         run = self.orchestrator.get(run_id)
         text = self._stream_buffers.get(run_id, "")
+        # Idempotent: one assistant commit + one terminal event per run.
         if run.assistant_message_id is not None:
+            self._ensure_terminal_event(run_id)
             return None
         # Promote substantial fenced code into versioned artifacts so the
         # thread stores refs only (ChatGPT-style code canvas).
@@ -1006,6 +1124,21 @@ class ConversationService:
             project_id=run.project_id,
             run_id=run.id,
         )
+        partial = run.state in {
+            RunState.CANCELLED,
+            RunState.FAILED,
+            RunState.BUDGET_EXCEEDED,
+        } or bool(text and run.state is not RunState.COMPLETE)
+        if run.state is RunState.COMPLETE:
+            partial = False
+        if partial and text:
+            rewritten = rewritten or text
+            self.orchestrator.journal.append(
+                run.id,
+                "message.partial",
+                state=run.state,
+                payload={"chars": len(rewritten), "reason": run.state.value},
+            )
         try:
             msg = self.workspace.append_message(
                 conversation_id=run.conversation_id,
@@ -1028,6 +1161,7 @@ class ConversationService:
             payload={
                 "message_id": str(msg.id),
                 "chars": len(rewritten),
+                "partial": partial,
                 "artifact_ids": [str(r.artifact_id) for r in refs],
             },
         )
@@ -1049,7 +1183,36 @@ class ConversationService:
                     ],
                 },
             )
+        self._ensure_terminal_event(run_id)
         return msg
+
+    def _ensure_terminal_event(self, run_id: UUID) -> RunEvent | None:
+        run = self.orchestrator.get(run_id)
+        events = self.orchestrator.journal.list_events(run_id)
+        terminal_types = {"run.completed", "run.failed", "run.cancelled", "run.budget_exceeded"}
+        if any(e.event_type in terminal_types for e in events):
+            return None
+        if run.state is RunState.COMPLETE:
+            event_type = "run.completed"
+        elif run.state is RunState.CANCELLED:
+            event_type = "run.cancelled"
+        elif run.state is RunState.BUDGET_EXCEEDED:
+            event_type = "run.budget_exceeded"
+        elif run.state is RunState.FAILED:
+            event_type = "run.failed"
+        else:
+            return None
+        return self.orchestrator.journal.append(
+            run_id,
+            event_type,
+            state=run.state,
+            payload={
+                "assistant_message_id": (
+                    str(run.assistant_message_id) if run.assistant_message_id else None
+                ),
+                "partial": bool(self._stream_buffers.get(run_id)) and run.state is not RunState.COMPLETE,
+            },
+        )
 
     def snapshot(self) -> dict[str, Any]:
         return {

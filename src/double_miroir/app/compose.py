@@ -1,0 +1,49 @@
+"""Compose ConversationService for `dm serve` / `dm seed-admin`.
+
+When DATABASE_URL is set, auth, workspace chat tables, runs and the event
+journal share the same PostgreSQL database (text chat does not need pgvector).
+Otherwise process-local stores are used (tests / demos).
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+from double_miroir.app.conversation.service import ConversationService
+
+
+def compose_service(
+    *,
+    database_url: str | None = None,
+    gateway: Any | None = None,
+) -> ConversationService:
+    dsn = database_url if database_url is not None else os.environ.get("DATABASE_URL")
+    if not dsn:
+        kwargs: dict[str, Any] = {}
+        if gateway is not None:
+            kwargs["gateway"] = gateway
+        return ConversationService(**kwargs)
+
+    from double_miroir.adapters.persistence.chat_store import PostgresChatStore
+    from double_miroir.adapters.persistence.postgres import Postgres
+    from double_miroir.adapters.persistence.workspace import WorkspaceStore
+    from double_miroir.app.auth import AuthService
+    from double_miroir.app.run.journal import EventJournal, PostgresJournalStore
+    from double_miroir.app.run.orchestrator import RunOrchestrator
+
+    pg = Postgres(dsn)
+    store = PostgresChatStore(pg)
+    auth = AuthService(chat_store=store)
+    workspace = WorkspaceStore(chat_store=store)
+    journal = EventJournal(store=PostgresJournalStore(store))
+    orchestrator = RunOrchestrator(journal=journal, chat_store=store)
+    kwargs = {
+        "auth": auth,
+        "workspace": workspace,
+        "orchestrator": orchestrator,
+        "chat_store": store,
+    }
+    if gateway is not None:
+        kwargs["gateway"] = gateway
+    return ConversationService(**kwargs)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -17,8 +18,10 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from double_miroir.adapters.http.sse import format_sse
+from double_miroir.app.compose import compose_service
 from double_miroir.app.conversation.service import ConversationService
 from double_miroir.domain.errors import DomainError, IsolationError, NotFoundError
+from double_miroir.domain.states import TERMINAL_STATES
 
 
 def _json_error(exc: Exception, status: int) -> JSONResponse:
@@ -33,7 +36,7 @@ def _bearer(request: Request) -> str | None:
 
 
 def create_app(service: ConversationService | None = None) -> Starlette:
-    svc = service or ConversationService()
+    svc = service or compose_service()
     static_dir = Path(__file__).resolve().parent / "static"
     web_dist = Path(__file__).resolve().parents[4] / "web" / "dist"
 
@@ -261,6 +264,14 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             return _json_error(exc, status)
         return JSONResponse(project.model_dump(mode="json"), status_code=201)
 
+    async def list_projects(request: Request) -> Response:
+        try:
+            sess = _require_session(request, svc)
+            rows = svc.workspace.list_projects(actor=sess.profile_id)
+        except DomainError as exc:
+            return _json_error(exc, 401)
+        return JSONResponse({"projects": [p.model_dump(mode="json") for p in rows]})
+
     async def create_conversation(request: Request) -> Response:
         try:
             sess = _require_session(request, svc)
@@ -278,6 +289,16 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             return _json_error(exc, status)
         return JSONResponse(conv.model_dump(mode="json"), status_code=201)
 
+    async def list_conversations(request: Request) -> Response:
+        try:
+            sess = _require_session(request, svc)
+            rows = svc.workspace.list_conversations(actor=sess.profile_id)
+        except DomainError as exc:
+            return _json_error(exc, 401)
+        return JSONResponse(
+            {"conversations": [c.model_dump(mode="json") for c in rows]}
+        )
+
     async def post_message(request: Request) -> Response:
         conversation_id = UUID(request.path_params["conversation_id"])
         try:
@@ -294,11 +315,15 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 content = body["content"] + "\n\n" + _format_attachment_refs(refs)
             else:
                 content = body["content"]
+            parent_raw = body.get("parent_run_id")
             run, user_msg = svc.send_message(
                 conversation_id=conversation_id,
                 actor=sess.profile_id,
                 content=content,
                 provider=body.get("provider", "mock-alpha"),
+                idempotency_key=body.get("idempotency_key"),
+                parent_run_id=UUID(str(parent_raw)) if parent_raw else None,
+                start_executor=True,
             )
         except (KeyError, ValueError, DomainError) as exc:
             status = 403 if isinstance(exc, IsolationError) else 400
@@ -329,10 +354,13 @@ def create_app(service: ConversationService | None = None) -> Starlette:
     async def get_run(request: Request) -> Response:
         run_id = UUID(request.path_params["run_id"])
         try:
-            _require_session(request, svc)
-            run = svc.get_run(run_id)
+            sess = _require_session(request, svc)
+            run = svc.assert_run_access(run_id, actor=sess.profile_id)
         except DomainError as exc:
-            return _json_error(exc, 404 if isinstance(exc, NotFoundError) else 401)
+            status = 404 if isinstance(exc, NotFoundError) else 401
+            if isinstance(exc, IsolationError):
+                status = 403
+            return _json_error(exc, status)
         return JSONResponse(run.model_dump(mode="json"))
 
     async def stream_events(request: Request) -> Response:
@@ -346,25 +374,36 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             return _json_error(DomainError("invalid cursor"), 400)
 
         try:
-            _require_session(request, svc)
-            svc.get_run(run_id)
+            sess = _require_session(request, svc)
+            svc.assert_run_access(run_id, actor=sess.profile_id)
         except DomainError as exc:
-            return _json_error(exc, 404 if isinstance(exc, NotFoundError) else 401)
+            status = 404 if isinstance(exc, NotFoundError) else 401
+            if isinstance(exc, IsolationError):
+                status = 403
+            return _json_error(exc, status)
+
+        # Ensure an executor owns advancement; SSE only reads the journal.
+        svc.ensure_executor(run_id)
 
         def event_stream() -> Any:
-            from double_miroir.domain.states import TERMINAL_STATES
-
-            emitted: set[int] = set()
-            for event in svc.events_since(run_id, cursor):
-                emitted.add(event.seq)
-                yield format_sse(event)
-
-            run = svc.get_run(run_id)
-            if run.state not in TERMINAL_STATES:
-                for event in svc.stream_run(run_id):
-                    if event.seq > cursor and event.seq not in emitted:
-                        emitted.add(event.seq)
+            last = cursor
+            idle_rounds = 0
+            while True:
+                for event in svc.events_since(run_id, last):
+                    last = event.seq
+                    idle_rounds = 0
+                    yield format_sse(event)
+                run = svc.get_run(run_id)
+                if run.state in TERMINAL_STATES:
+                    # Drain any finalization events written just after COMPLETE.
+                    for event in svc.events_since(run_id, last):
+                        last = event.seq
                         yield format_sse(event)
+                    break
+                idle_rounds += 1
+                if idle_rounds > 6000:  # ~5 minutes at 50ms
+                    break
+                time.sleep(0.05)
 
         return StreamingResponse(
             event_stream(),
@@ -378,10 +417,15 @@ def create_app(service: ConversationService | None = None) -> Starlette:
     async def cancel_run(request: Request) -> Response:
         run_id = UUID(request.path_params["run_id"])
         try:
-            _require_session(request, svc)
+            sess = _require_session(request, svc)
+            svc.assert_run_access(run_id, actor=sess.profile_id)
             run = svc.cancel(run_id)
+            svc.ensure_executor(run_id)
         except DomainError as exc:
-            return _json_error(exc, 404 if isinstance(exc, NotFoundError) else 401)
+            status = 404 if isinstance(exc, NotFoundError) else 401
+            if isinstance(exc, IsolationError):
+                status = 403
+            return _json_error(exc, status)
         return JSONResponse(run.model_dump(mode="json"))
 
     async def resume_run(request: Request) -> Response:
@@ -393,10 +437,15 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             except json.JSONDecodeError:
                 body = {}
         try:
-            _require_session(request, svc)
+            sess = _require_session(request, svc)
+            svc.assert_run_access(run_id, actor=sess.profile_id)
             run = svc.resume(run_id, checkpoint_id=body.get("checkpoint_id"))
+            svc.ensure_executor(run_id)
         except DomainError as exc:
-            return _json_error(exc, 400)
+            status = 400
+            if isinstance(exc, IsolationError):
+                status = 403
+            return _json_error(exc, status)
         return JSONResponse(run.model_dump(mode="json"))
 
     async def upload_attachment(request: Request) -> Response:
@@ -468,7 +517,20 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             body = await request.json()
             profile = svc.auth.get_profile(sess.profile_id)
             if "profile_instructions" in body:
-                profile.instructions = str(body["profile_instructions"])
+                text = str(body["profile_instructions"])
+                version = f"profile:{profile.id.hex[:8]}"
+                profile.instructions = text
+                profile.instructions_version = version
+                try:
+                    ws_profile = svc.workspace.get_profile(sess.profile_id)
+                    ws_profile.instructions = text
+                    ws_profile.instructions_version = version
+                except DomainError:
+                    pass
+                if getattr(svc, "chat_store", None) is not None:
+                    svc.chat_store.update_profile_instructions(
+                        sess.profile_id, text, version
+                    )
             return JSONResponse({"ok": True, "profile_instructions": profile.instructions})
         except DomainError as exc:
             return _json_error(exc, 401)
@@ -701,7 +763,9 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/settings/prompts", settings_prompts, methods=["GET", "POST"]),
         Route("/profiles", create_profile, methods=["POST"]),
         Route("/projects", create_project, methods=["POST"]),
+        Route("/projects", list_projects, methods=["GET"]),
         Route("/conversations", create_conversation, methods=["POST"]),
+        Route("/conversations", list_conversations, methods=["GET"]),
         Route(
             "/conversations/{conversation_id}/messages",
             post_message,

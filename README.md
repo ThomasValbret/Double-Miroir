@@ -115,14 +115,16 @@ GET  /artifacts/{id}/preview
 
 | Area | State |
 | --- | --- |
-| SQL migrations 001–008 from zero | Real |
+| SQL migrations 001–010 from zero | Real (chat text works without pgvector) |
 | Install script | Real (Postgres via Docker when available) |
-| Auth + RSA password envelope + TLS serve | Real |
+| Auth + RSA password envelope + TLS serve | Real; `seed-admin` and `dm serve` share the same account store when `DATABASE_URL` is set |
+| Durable chat path (accounts → messages, runs, journal) | Real under `DATABASE_URL`; in-memory stores remain for tests/demos |
+| Run executor vs SSE | Real: POST starts one executor (lease); SSE is journal reader only; `run.completed` / cancel / idempotency keys |
+| UI chat reload / new chat / stop | Real (embedded SPA keeps fil + modèle; frames SSE défaut `message`) |
 | Embeddings (Gemini/OpenAI-compat) | Real when keys/base URL set; local hash fallback |
 | Classifiers via provider | Real via gateway (mocks without keys) |
 | Hybrid memory retrieval | Real (in-memory vectors + cosine) |
 | Attachment text/json/zip safe | Real |
 | PDF text / image OCR | Real if `pypdf` / tesseract installed; else structural stub with pages/zones |
-| UI pages | Real (embedded SPA) |
 | Object/vector durable PG | Partially: SQL ready; runtime still in-memory + optional pgvector |
 | Connectors OAuth / multimodal gens | Still stubs (prior phases) |

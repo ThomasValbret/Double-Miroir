@@ -10,7 +10,11 @@ from double_miroir.domain.entities import RunEvent
 
 
 def format_sse(event: RunEvent) -> str:
-    """Encode one RunEvent as an SSE frame. `id` is the resume cursor."""
+    """Encode one RunEvent as an SSE frame. `id` is the resume cursor.
+
+    Event type lives in the JSON body only — default `message` frames keep
+    `EventSource.onmessage` working in browsers.
+    """
     payload: dict[str, Any] = {
         "id": str(event.id),
         "run_id": str(event.run_id),
@@ -21,7 +25,7 @@ def format_sse(event: RunEvent) -> str:
         "created_at": event.created_at.isoformat(),
     }
     data = json.dumps(payload, default=str)
-    return f"id: {event.seq}\nevent: {event.event_type}\ndata: {data}\n\n"
+    return f"id: {event.seq}\ndata: {data}\n\n"
 
 
 def iter_sse(events: Iterable[RunEvent]) -> Iterator[str]:
