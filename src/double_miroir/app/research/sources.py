@@ -1,9 +1,10 @@
-"""Diversified research sources — public web + local corpus (+ optional stubs).
+"""Diversified research sources — public web + bounded crawl + local corpus.
 
-Live deep research uses ``web_public`` (DuckDuckGo HTML + Wikipedia + page fetch)
-without paid search API keys. Synthetic ``web`` / ``connector`` corpora remain
-available for offline demos when ``DM_RESEARCH_STUB_FALLBACK=1`` or when the
-caller explicitly requests those families.
+Live deep research uses ``web_public`` (DuckDuckGo HTML + Wikipedia + page fetch
++ bounded same-site crawl) without paid search API keys. Synthetic ``web`` /
+``connector`` corpora remain available for offline demos when
+``DM_RESEARCH_STUB_FALLBACK=1`` or when the caller explicitly requests those
+families — always marked ``stub=True``.
 """
 
 from __future__ import annotations
@@ -132,15 +133,24 @@ def search_web_public(
     profile_id: UUID | None = None,
     project_id: UUID | None = None,
     limit: int = 3,
+    crawl: bool = True,
+    seed_urls: list[str] | None = None,
 ) -> list[tuple[Source, SourceSpan]]:
-    """Live public-web search (DuckDuckGo HTML + Wikipedia + page fetch)."""
+    """Live public-web search + user-bounded crawl (DuckDuckGo / Wikipedia seeds)."""
     from double_miroir.app.research.web_public import get_public_backend
 
     backend = get_public_backend()
-    public_hits = backend.search(query, limit=limit, enrich_pages=True)
+    public_hits = backend.search(
+        query,
+        limit=limit,
+        enrich_pages=True,
+        crawl=crawl,
+        seed_urls=seed_urls,
+    )
     out: list[tuple[Source, SourceSpan]] = []
     for hit in public_hits:
         text = hit.excerpt or hit.title
+        family = "web_crawl" if hit.provider == "web_crawl" else "web_public"
         source = Source(
             uri=hit.uri,
             title=hit.title,
@@ -150,11 +160,13 @@ def search_web_public(
             retrieved_at=hit.retrieved_at,
             untrusted=True,
             metadata={
-                "family": "web_public",
+                "family": family,
                 "query": query,
                 "provider": hit.provider,
                 "stub": hit.stub,
                 "retrieved_at": hit.retrieved_at.isoformat(),
+                "depth": hit.depth,
+                "from_uri": hit.from_uri,
             },
         )
         span = SourceSpan(
@@ -162,7 +174,7 @@ def search_web_public(
             start=0,
             end=len(text),
             text=text,
-            locator=f"web_public:{hit.uri}",
+            locator=f"{family}:{hit.uri}",
         )
         out.append((source, span))
         if len(out) >= limit:
@@ -179,9 +191,14 @@ def search_family(
     limit: int = 3,
 ) -> list[tuple[Source, SourceSpan]]:
     """Search one source family; returns Source/SourceSpan pairs (untrusted)."""
-    if family == "web_public":
+    if family in {"web_public", "web_crawl"}:
+        # Personal use: surface more crawl hits than the tiny stub default.
         return search_web_public(
-            query, profile_id=profile_id, project_id=project_id, limit=limit
+            query,
+            profile_id=profile_id,
+            project_id=project_id,
+            limit=max(limit, 16),
+            crawl=True,
         )
     if family not in SOURCE_FAMILIES:
         return []

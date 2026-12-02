@@ -36,6 +36,8 @@ class PublicHit:
     retrieved_at: datetime = field(default_factory=_utcnow)
     provider: str = "public_web"
     stub: bool = False
+    depth: int | None = None
+    from_uri: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -45,6 +47,8 @@ class PublicHit:
             "retrieved_at": self.retrieved_at.isoformat(),
             "provider": self.provider,
             "stub": self.stub,
+            "depth": self.depth,
+            "from_uri": self.from_uri,
         }
 
 
@@ -288,8 +292,16 @@ class PublicWebBackend:
         *,
         limit: int = 6,
         enrich_pages: bool = True,
+        crawl: bool | None = None,
+        crawl_limits: Any | None = None,
+        seed_urls: list[str] | None = None,
     ) -> list[PublicHit]:
-        """Discover URLs then optionally enrich with page body excerpts."""
+        """Discover URLs, optionally enrich, then run a bounded same-site crawl."""
+        from double_miroir.app.research.crawl import BoundedCrawler, CrawlLimits
+
+        if crawl is None:
+            crawl = os.environ.get("DM_RESEARCH_CRAWL", "1") != "0"
+
         discovered: list[PublicHit] = []
         seen: set[str] = set()
 
@@ -301,13 +313,26 @@ class PublicWebBackend:
                 seen.add(key)
                 discovered.append(hit)
 
+        for seed in seed_urls or []:
+            if seed.startswith("http"):
+                _add(
+                    [
+                        PublicHit(
+                            uri=seed,
+                            title=seed,
+                            excerpt="",
+                            provider="seed_url",
+                        )
+                    ]
+                )
+
         if self.allow_network or self._fetch_fn is not None:
             _add(self.search_duckduckgo(query, limit=limit))
             if len(discovered) < limit:
                 _add(self.search_wikipedia(query, limit=max(2, limit - len(discovered))))
 
         enriched: list[PublicHit] = []
-        for hit in discovered[:limit]:
+        for hit in discovered[: max(limit, 4)]:
             if enrich_pages and hit.provider.startswith("duckduckgo"):
                 page = self.fetch_page(hit.uri, title_hint=hit.title)
                 if page is not None and len(page.excerpt) > len(hit.excerpt):
@@ -315,6 +340,50 @@ class PublicWebBackend:
                     enriched.append(page)
                     continue
             enriched.append(hit)
+
+        if crawl and enriched and (self.allow_network or self._fetch_fn is not None):
+            # User-configured budget (env / explicit); only anti-loop clamp applied.
+            base = crawl_limits if crawl_limits is not None else CrawlLimits.from_env()
+            limits = base.clamped()
+            crawler = BoundedCrawler(
+                fetch_fn=self._get,
+                user_agent=self.user_agent,
+                limits=limits,
+            )
+            seeds = [h.uri for h in enriched if h.uri.startswith("http")]
+            crawled = crawler.crawl(seeds)
+            for page in crawled:
+                key = page.uri.rstrip("/")
+                if key in seen and page.depth == 0:
+                    # Prefer crawled body for seed pages when richer.
+                    for i, hit in enumerate(enriched):
+                        if hit.uri.rstrip("/") == key and len(page.excerpt) > len(hit.excerpt):
+                            enriched[i] = PublicHit(
+                                uri=page.uri,
+                                title=page.title or hit.title,
+                                excerpt=page.excerpt,
+                                retrieved_at=page.retrieved_at,
+                                provider="web_crawl",
+                                stub=page.stub,
+                                depth=page.depth,
+                                from_uri=page.from_uri,
+                            )
+                    continue
+                if key in seen:
+                    continue
+                seen.add(key)
+                enriched.append(
+                    PublicHit(
+                        uri=page.uri,
+                        title=page.title,
+                        excerpt=page.excerpt,
+                        retrieved_at=page.retrieved_at,
+                        provider="web_crawl",
+                        stub=page.stub,
+                        depth=page.depth,
+                        from_uri=page.from_uri,
+                    )
+                )
 
         if enriched:
             return enriched[:limit]
@@ -329,6 +398,7 @@ class PublicWebBackend:
                         excerpt=doc["text"][:800],
                         provider="stub_fallback",
                         stub=True,
+                        depth=0,
                     )
                 )
             return out

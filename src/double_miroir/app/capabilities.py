@@ -132,7 +132,8 @@ def capability_catalog() -> list[dict[str, Any]]:
                     if offline
                     else (
                         "Backend public sans clé payante : DuckDuckGo HTML + Wikipédia + "
-                        "fetch de pages. Citations liées aux SourceSpan. "
+                        "fetch + crawl borné par l’utilisateur (DM_CRAWL_*, plafonds "
+                        "anti-boucle élevés). Citations liées aux SourceSpan. "
                         + (
                             "Clés Tavily/Brave optionnelles non requises."
                             if not paid_web

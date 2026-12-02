@@ -191,6 +191,7 @@ class DeepResearchService:
                 if family not in families_used:
                     families_used.append(family)
                 new_hits += 1
+                meta = source.metadata or {}
                 source_rows.append(
                     {
                         "uri": source.uri,
@@ -204,9 +205,11 @@ class DeepResearchService:
                             str(entry.citation_id) if entry.citation_id else None
                         ),
                         "evidence_id": str(entry.id),
-                        "family": family,
-                        "provider": (source.metadata or {}).get("provider"),
-                        "stub": bool((source.metadata or {}).get("stub")),
+                        "family": meta.get("family") or family,
+                        "provider": meta.get("provider"),
+                        "stub": bool(meta.get("stub")),
+                        "depth": meta.get("depth"),
+                        "from_uri": meta.get("from_uri"),
                         "untrusted": True,
                     }
                 )
