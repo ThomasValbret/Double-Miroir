@@ -57,7 +57,16 @@ class ChatInferenceConfig:
     enable_async_memory: bool = True
     enable_async_postprocess: bool = True
     enable_debate: bool = False
+    # When False, INTAKE uses heuristics only — no aux complete() calls.
+    enable_intake_aux: bool = True
     aux_provider: str | None = None
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = (os.environ.get(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
 
 
 def config_from_env() -> ChatInferenceConfig:
@@ -68,6 +77,20 @@ def config_from_env() -> ChatInferenceConfig:
     tz = (os.environ.get("DM_TZ") or base.timezone).strip()
     aux = (os.environ.get("DM_AUX_PROVIDER") or "").strip() or None
     max_iter = int(os.environ.get("DM_MAX_TOOL_ITERATIONS") or base.max_tool_iterations)
+    simple = _env_flag("DM_SIMPLE_CHAT", False)
+    enable_rewrite = False if simple else _env_flag("DM_ENABLE_REWRITE", base.enable_rewrite)
+    enable_intake_aux = False if simple else _env_flag(
+        "DM_ENABLE_INTAKE_AUX", base.enable_intake_aux
+    )
+    enable_compaction = False if simple else _env_flag(
+        "DM_ENABLE_COMPACTION", base.enable_compaction
+    )
+    enable_async_memory = False if simple else _env_flag(
+        "DM_ENABLE_ASYNC_MEMORY", base.enable_async_memory
+    )
+    enable_async_postprocess = False if simple else _env_flag(
+        "DM_ENABLE_ASYNC_POSTPROCESS", base.enable_async_postprocess
+    )
     return ChatInferenceConfig(
         product_name=product,
         editor_name=editor,
@@ -83,11 +106,11 @@ def config_from_env() -> ChatInferenceConfig:
         recent_turns_keep=base.recent_turns_keep,
         compaction_trigger_turns=base.compaction_trigger_turns,
         suggestion_count=base.suggestion_count,
-        enable_rewrite=base.enable_rewrite,
-        enable_compaction=base.enable_compaction,
-        enable_async_memory=base.enable_async_memory,
-        enable_async_postprocess=base.enable_async_postprocess,
-        enable_debate=(os.environ.get("DM_ENABLE_DEBATE") or "").lower()
-        in {"1", "true", "yes"},
+        enable_rewrite=enable_rewrite,
+        enable_compaction=enable_compaction,
+        enable_async_memory=enable_async_memory,
+        enable_async_postprocess=enable_async_postprocess,
+        enable_debate=_env_flag("DM_ENABLE_DEBATE", False),
+        enable_intake_aux=enable_intake_aux,
         aux_provider=aux,
     )

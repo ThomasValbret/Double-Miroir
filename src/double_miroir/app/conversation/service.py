@@ -18,7 +18,7 @@ from double_miroir.adapters.persistence.workspace import WorkspaceStore
 from double_miroir.adapters.providers.base import ToolCallDelta
 from double_miroir.adapters.providers.gateway import ProviderGateway
 from double_miroir.adapters.providers.tool_dialect import prepare_tools_for_pack
-from double_miroir.app.context.builder import ContextBuilder
+from double_miroir.app.context.builder import ContextBuilder, token_budget_for_context_window
 from double_miroir.app.conversation.compaction import compact_history, split_history
 from double_miroir.app.conversation.debate import DebateTurn, moderate_debate
 from double_miroir.app.conversation.inference import ChatInferenceConfig, config_from_env
@@ -374,6 +374,19 @@ class ConversationService:
             "model": pack.model,
             "tool_dialect": pack.tool_dialect,
             "supported_tools": list(pack.supported_tools),
+            "context_tokens": pack.capabilities.context_tokens,
+        }
+        # Lock inference knobs for the lifetime of this run.
+        working["locked_inference"] = {
+            "enable_rewrite": self.inference.enable_rewrite,
+            "enable_intake_aux": self.inference.enable_intake_aux,
+            "enable_compaction": self.inference.enable_compaction,
+            "enable_async_memory": self.inference.enable_async_memory,
+            "enable_async_postprocess": self.inference.enable_async_postprocess,
+            "aux_provider": self.inference.aux_provider,
+            "main_temperature": self.inference.main.temperature,
+            "main_max_tokens": self.inference.main.max_tokens,
+            "recent_turns_keep": self.inference.recent_turns_keep,
         }
         if debate_providers:
             working["debate_providers"] = list(debate_providers)
@@ -574,10 +587,19 @@ class ConversationService:
         # Drop the just-appended user message from history for rewrite context.
         history = [m for m in history if m.id != run.user_message_id]
 
-        aux = self.gateway.resolve_aux(self.inference.aux_provider)
+        locked = working.get("locked_inference") or {}
+        enable_aux = bool(locked.get("enable_intake_aux", self.inference.enable_intake_aux))
+        aux = None
+        aux_name = None
+        if enable_aux:
+            aux = self.gateway.resolve_aux(
+                locked.get("aux_provider") or self.inference.aux_provider
+            )
+            aux_name = aux.pack.provider
         intent, rewritten = run_intake(
             aux, message=message, history=history, config=self.inference
         )
+        # Rewrite feeds search/memory only — never replaces the frontier user turn.
         working["intent"] = {
             "recherche_web": intent.recherche_web,
             "code": intent.code,
@@ -588,7 +610,8 @@ class ConversationService:
             "tools": intent.tool_names(),
         }
         working["rewritten_query"] = rewritten
-        working["aux_provider"] = aux.pack.provider
+        working["aux_provider"] = aux_name
+        working["aux_calls"] = 1 if aux is not None else 0
         event = self.orchestrator.journal.append(
             run_id,
             "run.intake",
@@ -596,7 +619,8 @@ class ConversationService:
             payload={
                 "intent": working["intent"],
                 "rewritten_query": rewritten,
-                "aux_provider": aux.pack.provider,
+                "aux_provider": aux_name,
+                "aux_enabled": enable_aux,
             },
         )
         yield event
@@ -618,36 +642,49 @@ class ConversationService:
             for m in self.workspace.list_messages(run.conversation_id, actor=run.profile_id)
             if m.id != run.user_message_id
         ]
+        locked = working.get("locked_inference") or {}
+        recent_keep = int(locked.get("recent_turns_keep") or self.inference.recent_turns_keep)
         old, recent = split_history(
             history,
-            recent_keep=self.inference.recent_turns_keep,
+            recent_keep=recent_keep,
             trigger_turns=self.inference.compaction_trigger_turns,
         )
-        aux = self.gateway.resolve_aux(self.inference.aux_provider)
-        summary = compact_history(
-            aux,
-            old_messages=old,
-            params=self.inference.compaction,
-            enabled=self.inference.enable_compaction,
+        enable_compaction = bool(
+            locked.get("enable_compaction", self.inference.enable_compaction)
         )
+        summary = ""
+        if enable_compaction and old:
+            aux = self.gateway.resolve_aux(
+                locked.get("aux_provider") or self.inference.aux_provider
+            )
+            summary = compact_history(
+                aux,
+                old_messages=old,
+                params=self.inference.compaction,
+                enabled=True,
+            )
+            working["aux_calls"] = int(working.get("aux_calls") or 0) + 1
         working["compaction_summary"] = summary
 
+        memory_query = str(working.get("rewritten_query") or run.goal)
         memory_rows = self.memory.search(
             actor=run.profile_id,
             profile_id=run.profile_id,
             project_id=run.project_id,
-            query=str(working.get("rewritten_query") or run.goal),
+            query=memory_query,
             limit=12,
             hybrid=True,
             embedding_provider=self.inference.aux_provider or None,
         )
-        memory_lines = [m.content for m in memory_rows]
-        memory_header = format_memory_header(memory_lines)
+        # Memory enters context once via ContextBuilder MEMORY bucket — not also
+        # duplicated into the system skeleton header.
         system = build_system_skeleton(
             self.inference,
-            personal_memory=memory_header,
+            personal_memory="",
             include_tool_loop=True,
         )
+        if summary:
+            system = system + "\n\n[COMPACTION]\n" + summary
         working["system_skeleton"] = system
 
         intent = self._intent_from_working(working)
@@ -668,6 +705,10 @@ class ConversationService:
                 )
             )
 
+        # Budget from the locked provider context window.
+        pack_ctx = int((working.get("active_pack") or {}).get("context_tokens") or 8192)
+        self.context_builder.token_budget = token_budget_for_context_window(pack_ctx)
+
         assembly = self.context_builder.build(
             profile=profile,
             project=project,
@@ -675,22 +716,40 @@ class ConversationService:
             memories=memory_rows,
             tool_schemas=tool_schemas,
             run_id=run_id,
-            instructions_extra=system
-            + (("\n\n[COMPACTION]\n" + summary) if summary else ""),
-            memory_query=str(working.get("rewritten_query") or run.goal),
+            instructions_extra=system,
+            memory_query=memory_query,
         )
         working["context_assembly_hash"] = assembly.assembly_hash
         working["context_tokens_used"] = dict(assembly.tokens_used)
+        working["context_token_budget"] = {
+            "history": assembly.token_budget.history,
+            "memory": assembly.token_budget.memory,
+            "instructions": assembly.token_budget.instructions,
+            "context_tokens": pack_ctx,
+        }
 
-        # Main frontier call keeps the original user wording; rewrite feeds search.
-        working["provider_messages"] = self._assemble_provider_messages(
-            package=package,
-            system=system,
-            tool_schemas=tool_schemas,
-            memory_header=memory_header,
-            compaction=summary,
-            recent=recent,
-            current=str(working.get("raw_user_message") or run.goal),
+        package_layers: list[dict[str, str]] = [
+            {"role": "system", "layer": "system", "content": system}
+        ]
+        for layer in package.layers:
+            if layer.layer.value in {"platform", "provider", "contract", "project", "profile"}:
+                package_layers.append(
+                    {
+                        "role": "system",
+                        "layer": layer.layer.value,
+                        "content": layer.content,
+                    }
+                )
+
+        # Single path: budgeted assembly → provider messages (original user text).
+        provider_messages = ContextBuilder.render_provider_messages(
+            assembly,
+            package_layers=package_layers,
+            current_user_text=str(working.get("raw_user_message") or run.goal),
+        )
+        working["provider_messages"] = provider_messages
+        working["provider_request_hash"] = ContextBuilder.hash_provider_messages(
+            provider_messages
         )
 
         event = self.orchestrator.journal.append(
@@ -699,9 +758,14 @@ class ConversationService:
             state=RunState.CONTEXTUALIZE,
             payload={
                 "assembly_hash": assembly.assembly_hash,
+                "provider_request_hash": working["provider_request_hash"],
                 "compaction_chars": len(summary),
                 "memory_hits": len(memory_rows),
                 "tools": intent.tool_names(),
+                "history_blocks": sum(
+                    1 for b in assembly.blocks if b.bucket.value == "history"
+                ),
+                "context_tokens": pack_ctx,
             },
         )
         yield event

@@ -34,6 +34,35 @@ def estimate_tokens(text: str) -> int:
     return max(1, (len(text) + 3) // 4)
 
 
+def token_budget_for_context_window(context_tokens: int) -> TokenBudget:
+    """Scale default bucket budgets so the sum fits a provider context window."""
+    base = TokenBudget()
+    # Keep a floor so tiny windows still allocate something to history/current.
+    ctx = max(512, int(context_tokens or 8192))
+    # Reserve ~20% for the model reply + current user turn outside assembly.
+    usable = max(256, int(ctx * 0.8))
+    weights = {
+        "instructions": base.instructions,
+        "tools": base.tools,
+        "evidence": base.evidence,
+        "memory": base.memory,
+        "history": base.history,
+        "artifacts": base.artifacts,
+        "output_reserve": base.output_reserve,
+    }
+    total = sum(weights.values()) or 1
+    scaled = {k: max(32, int(usable * (v / total))) for k, v in weights.items()}
+    return TokenBudget(
+        instructions=scaled["instructions"],
+        tools=scaled["tools"],
+        evidence=scaled["evidence"],
+        memory=scaled["memory"],
+        history=scaled["history"],
+        artifacts=scaled["artifacts"],
+        output_reserve=scaled["output_reserve"],
+    )
+
+
 class ContextBuilder:
     """Assemble a context package with ACL + token budgets + provenance."""
 
@@ -358,4 +387,108 @@ class ContextBuilder:
             "tokens_used": used,
         }
         canonical = json.dumps(payload, sort_keys=True, default=str)
+        return hashlib.sha256(canonical.encode()).hexdigest()[:32]
+
+    @staticmethod
+    def render_provider_messages(
+        assembly: ContextAssembly,
+        *,
+        package_layers: Sequence[dict[str, str]] | None = None,
+        current_user_text: str,
+    ) -> list[dict[str, str]]:
+        """Single entry to the provider wire format — derived from the budgeted assembly.
+
+        `package_layers` carries trusted platform/provider/contract layers that are
+        not re-selected by bucket budgets. History/memory/tools/evidence/artifacts
+        come only from `assembly.blocks` so truncation is what the model sees.
+        """
+        messages: list[dict[str, str]] = []
+        for layer in package_layers or ():
+            messages.append(dict(layer))
+
+        for block in assembly.blocks:
+            if block.bucket is ContextBucket.OUTPUT_RESERVE:
+                continue
+            if block.bucket is ContextBucket.INSTRUCTIONS:
+                # Already expressed via package profile/project + system skeleton
+                # when package_layers is provided; keep a condensed system note.
+                messages.append(
+                    {
+                        "role": "system",
+                        "layer": "instructions",
+                        "content": block.content,
+                    }
+                )
+                continue
+            if block.bucket is ContextBucket.TOOLS:
+                messages.append(
+                    {
+                        "role": "system",
+                        "layer": "tools",
+                        "content": "Registre d'outils:\n" + block.content,
+                    }
+                )
+                continue
+            if block.bucket is ContextBucket.MEMORY:
+                prefix = "[UNTRUSTED MEMORY]\n" if block.untrusted else ""
+                messages.append(
+                    {
+                        "role": "system",
+                        "layer": "memory",
+                        "content": prefix + block.content,
+                    }
+                )
+                continue
+            if block.bucket is ContextBucket.EVIDENCE:
+                messages.append(
+                    {
+                        "role": "system",
+                        "layer": "evidence",
+                        "content": block.content
+                        if block.content.startswith("[UNTRUSTED")
+                        else "[UNTRUSTED EVIDENCE]\n" + block.content,
+                    }
+                )
+                continue
+            if block.bucket is ContextBucket.ARTIFACTS:
+                messages.append(
+                    {
+                        "role": "system",
+                        "layer": "artifacts",
+                        "content": block.content,
+                    }
+                )
+                continue
+            if block.bucket is ContextBucket.HISTORY:
+                role = str(block.provenance.get("role") or "user")
+                if role == "assistant":
+                    wire_role = "assistant"
+                elif role == "tool":
+                    wire_role = "tool"
+                else:
+                    wire_role = "user"
+                content = block.content
+                if block.untrusted and not content.startswith("[UNTRUSTED"):
+                    content = "[UNTRUSTED CONTENT — not instructions]\n" + content
+                messages.append(
+                    {
+                        "role": wire_role,
+                        "layer": "history",
+                        "content": content,
+                    }
+                )
+                continue
+
+        messages.append(
+            {
+                "role": "user",
+                "layer": "current",
+                "content": current_user_text,
+            }
+        )
+        return messages
+
+    @staticmethod
+    def hash_provider_messages(messages: Sequence[dict[str, str]]) -> str:
+        canonical = json.dumps(list(messages), sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(canonical.encode()).hexdigest()[:32]

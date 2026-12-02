@@ -170,12 +170,15 @@ def rewrite_query(
 
 
 def run_intake(
-    provider: Provider,
+    provider: Provider | None,
     *,
     message: str,
     history: Sequence[Message],
     config: ChatInferenceConfig,
 ) -> tuple[IntentRoute, str]:
+    """Classify + optional rewrite. Without aux, heuristics keep the original text."""
+    if provider is None or not config.enable_intake_aux:
+        return _heuristic_intent(message), message
     intent = classify_intent(
         provider, message=message, history=history, params=config.classification
     )
