@@ -50,13 +50,26 @@ dm smoke-gemini   # utilise GEMINI_API_KEY / GOOGLE_API_KEY de l'env (jamais log
 pytest -q
 ```
 
+## Providers live obligatoires
+
+Pour un setup **production** (`DM_PRODUCTION=1` ou `DM_REQUIRE_LIVE_PROVIDERS=1`), ces quatre adapters doivent être configurés :
+
+| Provider | Variables | Pack (auto à la sélection) |
+| --- | --- | --- |
+| OpenAI | `OPENAI_API_KEY` | `openai-tools` + adaptation prompts OpenAI |
+| Anthropic | `ANTHROPIC_API_KEY` | `anthropic-tools` (Messages API) |
+| Mistral | `MISTRAL_API_KEY` | `mistral-tools` (wire OpenAI-shaped) |
+| OpenAI-compatible | `OPENAI_COMPAT_BASE_URL` + `OPENAI_COMPAT_API_KEY` | base configurable `openai-tools` |
+
+Choisir un provider (UI chat ou API) **applique automatiquement** son `CompatibilityPack` sur le harness ReAct unique — compilateur de prompts, dialecte d’outils, capacités — sans étape manuelle. Les mocks restent pour le CI. Les clefs ne sont jamais loggées ; messages d’erreur explicites si une variable manque.
+
 ## UI (auth au démarrage)
 
 Pages servies par le backend (`/` + assets) :
 
 - **Overview** — chat SSE
 - **Réglages** — changement de mot de passe (chiffré RSA), création de compte, prompts profil
-- **Providers / API** — packs enregistrés (mocks + HTTP si clefs env)
+- **Providers / API** — live obligatoires (OpenAI, Anthropic, Mistral, OpenAI-compat) + mocks ; sélection = pack auto (prompts / dialecte outils / capacités)
 - **Bibliothèque** — upload fichiers → stockage serveur + parse déterministe (texte / zip safe / PDF·OCR si deps)
 
 Le mot de passe est chiffré côté client (RSA) avant l’envoi ; en TLS local le canal est aussi chiffré. Jamais de mot de passe en clair en transit quand l’UI est utilisée.

@@ -14,6 +14,7 @@ from uuid import UUID
 from double_miroir.adapters.persistence.workspace import WorkspaceStore
 from double_miroir.adapters.providers.base import ToolCallDelta
 from double_miroir.adapters.providers.gateway import ProviderGateway
+from double_miroir.adapters.providers.tool_dialect import prepare_tools_for_pack
 from double_miroir.app.context.builder import ContextBuilder
 from double_miroir.app.conversation.compaction import compact_history, split_history
 from double_miroir.app.conversation.debate import DebateTurn, moderate_debate
@@ -47,17 +48,6 @@ from double_miroir.domain.states import RunState, TERMINAL_STATES, allowed_trans
 
 
 _POST_STREAM = (RunState.FINAL_VERIFY, RunState.COMMIT_MEMORY, RunState.COMPLETE)
-
-
-def _openai_tool_schema(name: str, description: str, parameters: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": description,
-            "parameters": parameters,
-        },
-    }
 
 
 class ConversationService:
@@ -248,11 +238,14 @@ class ConversationService:
             if m.id != user_msg.id
         ]
 
+        # Selecting a provider auto-applies its CompatibilityPack (prompt
+        # adaptation, tool dialect, capabilities) on this single harness path.
         prov = self.gateway.get(provider)
+        pack = prov.pack
         package = self.compiler.compile(
-            provider=prov.pack.provider,
-            model=prov.pack.model,
-            provider_adaptation=prov.pack.prompt_adaptation,
+            provider=pack.provider,
+            model=pack.model,
+            provider_adaptation=pack.prompt_adaptation,
             goal=content,
             profile=profile,
             project=project,
@@ -272,8 +265,8 @@ class ConversationService:
         versions = {layer.layer.value: layer.version for layer in package.layers}
         run = run.model_copy(
             update={
-                "provider": prov.pack.provider,
-                "model": prov.pack.model,
+                "provider": pack.provider,
+                "model": pack.model,
                 "prompt_package_id": package.id,
                 "instruction_versions": versions,
                 "user_message_id": user_msg.id,
@@ -282,20 +275,45 @@ class ConversationService:
         run = self.orchestrator.update_run(run)
         self.orchestrator.journal.append(
             run.id,
+            "run.pack_applied",
+            state=run.state,
+            payload={
+                "provider": pack.provider,
+                "model": pack.model,
+                "tool_dialect": pack.tool_dialect,
+                "capabilities": {
+                    "streaming": pack.capabilities.streaming,
+                    "tools": pack.capabilities.tools,
+                    "structured_json": pack.capabilities.structured_json,
+                    "context_tokens": pack.capabilities.context_tokens,
+                },
+                "supported_tools": list(pack.supported_tools),
+                "auto": True,
+            },
+        )
+        self.orchestrator.journal.append(
+            run.id,
             "run.prompt_compiled",
             state=run.state,
             payload={
                 "prompt_package_id": str(package.id),
                 "prompt_hash": package.prompt_hash,
                 "instruction_versions": versions,
-                "provider": prov.pack.provider,
-                "model": prov.pack.model,
+                "provider": pack.provider,
+                "model": pack.model,
+                "tool_dialect": pack.tool_dialect,
             },
         )
         working = self.orchestrator.working_memory(run.id)
         working["prompt_package_id"] = str(package.id)
         working["raw_user_message"] = content
         working["history_count"] = len(history)
+        working["active_pack"] = {
+            "provider": pack.provider,
+            "model": pack.model,
+            "tool_dialect": pack.tool_dialect,
+            "supported_tools": list(pack.supported_tools),
+        }
         if debate_providers:
             working["debate_providers"] = list(debate_providers)
         user_msg = self.workspace.update_message(
@@ -739,20 +757,23 @@ class ConversationService:
 
         intent = self._intent_from_working(working)
         tools_payload = None
-        if intent.needs_tools and provider.pack.capabilities.tools:
-            tools_payload = []
+        pack = provider.pack
+        if intent.needs_tools and pack.capabilities.tools:
+            tool_defs: list[tuple[str, str, dict[str, Any]]] = []
             for name in intent.tool_names():
                 try:
                     definition = self.tools.registry.get(name)
                 except KeyError:
                     continue
-                tools_payload.append(
-                    _openai_tool_schema(
+                tool_defs.append(
+                    (
                         definition.name,
                         definition.description,
                         definition.input_schema or {"type": "object", "properties": {}},
                     )
                 )
+            # Dialect follows the auto-applied pack — no manual switch.
+            tools_payload = prepare_tools_for_pack(pack, tool_defs) or None
 
         parts: list[str] = []
         index = 0

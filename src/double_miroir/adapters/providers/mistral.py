@@ -1,13 +1,15 @@
-"""Mistral AI adapter (OpenAI-compatible API)."""
+"""Mistral AI adapter — dedicated pack (prompt + mistral-tools dialect).
+
+Wire format is OpenAI-shaped; the pack (not a generic compat default) carries
+Mistral-specific prompt adaptation, EU residency, and tool dialect.
+"""
 
 from __future__ import annotations
 
 import os
 
-from double_miroir.adapters.providers.openai_compatible import (
-    OpenAICompatibleProvider,
-    default_openai_compat_pack,
-)
+from double_miroir.adapters.providers.openai_compatible import OpenAICompatibleProvider
+from double_miroir.adapters.providers.packs import mistral_pack
 
 
 def from_env() -> OpenAICompatibleProvider | None:
@@ -16,13 +18,8 @@ def from_env() -> OpenAICompatibleProvider | None:
         return None
     model = (os.environ.get("MISTRAL_MODEL") or "mistral-large-latest").strip()
     base_url = (os.environ.get("MISTRAL_BASE_URL") or "https://api.mistral.ai/v1").strip()
-    pack = default_openai_compat_pack(
-        provider="mistral",
-        model=model,
-        prompt_adaptation=f"PROVIDER ADAPTATION mistral/{model}\n- Mistral Chat Completions dialect.",
-        cost_per_1k_tokens_usd=0.003,
-        quality_score=0.82,
-        risk_score=0.35,
-        data_residency="eu",
+    return OpenAICompatibleProvider(
+        pack=mistral_pack(model=model),
+        base_url=base_url,
+        api_key=api_key,
     )
-    return OpenAICompatibleProvider(pack=pack, base_url=base_url, api_key=api_key)

@@ -70,7 +70,15 @@
 
         <section data-panel="providers" class="panel" hidden>
           <h1>Providers / API</h1>
+          <p class="hint" id="providers-policy">
+            Sélectionner un provider applique automatiquement son pack
+            (prompts, dialecte d’outils, capacités) — un seul chemin harness.
+          </p>
+          <h2>Live obligatoires</h2>
+          <div id="required-providers" class="cards"></div>
+          <h2>Tous les packs</h2>
           <div id="providers-list" class="cards"></div>
+          <p id="provider-test-result" class="hint" hidden></p>
         </section>
 
         <section data-panel="library" class="panel" hidden>

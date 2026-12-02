@@ -104,6 +104,11 @@ nav button { background: transparent; border: 1px solid var(--line); }
 }
 .card h3 { margin: 0 0 0.35rem; font-family: var(--font-display); font-size: 1.1rem; }
 .card p { margin: 0; color: var(--muted); font-size: 0.9rem; }
+.card-warn { border-color: rgba(212, 101, 101, 0.45); }
+.card button { margin-top: 0.65rem; }
+code.ok { color: var(--accent2); }
+code.missing { color: var(--danger); }
+h2 { font-family: var(--font-display); font-size: 1.15rem; margin: 1.25rem 0 0.6rem; font-weight: 500; }
 
 @media (max-width: 720px) {
   .top { flex-direction: column; align-items: stretch; }

@@ -93,6 +93,11 @@
     sel.innerHTML = "";
     const box = $("#providers-list");
     box.innerHTML = "";
+    const reqBox = $("#required-providers");
+    if (reqBox) reqBox.innerHTML = "";
+    const policy = $("#providers-policy");
+    if (policy && data.pack_policy) policy.textContent = data.pack_policy;
+
     for (const p of data.providers || []) {
       const opt = document.createElement("option");
       opt.value = p.provider;
@@ -100,8 +105,49 @@
       sel.appendChild(opt);
       const card = document.createElement("div");
       card.className = "card";
-      card.innerHTML = `<h3>${p.provider}</h3><p>${p.model}<br/>tools=${p.capabilities.tools} stream=${p.capabilities.streaming}</p>`;
+      card.innerHTML = `<h3>${escapeHtml(p.provider)}</h3>
+        <p>${escapeHtml(p.model)}<br/>
+        dialecte=${escapeHtml(p.tool_dialect || "?")} ·
+        tools=${p.capabilities.tools} · stream=${p.capabilities.streaming}<br/>
+        <span class="hint">pack auto</span></p>`;
       box.appendChild(card);
+    }
+
+    for (const r of data.required_live || []) {
+      const card = document.createElement("div");
+      card.className = "card" + (r.ready ? "" : " card-warn");
+      const envLine = (r.env_vars || [])
+        .map((v) => {
+          const miss = (r.missing_env || []).includes(v);
+          return `<code class="${miss ? "missing" : "ok"}">${escapeHtml(v)}</code>`;
+        })
+        .join(" ");
+      card.innerHTML = `<h3>${escapeHtml(r.provider)}</h3>
+        <p>${r.ready ? "prêt" : "incomplet"} · ${escapeHtml(r.model || "—")}<br/>
+        ${envLine}<br/>
+        <span class="hint">${escapeHtml(r.message || "")}</span></p>
+        <button type="button" data-test-provider="${escapeHtml(r.provider)}">Tester le pack</button>`;
+      reqBox.appendChild(card);
+    }
+
+    reqBox.querySelectorAll("[data-test-provider]").forEach((btn) => {
+      btn.addEventListener("click", () => testProviderPack(btn.getAttribute("data-test-provider")));
+    });
+  }
+
+  async function testProviderPack(name) {
+    const out = $("#provider-test-result");
+    out.hidden = false;
+    try {
+      const data = await api("/providers/test", {
+        method: "POST",
+        json: { provider: name },
+      });
+      out.textContent = data.message || JSON.stringify(data);
+      out.className = data.ok ? "hint" : "error";
+    } catch (ex) {
+      out.textContent = String(ex.message || ex);
+      out.className = "error";
     }
   }
 
