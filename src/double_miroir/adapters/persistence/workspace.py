@@ -161,6 +161,7 @@ class WorkspaceStore:
         untrusted: bool = False,
         run_id: UUID | None = None,
         run_event_seq: int | None = None,
+        artifact_refs: list | None = None,
     ) -> Message:
         conv = self.get_conversation(conversation_id, actor=actor)
         msg = Message(
@@ -171,6 +172,7 @@ class WorkspaceStore:
             untrusted=untrusted,
             run_id=run_id,
             run_event_seq=run_event_seq,
+            artifact_refs=list(artifact_refs or []),
         )
         self._messages[conv.id].append(msg)
         return msg

@@ -6,6 +6,9 @@
     profile: null,
     conversationId: null,
     projectId: null,
+    artifacts: [],
+    activeArtifactId: null,
+    railArtifactId: null,
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -70,6 +73,7 @@
     await bootstrapWorkspace();
     await refreshProviders();
     await refreshLibrary();
+    await refreshArtifacts();
     await loadPrompts();
   }
 
@@ -157,9 +161,113 @@
     ul.innerHTML = "";
     for (const a of data.attachments || []) {
       const li = document.createElement("li");
-      li.innerHTML = `<strong>${a.filename}</strong> · ${a.format} · ${a.byte_size} B · ${a.parse_status}
+      li.innerHTML = `<strong>${escapeHtml(a.filename)}</strong> · ${escapeHtml(a.format)} · ${a.byte_size} B · ${escapeHtml(a.parse_status)}
         <div><a href="/attachments/${a.id}/download">télécharger</a></div>`;
       ul.appendChild(li);
+    }
+    const arts = await api("/artifacts" + (state.projectId ? `?project_id=${state.projectId}` : ""));
+    const al = $("#library-artifacts");
+    if (al) {
+      al.innerHTML = "";
+      for (const a of arts.artifacts || []) {
+        const li = document.createElement("li");
+        li.innerHTML = `<strong>${escapeHtml(a.title)}</strong> · ${escapeHtml(a.kind)} · ${escapeHtml(a.language || "—")} · v${a.latest_version}
+          <div><button type="button" class="ghost" data-open-artifact="${a.id}">Ouvrir canvas</button></div>`;
+        al.appendChild(li);
+      }
+      al.querySelectorAll("[data-open-artifact]").forEach((btn) => {
+        btn.addEventListener("click", () => openArtifactTab(btn.getAttribute("data-open-artifact")));
+      });
+    }
+  }
+
+  async function refreshArtifacts() {
+    const q = new URLSearchParams();
+    if (state.projectId) q.set("project_id", state.projectId);
+    if (state.conversationId) q.set("conversation_id", state.conversationId);
+    const data = await api("/artifacts?" + q.toString());
+    state.artifacts = data.artifacts || [];
+    const ul = $("#artifact-list");
+    if (!ul) return;
+    ul.innerHTML = "";
+    for (const a of state.artifacts) {
+      const li = document.createElement("li");
+      if (a.id === state.activeArtifactId) li.classList.add("active");
+      li.innerHTML = `<button type="button" class="ghost" data-art="${a.id}">
+        <strong>${escapeHtml(a.title)}</strong><br/>
+        <span class="hint">${escapeHtml(a.language || a.kind)} · v${a.latest_version}</span>
+      </button>`;
+      ul.appendChild(li);
+    }
+    ul.querySelectorAll("[data-art]").forEach((btn) => {
+      btn.addEventListener("click", () => loadArtifact(btn.getAttribute("data-art")));
+    });
+  }
+
+  async function loadArtifact(id, version) {
+    state.activeArtifactId = id;
+    const meta = await api(`/artifacts/${id}`);
+    const verSelect = $("#artifact-version");
+    verSelect.innerHTML = "";
+    for (const v of meta.versions || []) {
+      const opt = document.createElement("option");
+      opt.value = v.version;
+      opt.textContent = `v${v.version} — ${v.summary || ""}`;
+      verSelect.appendChild(opt);
+    }
+    const target = version || meta.artifact.latest_version;
+    verSelect.value = String(target);
+    $("#artifact-title").value = meta.artifact.title || "";
+    $("#artifact-language").value = meta.artifact.language || "";
+    const content = await api(`/artifacts/${id}/content?version=${target}`);
+    $("#artifact-editor").value = content.content || "";
+    $("#artifact-diff").hidden = true;
+    $("#artifact-preview").hidden = true;
+    $("#canvas-status").textContent = `Chargé ${meta.artifact.title} v${target}`;
+    await refreshArtifacts();
+  }
+
+  function openArtifactTab(id) {
+    $$("nav [data-tab]").forEach((b) => b.classList.remove("active"));
+    const tab = document.querySelector('nav [data-tab="canvas"]');
+    if (tab) tab.classList.add("active");
+    $$("[data-panel]").forEach((p) => {
+      p.hidden = p.getAttribute("data-panel") !== "canvas";
+    });
+    loadArtifact(id);
+  }
+
+  function showRail(artifactId, title, snippet) {
+    state.railArtifactId = artifactId;
+    const rail = $("#chat-canvas-rail");
+    const layout = document.querySelector(".chat-layout");
+    rail.hidden = false;
+    layout.classList.add("with-rail");
+    $("#rail-title").textContent = title || "Code";
+    $("#rail-snippet").textContent = snippet || "";
+  }
+
+  function hideRail() {
+    state.railArtifactId = null;
+    $("#chat-canvas-rail").hidden = true;
+    document.querySelector(".chat-layout").classList.remove("with-rail");
+  }
+
+  function renderAssistantContent(el, text, refs) {
+    el.innerHTML = "";
+    const body = document.createElement("div");
+    body.textContent = text || "";
+    el.appendChild(body);
+    for (const r of refs || []) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "artifact-chip";
+      chip.textContent = `${r.title || "code"} · v${r.version}`;
+      chip.addEventListener("click", async () => {
+        const content = await api(`/artifacts/${r.artifact_id}/content?version=${r.version}`);
+        showRail(r.artifact_id, r.title, (content.content || "").slice(0, 1200));
+      });
+      el.appendChild(chip);
     }
   }
 
@@ -244,21 +352,120 @@
       method: "POST",
       json: { content, provider: $("#chat-provider").value || "mock-alpha" },
     });
+    let streamed = "";
     const es = new EventSource(posted.stream_url + `?cursor=0`, { withCredentials: true });
     // EventSource cannot set Authorization — rely on cookie set at login.
     es.onmessage = (ev) => {
       try {
         const data = JSON.parse(ev.data);
         if (data.event_type === "message.token") {
-          assistant.textContent += data.payload?.text || "";
+          streamed += data.payload?.text || "";
+          assistant.textContent = streamed;
           log.scrollTop = log.scrollHeight;
+        }
+        if (data.event_type === "artifact.code_promoted") {
+          // Will refresh refs after completion via messages list.
         }
         if (data.event_type === "run.completed" || data.event_type === "run.failed") {
           es.close();
+          (async () => {
+            try {
+              const msgs = await api(`/conversations/${state.conversationId}/messages`);
+              const last = (msgs.messages || []).slice().reverse().find((m) => m.role === "assistant");
+              if (last) {
+                renderAssistantContent(assistant, last.content, last.artifact_refs || []);
+                if ((last.artifact_refs || []).length) {
+                  const r = last.artifact_refs[0];
+                  const c = await api(`/artifacts/${r.artifact_id}/content?version=${r.version}`);
+                  showRail(r.artifact_id, r.title, (c.content || "").slice(0, 1200));
+                  await refreshArtifacts();
+                  await refreshLibrary();
+                }
+              }
+            } catch {}
+          })();
         }
       } catch {}
     };
     es.onerror = () => es.close();
+  });
+
+  $("#rail-close")?.addEventListener("click", hideRail);
+  $("#rail-open-full")?.addEventListener("click", () => {
+    if (state.railArtifactId) openArtifactTab(state.railArtifactId);
+  });
+
+  $("#btn-refresh-artifacts")?.addEventListener("click", () => refreshArtifacts());
+  $("#btn-new-artifact")?.addEventListener("click", async () => {
+    const created = await api("/artifacts", {
+      method: "POST",
+      json: {
+        title: "nouveau.py",
+        kind: "code",
+        language: "python",
+        content: "# nouveau fichier\n",
+        project_id: state.projectId,
+        conversation_id: state.conversationId,
+      },
+    });
+    await refreshArtifacts();
+    await loadArtifact(created.artifact.id);
+  });
+  $("#btn-save-artifact")?.addEventListener("click", async () => {
+    if (!state.activeArtifactId) return;
+    await api(`/artifacts/${state.activeArtifactId}/versions`, {
+      method: "POST",
+      json: {
+        content: $("#artifact-editor").value,
+        title: $("#artifact-title").value,
+        language: $("#artifact-language").value,
+        summary: "Edited in canvas",
+      },
+    });
+    await loadArtifact(state.activeArtifactId);
+    $("#canvas-status").textContent = "Nouvelle version enregistrée";
+  });
+  $("#artifact-version")?.addEventListener("change", () => {
+    if (state.activeArtifactId) {
+      loadArtifact(state.activeArtifactId, Number($("#artifact-version").value));
+    }
+  });
+  $("#btn-diff-artifact")?.addEventListener("click", async () => {
+    if (!state.activeArtifactId) return;
+    const to = Number($("#artifact-version").value);
+    const from = Math.max(1, to - 1);
+    const data = await api(`/artifacts/${state.activeArtifactId}/diff?from=${from}&to=${to}`);
+    const box = $("#artifact-diff");
+    box.hidden = false;
+    box.textContent = data.unified || "(aucune différence)";
+    $("#artifact-preview").hidden = true;
+  });
+  $("#btn-preview-artifact")?.addEventListener("click", async () => {
+    if (!state.activeArtifactId) return;
+    const ver = $("#artifact-version").value;
+    const data = await api(`/artifacts/${state.activeArtifactId}/preview?version=${ver}`);
+    const frame = $("#artifact-preview");
+    $("#artifact-diff").hidden = true;
+    if (data.preview_kind === "html") {
+      frame.hidden = false;
+      frame.srcdoc = data.content || "";
+    } else {
+      frame.hidden = true;
+      const box = $("#artifact-diff");
+      box.hidden = false;
+      box.textContent = data.content || "";
+      $("#canvas-status").textContent = "Aperçu texte (HTML seulement pour lang=html)";
+    }
+  });
+  $("#btn-restore-artifact")?.addEventListener("click", async () => {
+    if (!state.activeArtifactId) return;
+    const version = Number($("#artifact-version").value);
+    await api(`/artifacts/${state.activeArtifactId}/restore`, {
+      method: "POST",
+      json: { version },
+    });
+    await loadArtifact(state.activeArtifactId);
+    $("#canvas-status").textContent = `Restauré depuis v${version}`;
   });
 
   // Cookie auth helps SSE; also polyfill fetch stream with token if needed.
@@ -337,6 +544,7 @@
         await bootstrapWorkspace();
         await refreshProviders();
         await refreshLibrary();
+        await refreshArtifacts();
         await loadPrompts();
       } else {
         showLogin();

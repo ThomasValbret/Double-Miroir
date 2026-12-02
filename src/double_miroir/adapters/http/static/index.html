@@ -28,6 +28,7 @@
         <div class="brand-sm">Double-Miroir</div>
         <nav>
           <button data-tab="overview" class="active">Overview</button>
+          <button data-tab="canvas">Canvas</button>
           <button data-tab="settings">Réglages</button>
           <button data-tab="providers">Providers</button>
           <button data-tab="library">Bibliothèque</button>
@@ -38,12 +39,59 @@
       <main>
         <section data-panel="overview" class="panel">
           <h1>Chat</h1>
-          <div id="chat-log" class="chat-log"></div>
-          <form id="chat-form" class="row">
-            <input id="chat-input" placeholder="Message…" autocomplete="off" />
-            <select id="chat-provider"></select>
-            <button type="submit">Envoyer</button>
-          </form>
+          <div class="chat-layout">
+            <div class="chat-main">
+              <div id="chat-log" class="chat-log"></div>
+              <form id="chat-form" class="row">
+                <input id="chat-input" placeholder="Message…" autocomplete="off" />
+                <select id="chat-provider"></select>
+                <button type="submit">Envoyer</button>
+              </form>
+            </div>
+            <aside id="chat-canvas-rail" class="canvas-rail" hidden>
+              <div class="canvas-rail-head">
+                <strong id="rail-title">Code</strong>
+                <button type="button" id="rail-close" class="ghost">Fermer</button>
+              </div>
+              <p class="hint">Artefact versionné — le fil ne duplique pas le code.</p>
+              <pre id="rail-snippet" class="code-view"></pre>
+              <button type="button" id="rail-open-full">Ouvrir dans Canvas</button>
+            </aside>
+          </div>
+        </section>
+
+        <section data-panel="canvas" class="panel" hidden>
+          <h1>Espace de code</h1>
+          <p class="hint">
+            Artefacts <code>code</code> versionnés (Artifact / ArtifactVersion),
+            séparés du fil — diff, édition, aperçu HTML.
+          </p>
+          <div class="canvas-layout">
+            <aside class="canvas-list-pane">
+              <div class="row">
+                <button type="button" id="btn-new-artifact">Nouveau</button>
+                <button type="button" id="btn-refresh-artifacts" class="ghost">Rafraîchir</button>
+              </div>
+              <ul id="artifact-list" class="list"></ul>
+            </aside>
+            <div class="canvas-editor-pane">
+              <div class="row">
+                <input id="artifact-title" placeholder="Titre" />
+                <input id="artifact-language" placeholder="langage" style="max-width:8rem" />
+                <select id="artifact-version"></select>
+              </div>
+              <textarea id="artifact-editor" rows="16" spellcheck="false"></textarea>
+              <div class="row">
+                <button type="button" id="btn-save-artifact">Enregistrer version</button>
+                <button type="button" id="btn-diff-artifact" class="ghost">Diff</button>
+                <button type="button" id="btn-preview-artifact" class="ghost">Aperçu</button>
+                <button type="button" id="btn-restore-artifact" class="ghost">Restaurer</button>
+              </div>
+              <pre id="artifact-diff" class="code-view" hidden></pre>
+              <iframe id="artifact-preview" class="preview-frame" sandbox="allow-scripts" hidden></iframe>
+              <p id="canvas-status" class="hint"></p>
+            </div>
+          </div>
         </section>
 
         <section data-panel="settings" class="panel" hidden>
@@ -89,6 +137,9 @@
             <button type="submit">Verser</button>
           </form>
           <ul id="library-list" class="list"></ul>
+          <h2>Artefacts code</h2>
+          <p class="hint">Même bibliothèque Artifact/ArtifactVersion que le canvas (pas de copie dans les messages).</p>
+          <ul id="library-artifacts" class="list"></ul>
         </section>
       </main>
     </section>
