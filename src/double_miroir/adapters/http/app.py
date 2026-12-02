@@ -473,6 +473,208 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         except DomainError as exc:
             return _json_error(exc, 401)
 
+    async def list_artifacts(request: Request) -> Response:
+        from double_miroir.domain.entities import ArtifactKind
+
+        try:
+            sess = _require_session(request, svc)
+            project_id = (
+                UUID(request.query_params["project_id"])
+                if request.query_params.get("project_id")
+                else None
+            )
+            conversation_id = (
+                UUID(request.query_params["conversation_id"])
+                if request.query_params.get("conversation_id")
+                else None
+            )
+            kind_raw = (request.query_params.get("kind") or "").strip()
+            kind = ArtifactKind(kind_raw) if kind_raw else None
+            rows = svc.artifacts.list_for_profile(
+                sess.profile_id,
+                project_id=project_id,
+                conversation_id=conversation_id,
+                kind=kind,
+            )
+        except (ValueError, DomainError) as exc:
+            status = 401 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse({"artifacts": [a.model_dump(mode="json") for a in rows]})
+
+    async def create_artifact(request: Request) -> Response:
+        from double_miroir.domain.entities import ArtifactKind
+
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            kind = ArtifactKind(str(body.get("kind") or "code"))
+            art, ver = svc.artifacts.create(
+                profile_id=sess.profile_id,
+                title=str(body.get("title") or "Untitled"),
+                content=str(body.get("content") or ""),
+                kind=kind,
+                project_id=UUID(body["project_id"]) if body.get("project_id") else None,
+                conversation_id=(
+                    UUID(body["conversation_id"]) if body.get("conversation_id") else None
+                ),
+                language=str(body.get("language") or ""),
+                summary=str(body.get("summary") or "Created via API"),
+            )
+        except (KeyError, ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse(
+            {
+                "artifact": art.model_dump(mode="json"),
+                "version": ver.model_dump(mode="json"),
+            },
+            status_code=201,
+        )
+
+    async def get_artifact(request: Request) -> Response:
+        artifact_id = UUID(request.path_params["artifact_id"])
+        try:
+            sess = _require_session(request, svc)
+            art = svc.artifacts.get(artifact_id, actor=sess.profile_id)
+            versions = svc.artifacts.list_versions(artifact_id, actor=sess.profile_id)
+        except DomainError as exc:
+            status = 403 if isinstance(exc, IsolationError) else 404
+            return _json_error(exc, status)
+        return JSONResponse(
+            {
+                "artifact": art.model_dump(mode="json"),
+                "versions": [v.model_dump(mode="json") for v in versions],
+            }
+        )
+
+    async def get_artifact_content(request: Request) -> Response:
+        artifact_id = UUID(request.path_params["artifact_id"])
+        try:
+            sess = _require_session(request, svc)
+            version = (
+                int(request.query_params["version"])
+                if request.query_params.get("version")
+                else None
+            )
+            art = svc.artifacts.get(artifact_id, actor=sess.profile_id)
+            blob = svc.artifacts.read_content(
+                artifact_id, actor=sess.profile_id, version=version
+            )
+            ver = (
+                svc.artifacts.get_version(artifact_id, version, actor=sess.profile_id)
+                if version is not None
+                else svc.artifacts.latest(artifact_id, actor=sess.profile_id)
+            )
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 404
+            return _json_error(exc, status)
+        return JSONResponse(
+            {
+                "artifact_id": str(artifact_id),
+                "title": art.title,
+                "language": art.language,
+                "kind": art.kind.value,
+                "version": ver.version,
+                "content": blob.decode("utf-8", errors="replace"),
+                "content_hash": ver.content_hash,
+            }
+        )
+
+    async def add_artifact_version(request: Request) -> Response:
+        artifact_id = UUID(request.path_params["artifact_id"])
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            ver = svc.artifacts.add_version(
+                artifact_id=artifact_id,
+                actor=sess.profile_id,
+                content=str(body.get("content") or ""),
+                summary=str(body.get("summary") or "Edited in canvas"),
+            )
+            if body.get("title") or body.get("language") is not None:
+                svc.artifacts.update_meta(
+                    artifact_id,
+                    actor=sess.profile_id,
+                    title=str(body["title"]) if body.get("title") else None,
+                    language=(
+                        str(body["language"]) if body.get("language") is not None else None
+                    ),
+                )
+            art = svc.artifacts.get(artifact_id, actor=sess.profile_id)
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse(
+            {
+                "artifact": art.model_dump(mode="json"),
+                "version": ver.model_dump(mode="json"),
+            },
+            status_code=201,
+        )
+
+    async def diff_artifact(request: Request) -> Response:
+        artifact_id = UUID(request.path_params["artifact_id"])
+        try:
+            sess = _require_session(request, svc)
+            from_v = int(request.query_params.get("from") or "1")
+            to_raw = request.query_params.get("to")
+            to_v = int(to_raw) if to_raw else None
+            result = svc.artifacts.diff(
+                artifact_id,
+                actor=sess.profile_id,
+                from_version=from_v,
+                to_version=to_v,
+            )
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse(result)
+
+    async def restore_artifact(request: Request) -> Response:
+        artifact_id = UUID(request.path_params["artifact_id"])
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            version = int(body["version"])
+            ver = svc.artifacts.restore(
+                artifact_id, actor=sess.profile_id, version=version
+            )
+            art = svc.artifacts.get(artifact_id, actor=sess.profile_id)
+        except (KeyError, ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse(
+            {
+                "artifact": art.model_dump(mode="json"),
+                "version": ver.model_dump(mode="json"),
+            }
+        )
+
+    async def preview_artifact(request: Request) -> Response:
+        from double_miroir.app.artifacts.code_canvas import preview_payload
+
+        artifact_id = UUID(request.path_params["artifact_id"])
+        try:
+            sess = _require_session(request, svc)
+            version = (
+                int(request.query_params["version"])
+                if request.query_params.get("version")
+                else None
+            )
+            art = svc.artifacts.get(artifact_id, actor=sess.profile_id)
+            blob = svc.artifacts.read_content(
+                artifact_id, actor=sess.profile_id, version=version
+            )
+            payload = preview_payload(
+                content=blob.decode("utf-8", errors="replace"),
+                language=art.language,
+                title=art.title,
+            )
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 404
+            return _json_error(exc, status)
+        return JSONResponse(payload)
+
     async def ui_index(_: Request) -> Response:
         # Prefer Vite build; fall back to embedded static SPA.
         dist_index = web_dist / "index.html"
@@ -517,6 +719,14 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/attachments", upload_attachment, methods=["POST"]),
         Route("/attachments", list_attachments, methods=["GET"]),
         Route("/attachments/{attachment_id}/download", download_attachment),
+        Route("/artifacts", list_artifacts, methods=["GET"]),
+        Route("/artifacts", create_artifact, methods=["POST"]),
+        Route("/artifacts/{artifact_id}", get_artifact, methods=["GET"]),
+        Route("/artifacts/{artifact_id}/content", get_artifact_content, methods=["GET"]),
+        Route("/artifacts/{artifact_id}/versions", add_artifact_version, methods=["POST"]),
+        Route("/artifacts/{artifact_id}/diff", diff_artifact, methods=["GET"]),
+        Route("/artifacts/{artifact_id}/restore", restore_artifact, methods=["POST"]),
+        Route("/artifacts/{artifact_id}/preview", preview_artifact, methods=["GET"]),
         Route("/", ui_index),
     ]
 

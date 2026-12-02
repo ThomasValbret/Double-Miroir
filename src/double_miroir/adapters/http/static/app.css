@@ -77,6 +77,14 @@ button.active { outline: 2px solid var(--accent); }
 nav { display: flex; gap: 0.4rem; flex-wrap: wrap; }
 nav button { background: transparent; border: 1px solid var(--line); }
 
+.chat-layout {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1rem;
+}
+.chat-layout.with-rail {
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 34%);
+}
 .chat-log {
   min-height: 45vh;
   max-height: 60vh;
@@ -90,6 +98,71 @@ nav button { background: transparent; border: 1px solid var(--line); }
 .msg { margin: 0.6rem 0; white-space: pre-wrap; }
 .msg.user { color: var(--accent); }
 .msg.assistant { color: var(--ink); }
+.msg .artifact-chip {
+  display: inline-block;
+  margin: 0.35rem 0.35rem 0 0;
+  padding: 0.25rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgba(61, 143, 110, 0.18);
+  color: var(--ink);
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+.canvas-rail {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 0.85rem;
+  background: rgba(0,0,0,0.22);
+  align-self: start;
+}
+.canvas-rail-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.4rem;
+}
+.canvas-layout {
+  display: grid;
+  grid-template-columns: minmax(180px, 28%) minmax(0, 1fr);
+  gap: 1rem;
+}
+.canvas-list-pane, .canvas-editor-pane {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 0.85rem;
+  background: rgba(0,0,0,0.18);
+}
+#artifact-editor, .code-view {
+  width: 100%;
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 0.88rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+.code-view {
+  max-height: 40vh;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.75rem;
+  background: rgba(0,0,0,0.28);
+  margin: 0.6rem 0;
+}
+.preview-frame {
+  width: 100%;
+  min-height: 280px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  margin-top: 0.6rem;
+}
+.list li.active {
+  outline: 1px solid var(--accent2);
+  border-radius: 8px;
+  padding-left: 0.4rem;
+}
 .list { list-style: none; padding: 0; }
 .list li {
   padding: 0.75rem 0;
@@ -110,6 +183,10 @@ code.ok { color: var(--accent2); }
 code.missing { color: var(--danger); }
 h2 { font-family: var(--font-display); font-size: 1.15rem; margin: 1.25rem 0 0.6rem; font-weight: 500; }
 
+@media (max-width: 900px) {
+  .chat-layout.with-rail,
+  .canvas-layout { grid-template-columns: 1fr; }
+}
 @media (max-width: 720px) {
   .top { flex-direction: column; align-items: stretch; }
   #chat-form { flex-direction: column; align-items: stretch; }

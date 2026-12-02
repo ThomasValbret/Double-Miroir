@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 from datetime import datetime, timezone
 from uuid import UUID
@@ -33,6 +34,7 @@ class ArtifactManager:
         project_id: UUID | None = None,
         conversation_id: UUID | None = None,
         summary: str = "",
+        language: str = "",
         created_by_run_id: UUID | None = None,
     ) -> tuple[Artifact, ArtifactVersion]:
         artifact = Artifact(
@@ -41,6 +43,7 @@ class ArtifactManager:
             conversation_id=conversation_id,
             kind=kind,
             title=title,
+            language=language,
             latest_version=0,
         )
         self._artifacts[artifact.id] = artifact
@@ -123,15 +126,90 @@ class ArtifactManager:
         profile_id: UUID,
         *,
         project_id: UUID | None = None,
+        conversation_id: UUID | None = None,
+        kind: ArtifactKind | None = None,
     ) -> list[Artifact]:
         out = [a for a in self._artifacts.values() if a.profile_id == profile_id]
         if project_id is not None:
             out = [a for a in out if a.project_id == project_id]
+        if conversation_id is not None:
+            out = [a for a in out if a.conversation_id == conversation_id]
+        if kind is not None:
+            out = [a for a in out if a.kind is kind]
         return sorted(out, key=lambda a: a.updated_at, reverse=True)
 
     def list_versions(self, artifact_id: UUID, *, actor: UUID) -> list[ArtifactVersion]:
         self._require(artifact_id, actor)
         return list(self._versions.get(artifact_id, []))
+
+    def diff(
+        self,
+        artifact_id: UUID,
+        *,
+        actor: UUID,
+        from_version: int,
+        to_version: int | None = None,
+    ) -> dict:
+        """Unified text diff between two versions (content stays out of messages)."""
+        left = self.read_content(artifact_id, actor=actor, version=from_version).decode(
+            "utf-8", errors="replace"
+        )
+        if to_version is None:
+            to_version = self._require(artifact_id, actor).latest_version
+        right = self.read_content(artifact_id, actor=actor, version=to_version).decode(
+            "utf-8", errors="replace"
+        )
+        lines = list(
+            difflib.unified_diff(
+                left.splitlines(keepends=True),
+                right.splitlines(keepends=True),
+                fromfile=f"v{from_version}",
+                tofile=f"v{to_version}",
+            )
+        )
+        return {
+            "artifact_id": str(artifact_id),
+            "from_version": from_version,
+            "to_version": to_version,
+            "unified": "".join(lines),
+            "changed": left != right,
+        }
+
+    def restore(
+        self,
+        artifact_id: UUID,
+        *,
+        actor: UUID,
+        version: int,
+        created_by_run_id: UUID | None = None,
+    ) -> ArtifactVersion:
+        """Create a new head version from an older one (does not rewrite history)."""
+        content = self.read_content(artifact_id, actor=actor, version=version)
+        return self.add_version(
+            artifact_id=artifact_id,
+            actor=actor,
+            content=content,
+            summary=f"Restored from v{version}",
+            created_by_run_id=created_by_run_id,
+        )
+
+    def update_meta(
+        self,
+        artifact_id: UUID,
+        *,
+        actor: UUID,
+        title: str | None = None,
+        language: str | None = None,
+    ) -> Artifact:
+        artifact = self._require(artifact_id, actor)
+        updates: dict = {"updated_at": _utcnow()}
+        if title is not None:
+            updates["title"] = title
+        if language is not None:
+            updates["language"] = language
+        artifact = artifact.model_copy(update=updates)
+        self._artifacts[artifact_id] = artifact
+        return artifact
 
     def _require(self, artifact_id: UUID, actor: UUID) -> Artifact:
         artifact = self._artifacts.get(artifact_id)

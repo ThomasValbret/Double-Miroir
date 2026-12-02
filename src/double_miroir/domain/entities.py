@@ -56,6 +56,16 @@ class MessageRole(StrEnum):
     TOOL = "tool"
 
 
+class ArtifactRef(BaseModel):
+    """Pointer from a message to a versioned artifact (no content duplication)."""
+
+    artifact_id: UUID
+    version: int
+    title: str = ""
+    kind: str = "code"
+    language: str = ""
+
+
 class Message(BaseModel):
     id: UUID = Field(default_factory=uuid4)
     conversation_id: UUID
@@ -67,6 +77,8 @@ class Message(BaseModel):
     # Link to the producing run and journal sequence (assistant / tool messages).
     run_id: UUID | None = None
     run_event_seq: int | None = None
+    # Code/canvas live in Artifact/ArtifactVersion — messages only hold refs.
+    artifact_refs: list[ArtifactRef] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=_utcnow)
 
 
@@ -176,6 +188,7 @@ class Artifact(BaseModel):
     conversation_id: UUID | None = None
     kind: ArtifactKind = ArtifactKind.DOCUMENT
     title: str
+    language: str = ""  # e.g. python, html — useful for code canvas preview
     latest_version: int = 0
     created_at: datetime = Field(default_factory=_utcnow)
     updated_at: datetime = Field(default_factory=_utcnow)

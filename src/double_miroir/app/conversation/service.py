@@ -79,8 +79,13 @@ class ConversationService:
             embeddings = EmbeddingService(self.gateway)
         self.embeddings = embeddings
         self.memory = memory or MemoryService(embeddings=self.embeddings)
-        self.context_builder = context_builder or ContextBuilder(memory=self.memory)
         self.tools = tools or build_read_tool_stack()
+        # Share one ArtifactManager across tools, context, and the code canvas.
+        self.artifacts = self.tools.artifacts
+        self.context_builder = context_builder or ContextBuilder(
+            memory=self.memory,
+            artifacts=self.artifacts,
+        )
         self.inference = inference or config_from_env()
         if classifiers is None:
             from double_miroir.app.classifiers import ClassifierService
@@ -985,19 +990,32 @@ class ConversationService:
         self._finalize_assistant_message(run_id)
 
     def _finalize_assistant_message(self, run_id: UUID) -> Message | None:
+        from double_miroir.app.artifacts.code_canvas import promote_code_to_artifacts
+
         run = self.orchestrator.get(run_id)
         text = self._stream_buffers.get(run_id, "")
         if run.assistant_message_id is not None:
             return None
+        # Promote substantial fenced code into versioned artifacts so the
+        # thread stores refs only (ChatGPT-style code canvas).
+        rewritten, refs = promote_code_to_artifacts(
+            text,
+            manager=self.artifacts,
+            profile_id=run.profile_id,
+            conversation_id=run.conversation_id,
+            project_id=run.project_id,
+            run_id=run.id,
+        )
         try:
             msg = self.workspace.append_message(
                 conversation_id=run.conversation_id,
                 actor=run.profile_id,
                 role=MessageRole.ASSISTANT,
-                content=text,
+                content=rewritten,
                 untrusted=False,
                 run_id=run.id,
                 run_event_seq=self.orchestrator.journal.last_seq(run.id),
+                artifact_refs=refs,
             )
         except NotFoundError:
             return None
@@ -1007,8 +1025,30 @@ class ConversationService:
             run.id,
             "message.assistant_committed",
             state=run.state,
-            payload={"message_id": str(msg.id), "chars": len(text)},
+            payload={
+                "message_id": str(msg.id),
+                "chars": len(rewritten),
+                "artifact_ids": [str(r.artifact_id) for r in refs],
+            },
         )
+        if refs:
+            self.orchestrator.journal.append(
+                run.id,
+                "artifact.code_promoted",
+                state=run.state,
+                payload={
+                    "count": len(refs),
+                    "artifacts": [
+                        {
+                            "id": str(r.artifact_id),
+                            "version": r.version,
+                            "title": r.title,
+                            "language": r.language,
+                        }
+                        for r in refs
+                    ],
+                },
+            )
         return msg
 
     def snapshot(self) -> dict[str, Any]:

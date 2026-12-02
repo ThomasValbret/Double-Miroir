@@ -67,10 +67,11 @@ Choisir un provider (UI chat ou API) **applique automatiquement** son `Compatibi
 
 Pages servies par le backend (`/` + assets) :
 
-- **Overview** — chat SSE
+- **Overview** — chat SSE + rail canvas (références d’artefacts, sans dupliquer le code)
+- **Canvas** — espace de code type ChatGPT (Artifact/ArtifactVersion : édition, versions, diff, aperçu HTML)
 - **Réglages** — changement de mot de passe (chiffré RSA), création de compte, prompts profil
-- **Providers / API** — live obligatoires (OpenAI, Anthropic, Mistral, OpenAI-compat) + mocks ; sélection = pack auto (prompts / dialecte outils / capacités)
-- **Bibliothèque** — upload fichiers → stockage serveur + parse déterministe (texte / zip safe / PDF·OCR si deps)
+- **Providers / API** — live obligatoires (OpenAI, Anthropic, Mistral, OpenAI-compat) + Ollama (pack adapté local) + mocks ; sélection = pack auto
+- **Bibliothèque** — upload fichiers + liste des artefacts code versionnés
 
 Le mot de passe est chiffré côté client (RSA) avant l’envoi ; en TLS local le canal est aussi chiffré. Jamais de mot de passe en clair en transit quand l’UI est utilisée.
 
@@ -89,6 +90,14 @@ GET  /runs/{id}/events   # SSE
 POST /attachments
 GET  /attachments
 GET  /attachments/{id}/download
+GET  /artifacts
+POST /artifacts
+GET  /artifacts/{id}
+GET  /artifacts/{id}/content
+POST /artifacts/{id}/versions
+GET  /artifacts/{id}/diff
+POST /artifacts/{id}/restore
+GET  /artifacts/{id}/preview
 ```
 
 ## Layout (nouveautés 0.9)

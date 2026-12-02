@@ -36,7 +36,7 @@ def prepare_tools_for_pack(
 ) -> list[dict[str, Any]]:
     """Convert (name, description, parameters) tuples to the pack's tool dialect.
 
-    OpenAI / Mistral / openai-compatible → openai function tools.
+    OpenAI / Mistral / Ollama / openai-compatible → openai function tools.
     Anthropic → Messages API tool definitions.
     Unsupported tool names (not in pack.supported_tools) are dropped.
     """
@@ -51,6 +51,6 @@ def prepare_tools_for_pack(
         if dialect == "anthropic-tools":
             out.append(anthropic_tool(name, description, parameters))
         else:
-            # openai-tools, mistral-tools, generic → OpenAI wire shape
+            # openai-tools, mistral-tools, ollama-tools, generic → OpenAI wire
             out.append(openai_function_tool(name, description, parameters))
     return out

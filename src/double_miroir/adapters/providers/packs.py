@@ -153,3 +153,43 @@ def openai_compatible_pack(*, model: str, provider: str = "openai-compatible") -
         error_rate=0.03,
         available=True,
     )
+
+
+def ollama_pack(*, model: str) -> CompatibilityPack:
+    """Adapted pack for local Ollama (not a thin generic openai-compat default).
+
+    Selecting ``ollama`` auto-applies this pack on the single ReAct harness —
+    same path as OpenAI / Anthropic / Mistral.
+    """
+    return CompatibilityPack(
+        provider="ollama",
+        model=model,
+        capabilities=ProviderCapabilities(
+            streaming=True,
+            tools=True,
+            structured_json=True,
+            vision=False,
+            context_tokens=32_768,
+            cache_prefix=False,
+            cited_search=False,
+            code_exec=False,
+        ),
+        prompt_adaptation=(
+            f"PROVIDER ADAPTATION ollama/{model}\n"
+            "- Dialect: local Ollama via OpenAI-compatible /v1 Chat Completions.\n"
+            "- Tool calling uses function tools when the model supports them; "
+            "keep JSON arguments strict and minimal.\n"
+            "- Local residency: never assume cloud-side tools or web browsing.\n"
+            "- Prefer short, concrete answers; use tools for verifiable facts.\n"
+            "- Suitable as frontier or aux (DM_AUX_PROVIDER=ollama) model."
+        ),
+        cost_per_1k_tokens_usd=0.0,
+        quality_score=0.55,
+        risk_score=0.2,
+        data_residency="local",
+        tool_dialect="ollama-tools",
+        supported_tools=("search.cited", "files.read", "code.exec", "memory.recall"),
+        error_rate=0.04,
+        available=True,
+        resume_strategy="portable_checkpoint",
+    )
