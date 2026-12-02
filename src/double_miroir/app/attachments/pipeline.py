@@ -16,6 +16,21 @@ from typing import Any
 from double_miroir.app.tools.files import FileFormat, detect_format
 
 
+def clip_head_tail(text: str, max_chars: int) -> tuple[str, bool]:
+    """Keep head and tail so end-of-document passages remain citable."""
+    if max_chars <= 0:
+        return "", bool(text)
+    if len(text) <= max_chars:
+        return text, False
+    marker = "\n…[truncated middle]…\n"
+    room = max_chars - len(marker)
+    if room < 2:
+        return text[:max_chars], True
+    head = room // 2
+    tail = room - head
+    return text[:head] + marker + text[-tail:], True
+
+
 @dataclass
 class ParseResult:
     ok: bool
@@ -27,6 +42,7 @@ class ParseResult:
     untrusted: bool = True
     error: str | None = None
     references: list[dict[str, Any]] = field(default_factory=list)
+    segments: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -39,6 +55,7 @@ class ParseResult:
             "untrusted": self.untrusted,
             "error": self.error,
             "references": self.references,
+            "segments": self.segments,
         }
 
 
@@ -69,16 +86,53 @@ class AttachmentPipeline:
             structure={"kind": "unknown"},
         )
 
+    def _segments_for_text(
+        self, *, path: str, text: str, page: int | None = None
+    ) -> list[dict[str, Any]]:
+        clipped, truncated = clip_head_tail(text, self.max_chars)
+        segs: list[dict[str, Any]] = [
+            {
+                "path": path,
+                "page": page,
+                "start": 0,
+                "end": min(len(text), max(len(clipped) // 2, 1) if truncated else len(text)),
+                "kind": "head",
+                "text": clipped if not truncated else clipped.split("\n…[truncated middle]…\n", 1)[0],
+            }
+        ]
+        if truncated and "\n…[truncated middle]…\n" in clipped:
+            tail = clipped.split("\n…[truncated middle]…\n", 1)[1]
+            segs.append(
+                {
+                    "path": path,
+                    "page": page,
+                    "start": max(0, len(text) - len(tail)),
+                    "end": len(text),
+                    "kind": "tail",
+                    "text": tail,
+                }
+            )
+        return segs
+
     def _parse_text(self, fmt: FileFormat, content: bytes) -> ParseResult:
         text = content.decode("utf-8", errors="replace")
-        truncated = len(text) > self.max_chars
+        clipped, truncated = clip_head_tail(text, self.max_chars)
+        path = f"text/{fmt.value}"
         return ParseResult(
             ok=True,
             format=fmt.value,
-            text=text[: self.max_chars],
+            text=clipped,
             truncated=truncated,
-            structure={"kind": "plain", "chars": len(text)},
-            references=[{"kind": "text", "chars": min(len(text), self.max_chars)}],
+            structure={"kind": "plain", "chars": len(text), "kept_chars": len(clipped)},
+            references=[
+                {
+                    "kind": "text",
+                    "chars": len(clipped),
+                    "source_chars": len(text),
+                    "truncated": truncated,
+                }
+            ],
+            segments=self._segments_for_text(path=path, text=text),
         )
 
     def _parse_json(self, content: bytes) -> ParseResult:
@@ -86,23 +140,26 @@ class AttachmentPipeline:
         try:
             data = json.loads(raw)
             pretty = json.dumps(data, indent=2, ensure_ascii=False)
-            truncated = len(pretty) > self.max_chars
+            clipped, truncated = clip_head_tail(pretty, self.max_chars)
             return ParseResult(
                 ok=True,
                 format=FileFormat.JSON.value,
-                text=pretty[: self.max_chars],
+                text=clipped,
                 truncated=truncated,
-                structure={"kind": "json", "type": type(data).__name__},
-                references=[{"kind": "json"}],
+                structure={"kind": "json", "type": type(data).__name__, "chars": len(pretty)},
+                references=[{"kind": "json", "truncated": truncated}],
+                segments=self._segments_for_text(path="json", text=pretty),
             )
         except json.JSONDecodeError as exc:
+            clipped, _ = clip_head_tail(raw, self.max_chars)
             return ParseResult(
                 ok=False,
                 format=FileFormat.JSON.value,
-                text=raw[: self.max_chars],
+                text=clipped,
                 truncated=True,
                 structure={"kind": "json", "valid": False},
                 error=f"invalid_json: {exc}",
+                segments=self._segments_for_text(path="json", text=raw),
             )
 
     def _parse_zip(self, filename: str, content: bytes) -> ParseResult:

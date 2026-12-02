@@ -41,6 +41,18 @@ class VectorStoreStub:
             }
         )
 
+    def delete(self, id: str, *, tenant_id: str | None = None) -> bool:
+        before = len(self._items)
+        self._items = [
+            i
+            for i in self._items
+            if not (
+                i["id"] == id
+                and (tenant_id is None or i["tenant_id"] == tenant_id)
+            )
+        ]
+        return len(self._items) < before
+
     def search(
         self,
         embedding: list[float],

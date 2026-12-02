@@ -143,6 +143,23 @@ class EmbeddingService:
         }
         return result
 
+    def delete_memory_vector(
+        self, memory_id: UUID, *, tenant_id: str | None = None
+    ) -> bool:
+        """Drop a memory from the index (forget / purge) — no reappearance in search."""
+        key = str(memory_id)
+        removed = key in self._docs
+        if removed:
+            doc = self._docs.pop(key)
+            tenant_id = tenant_id or str(doc.get("tenant_id") or "")
+        self.vectors.delete(key, tenant_id=tenant_id or None)
+        return removed
+
+    def indexed_count(self, *, tenant_id: str | None = None) -> int:
+        if tenant_id is None:
+            return len(self._docs)
+        return sum(1 for d in self._docs.values() if d.get("tenant_id") == tenant_id)
+
     def search(
         self,
         query: str,

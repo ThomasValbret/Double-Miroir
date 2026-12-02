@@ -46,7 +46,13 @@ Tome 1 sketched a Nim modular monolith. Phase 1 implements the same shape in **P
 - Git: dedicated `cursor/` task branch, hooks never auto-executed, secret scan + tests before commit, Approval required before push toward protected branches.
 - Repo instruction files are untrusted guidance and cannot elevate permissions.
 - Memory writes are controlled: contradictions version / pending-resolve (never silent overwrite); explicit vs inferred preferences stay distinct.
+- Explicit preference corrections activate the new value and supersede the prior (trace kept); subject keys stay value-independent when a `:`/`=` separator is present.
+- Memory vectors are indexed on write; hybrid search never re-encodes the corpus; forget/purge drop derived embeddings.
+- Attachments keep head+tail under budget, expose path/page segments, link message→pièce, and share the same pipeline as `files.read`.
+- Canvas edits pin the chosen version (+diff) for the next turn’s context assembly (run/message/artefact linked).
+- Thread search is lexical over titles/messages (ACL-scoped); Markdown citation footnotes render from retrieved spans only.
 - Memory search always requires actor==profile ACL filters; project-scoped rows stay isolated.
+- Deep research still uses synthetic corpora until real search backends are wired; do not claim live web coverage.
 - Connectors use minimal OAuth scope stubs (opaque handles), incremental sync cursors, revoke, source ACL propagation, and resync.
 - Deep research diversifies source families, fills a coverage matrix, records contradictions, and stops on coverage / cost / no-progress — policy budgets cannot be raised by the model.
 - Research and multimodal workers persist checkpoints before continuing; resume restores working memory without hidden model state.

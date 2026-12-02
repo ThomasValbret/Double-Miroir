@@ -121,6 +121,10 @@ class ConversationService:
         self._executor_threads: dict[UUID, threading.Thread] = {}
         self._advance_locks: dict[UUID, threading.Lock] = {}
         self._executor_id = f"exec-{uuid4().hex[:10]}"
+        # After a canvas edit, the next turn injects the chosen version + diff.
+        self._canvas_pending: dict[UUID, list[dict[str, Any]]] = {}
+        # message_id → attachment_ids staged for the next assemble
+        self._pending_attachments: dict[UUID, list[UUID]] = {}
 
 
     def _ensure_memory_recall_tool(self) -> None:
@@ -226,6 +230,44 @@ class ConversationService:
 
     # --- messaging / runs ----------------------------------------------------
 
+    def note_canvas_edit(
+        self,
+        *,
+        artifact_id: UUID,
+        actor: UUID,
+        version: int,
+        from_version: int | None = None,
+        conversation_id: UUID | None = None,
+        run_id: UUID | None = None,
+        message_id: UUID | None = None,
+    ) -> dict[str, Any]:
+        """Queue chosen canvas version (+diff base) for the next turn's context."""
+        art = self.artifacts.get(artifact_id, actor=actor)
+        conv_id = conversation_id or art.conversation_id
+        if conv_id is None:
+            raise DomainError("canvas edit requires a conversation_id on the artifact")
+        pin = {
+            "artifact_id": str(artifact_id),
+            "version": int(version),
+            "from_version": (
+                int(from_version)
+                if from_version is not None
+                else max(1, int(version) - 1)
+            ),
+            "run_id": str(run_id) if run_id else None,
+            "message_id": str(message_id) if message_id else None,
+            "title": art.title,
+            "kind": art.kind.value,
+        }
+        self._canvas_pending.setdefault(conv_id, []).append(pin)
+        return pin
+
+    def pending_canvas_pins(self, conversation_id: UUID) -> list[dict[str, Any]]:
+        return list(self._canvas_pending.get(conversation_id) or [])
+
+    def consume_canvas_pins(self, conversation_id: UUID) -> list[dict[str, Any]]:
+        return list(self._canvas_pending.pop(conversation_id, []))
+
     def send_message(
         self,
         *,
@@ -238,6 +280,7 @@ class ConversationService:
         idempotency_key: str | None = None,
         parent_run_id: UUID | None = None,
         start_executor: bool = False,
+        attachment_ids: list[UUID] | None = None,
     ) -> tuple[Run, Message]:
         """Validate admission, persist user message + run, optionally start executor."""
         conv = self.workspace.get_conversation(conversation_id, actor=actor)
@@ -298,6 +341,15 @@ class ConversationService:
             content=content,
             untrusted=False,
         )
+        att_ids = list(attachment_ids or [])
+        if att_ids:
+            self.attachments.link_message(
+                actor=actor,
+                message_id=user_msg.id,
+                attachment_ids=att_ids,
+                conversation_id=conversation_id,
+            )
+            self._pending_attachments[user_msg.id] = att_ids
         run = self.orchestrator.create_run(
             conversation_id=conv.id,
             profile_id=conv.profile_id,
@@ -317,6 +369,10 @@ class ConversationService:
             }
         )
         run = self.orchestrator.update_run(run)
+        if att_ids:
+            self.orchestrator.working_memory(run.id)["attachment_ids"] = [
+                str(a) for a in att_ids
+            ]
         user_msg = self.workspace.update_message(
             conversation_id,
             user_msg.id,
@@ -712,6 +768,39 @@ class ConversationService:
         pack_ctx = int((working.get("active_pack") or {}).get("context_tokens") or 8192)
         self.context_builder.token_budget = token_budget_for_context_window(pack_ctx)
 
+        # Canvas pins from a prior edit — inject chosen version + diff this turn.
+        canvas_pins = self.consume_canvas_pins(run.conversation_id)
+        artifact_ids: list[UUID] = []
+        for pin in canvas_pins:
+            try:
+                artifact_ids.append(UUID(str(pin["artifact_id"])))
+            except (KeyError, ValueError):
+                continue
+        for msg in recent:
+            for ref in getattr(msg, "artifact_refs", None) or []:
+                aid = getattr(ref, "artifact_id", None)
+                if aid is not None and aid not in artifact_ids:
+                    artifact_ids.append(aid)
+
+        attachment_refs: list[dict[str, Any]] = []
+        raw_att = working.get("attachment_ids") or []
+        if not raw_att and run.user_message_id:
+            raw_att = [
+                str(a) for a in (self._pending_attachments.get(run.user_message_id) or [])
+            ]
+        if raw_att:
+            try:
+                attachment_refs = self.attachments.context_references(
+                    actor=run.profile_id,
+                    attachment_ids=[UUID(str(a)) for a in raw_att],
+                )
+                limits = self.attachments.composer_limits(
+                    [UUID(str(a)) for a in raw_att], actor=run.profile_id
+                )
+                working["attachment_limits"] = limits
+            except Exception:
+                attachment_refs = []
+
         assembly = self.context_builder.build(
             profile=profile,
             project=project,
@@ -721,7 +810,21 @@ class ConversationService:
             run_id=run_id,
             instructions_extra=system,
             memory_query=memory_query,
+            artifact_ids=artifact_ids,
+            artifact_pins=canvas_pins,
+            attachment_refs=attachment_refs,
         )
+        if canvas_pins:
+            working["canvas_pins"] = canvas_pins
+            self.orchestrator.journal.append(
+                run_id,
+                "artifact.canvas_injected",
+                state=run.state,
+                payload={
+                    "count": len(canvas_pins),
+                    "pins": canvas_pins,
+                },
+            )
         working["context_assembly_hash"] = assembly.assembly_hash
         working["context_tokens_used"] = dict(assembly.tokens_used)
         working["context_token_budget"] = {
@@ -1203,6 +1306,12 @@ class ConversationService:
 
     def list_messages(self, conversation_id: UUID, *, actor: UUID) -> list[Message]:
         return self.workspace.list_messages(conversation_id, actor=actor)
+
+    def search_threads(
+        self, *, actor: UUID, query: str, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Recherche lexicale autonome sur les fils accessibles à l'acteur."""
+        return self.workspace.search_threads(actor=actor, query=query, limit=limit)
 
     def postprocess_for(self, run_id: UUID) -> dict[str, Any]:
         return dict(self._postprocess.get(run_id) or {})

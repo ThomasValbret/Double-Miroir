@@ -237,6 +237,50 @@ class WorkspaceStore:
             self._messages[conversation_id] = self.chat_store.list_messages(conversation_id)
         return _stable_thread_order(list(self._messages.get(conversation_id, [])))
 
+    def search_threads(
+        self,
+        *,
+        actor: UUID,
+        query: str,
+        limit: int = 20,
+    ) -> list[dict]:
+        """Lexical search over conversation titles + message bodies (ACL-scoped)."""
+        q = (query or "").strip().lower()
+        if not q:
+            return []
+        hits: list[dict] = []
+        for conv in self.list_conversations(actor=actor):
+            title_hit = q in (conv.title or "").lower()
+            matched_msgs: list[dict] = []
+            for msg in self.list_messages(conv.id, actor=actor):
+                if q in (msg.content or "").lower():
+                    snippet = msg.content.strip().replace("\n", " ")
+                    if len(snippet) > 160:
+                        snippet = snippet[:157] + "…"
+                    matched_msgs.append(
+                        {
+                            "message_id": str(msg.id),
+                            "role": msg.role.value,
+                            "snippet": snippet,
+                            "created_at": msg.created_at.isoformat(),
+                        }
+                    )
+            if title_hit or matched_msgs:
+                hits.append(
+                    {
+                        "conversation_id": str(conv.id),
+                        "title": conv.title,
+                        "title_match": title_hit,
+                        "project_id": str(conv.project_id) if conv.project_id else None,
+                        "matches": matched_msgs[:5],
+                        "match_count": len(matched_msgs) + (1 if title_hit else 0),
+                    }
+                )
+            if len(hits) >= max(1, limit):
+                break
+        hits.sort(key=lambda h: h["match_count"], reverse=True)
+        return hits[: max(0, limit)]
+
     def update_message(
         self,
         conversation_id: UUID,

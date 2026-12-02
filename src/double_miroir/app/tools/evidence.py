@@ -148,6 +148,40 @@ class EvidenceRegister:
         except KeyError as exc:
             raise NotFoundError(f"Unknown citation {citation_id}") from exc
 
+    def render_markdown_citations(
+        self, *, run_id: UUID | None = None, limit: int = 32
+    ) -> str:
+        """Render retrieved citations as Markdown footnotes linked to spans."""
+        lines: list[str] = []
+        seen: set[UUID] = set()
+        entries = self.list_entries(run_id=run_id)
+        n = 0
+        for entry in entries:
+            if entry.citation_id is None or entry.citation_id in seen:
+                continue
+            seen.add(entry.citation_id)
+            try:
+                citation = self.get_citation(entry.citation_id)
+                source = self.get_source(citation.source_id)
+                span = self.get_span(citation.span_id)
+            except NotFoundError:
+                continue
+            n += 1
+            locator = span.locator or str(span.id)
+            claim = (citation.claim or span.text[:120]).strip()
+            excerpt = span.text.strip().replace("\n", " ")
+            if len(excerpt) > 200:
+                excerpt = excerpt[:197] + "…"
+            lines.append(
+                f"[^{n}]: **{source.title or source.uri}** — {claim}\n"
+                f"    `{locator}` · « {excerpt} »"
+            )
+            if n >= limit:
+                break
+        if not lines:
+            return ""
+        return "## Citations\n\n" + "\n\n".join(lines)
+
     def list_entries(self, *, run_id: UUID | None = None) -> list[EvidenceEntry]:
         if run_id is None:
             return list(self._entries)

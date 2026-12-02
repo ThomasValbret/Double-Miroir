@@ -1,4 +1,8 @@
-from double_miroir.app.attachments.pipeline import AttachmentPipeline, ParseResult
+from double_miroir.app.attachments.pipeline import (
+    AttachmentPipeline,
+    ParseResult,
+    clip_head_tail,
+)
 from double_miroir.app.attachments.service import AttachmentRecord, AttachmentService
 
 __all__ = [
@@ -6,4 +10,5 @@ __all__ = [
     "AttachmentRecord",
     "AttachmentService",
     "ParseResult",
+    "clip_head_tail",
 ]

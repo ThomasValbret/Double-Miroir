@@ -151,15 +151,27 @@ def parse_content(fmt: FileFormat, content: bytes, *, max_chars: int = 8_000) ->
 
 
 class FileReadTool:
-    """Read tool: detect + parse local/in-memory bytes into untrusted spans."""
+    """Read tool: detect + parse local/in-memory bytes into untrusted spans.
 
-    def __init__(self, evidence: EvidenceRegister) -> None:
+    Uses the same AttachmentPipeline as the upload path so parse segments
+    (path/page/offsets) stay consistent with composer context refs.
+    """
+
+    def __init__(self, evidence: EvidenceRegister, *, pipeline: Any | None = None) -> None:
         self.evidence = evidence
         # filename -> bytes (demo / test fixture store)
         self._files: dict[str, bytes] = {}
+        self._pipeline = pipeline
 
     def put_fixture(self, filename: str, content: bytes) -> None:
         self._files[filename] = content
+
+    def _pipeline_or_default(self, *, max_chars: int) -> Any:
+        if self._pipeline is not None:
+            return self._pipeline
+        from double_miroir.app.attachments.pipeline import AttachmentPipeline
+
+        return AttachmentPipeline(max_chars=max_chars)
 
     def detect(self, filename: str) -> dict[str, Any]:
         content = self._files.get(filename)
@@ -189,8 +201,19 @@ class FileReadTool:
             }
         detection = detect_format(filename, content=content)
         fmt = FileFormat(detection["format"])
-        parsed = parse_content(fmt, content, max_chars=max_chars)
-        text = str(parsed.get("text") or "")
+        # Prefer the shared attachment pipeline (segments + head/tail).
+        pipe = self._pipeline_or_default(max_chars=max_chars)
+        try:
+            pipe.max_chars = max_chars
+        except Exception:
+            pass
+        result = pipe.process(filename, content)
+        text = str(result.text or "")
+        parsed = result.to_dict()
+        # Fallback for exotic formats if pipeline reports unsupported.
+        if not result.ok and fmt in {FileFormat.TEXT, FileFormat.MARKDOWN, FileFormat.HTML, FileFormat.JSON}:
+            parsed = parse_content(fmt, content, max_chars=max_chars)
+            text = str(parsed.get("text") or "")
         source = Source(
             uri=f"file://{filename}",
             title=filename,
@@ -200,12 +223,27 @@ class FileReadTool:
             untrusted=True,
             metadata={"format": fmt.value, "mime": detection["mime"]},
         )
+        # Prefer the tail segment locator when truncated so end citations work.
+        segments = list(parsed.get("segments") or [])
+        locator = f"file:{filename}:0-{len(text)}"
+        span_start, span_end = 0, len(text)
+        if segments:
+            tail = segments[-1]
+            span_start = int(tail.get("start") or 0)
+            span_end = int(tail.get("end") or span_start)
+            page = tail.get("page")
+            path = tail.get("path") or filename
+            locator = f"file:{path}"
+            if page is not None:
+                locator += f":p{page}"
+            locator += f":{span_start}-{span_end}"
         span = SourceSpan(
             source_id=source.id,
-            start=0,
-            end=len(text),
+            start=span_start,
+            end=span_end,
             text=text,
-            locator=f"file:{filename}:0-{len(text)}",
+            page=(segments[-1].get("page") if segments else None),
+            locator=locator,
         )
         entry = None
         if text:
@@ -227,9 +265,11 @@ class FileReadTool:
                 if k != "text"  # text lives on the span / excerpt
             },
             "excerpt": text[:500],
+            "segments": segments,
             "source_id": str(source.id),
             "span_id": str(span.id) if text else None,
             "evidence_id": str(entry.id) if entry else None,
+            "pipeline": "attachment",
         }
 
     def as_detect_handler(self) -> Any:

@@ -88,6 +88,7 @@ class ContextBuilder:
         evidence_entries: Sequence[EvidenceEntry] | None = None,
         memories: Sequence[MemoryItem] | None = None,
         artifact_ids: Sequence[UUID] = (),
+        artifact_pins: Sequence[dict] = (),
         tool_schemas: Sequence[str] = (),
         run_id: UUID | None = None,
         instructions_extra: str = "",
@@ -294,19 +295,67 @@ class ContextBuilder:
         fitted_hist = self._fit_bucket(ContextBucket.HISTORY, history_blocks, used, log)
         blocks.extend(reversed(fitted_hist))
 
-        # 6) Artifacts — referenced by id, content outside messages
+        # 6) Artifacts — referenced by id; pins inject chosen version + diff after canvas edit
         artifact_blocks: list[ContextBlock] = []
+        pinned: dict[UUID, dict] = {}
+        for pin in artifact_pins:
+            try:
+                aid = pin.get("artifact_id")
+                if aid is None:
+                    continue
+                pinned[UUID(str(aid))] = dict(pin)
+            except (TypeError, ValueError):
+                continue
+        seen_artifacts: set[UUID] = set()
+        ordered_ids: list[UUID] = list(pinned.keys())
         for artifact_id in artifact_ids:
+            if artifact_id not in seen_artifacts and artifact_id not in pinned:
+                ordered_ids.append(artifact_id)
+        for artifact_id in ordered_ids:
+            if artifact_id in seen_artifacts:
+                continue
+            seen_artifacts.add(artifact_id)
             try:
                 art = self.artifacts.get(artifact_id, actor=profile.id)
-                ver = self.artifacts.latest(artifact_id, actor=profile.id)
-                raw = self.artifacts.read_content(artifact_id, actor=profile.id)
-                text = raw.decode("utf-8", errors="replace")
-                content = (
-                    f"[ARTIFACT {art.kind.value}] {art.title} v{ver.version}\n"
-                    f"ref={ver.content_ref} hash={ver.content_hash[:12]}\n"
-                    f"{text[:2000]}"
+                pin = pinned.get(artifact_id) or {}
+                version = pin.get("version")
+                if version is None:
+                    ver = self.artifacts.latest(artifact_id, actor=profile.id)
+                    version = ver.version
+                else:
+                    version = int(version)
+                    ver = self.artifacts.get_version(
+                        artifact_id, version, actor=profile.id
+                    )
+                raw = self.artifacts.read_content(
+                    artifact_id, actor=profile.id, version=version
                 )
+                text = raw.decode("utf-8", errors="replace")
+                diff_text = ""
+                from_version = pin.get("from_version")
+                if from_version is not None and int(from_version) != version:
+                    try:
+                        diff = self.artifacts.diff(
+                            artifact_id,
+                            actor=profile.id,
+                            from_version=int(from_version),
+                            to_version=version,
+                        )
+                        diff_text = str(diff.get("unified") or "")[:4000]
+                    except Exception as exc:
+                        log.append(f"artifacts: diff skip {artifact_id}: {exc}")
+                header = (
+                    f"[ARTIFACT {art.kind.value}] {art.title} v{version}\n"
+                    f"ref={ver.content_ref} hash={ver.content_hash[:12]}\n"
+                )
+                if pin:
+                    header += (
+                        f"pinned=true from_version={from_version} "
+                        f"run_id={pin.get('run_id')} message_id={pin.get('message_id')}\n"
+                    )
+                if diff_text:
+                    header += f"[DIFF v{from_version}→v{version}]\n{diff_text}\n"
+                content = header + text[:8000]
                 artifact_blocks.append(
                     ContextBlock(
                         bucket=ContextBucket.ARTIFACTS,
@@ -314,13 +363,17 @@ class ContextBuilder:
                         token_estimate=estimate_tokens(content),
                         provenance={
                             "artifact_id": str(art.id),
-                            "version": ver.version,
+                            "version": version,
+                            "from_version": from_version,
                             "content_hash": ver.content_hash,
                             "content_ref": ver.content_ref,
+                            "pinned": bool(pin),
+                            "run_id": pin.get("run_id"),
+                            "message_id": pin.get("message_id"),
                         },
                         untrusted=False,
                         artifact_id=art.id,
-                        artifact_version=ver.version,
+                        artifact_version=version,
                     )
                 )
             except Exception as exc:  # isolation / not found

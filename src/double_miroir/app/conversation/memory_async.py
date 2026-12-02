@@ -132,11 +132,13 @@ def commit_extracted(
             content=f"[{item.type}] {item.contenu}",
             preference_origin=PreferenceOrigin.INFERRED,
             confidence=confidence,
-            subject_key=f"inferred:{item.type}:{item.contenu[:48].lower()}",
+            # Subject key is type-scoped (value-independent) so corrections collide.
+            subject_key=f"inferred:{item.type}",
             provenance={
                 "source": "async_extract",
                 "run_id": str(run_id) if run_id else None,
                 "confiance": item.confiance,
+                "source_span": item.contenu[:120],
             },
         )
         results.append(write)
