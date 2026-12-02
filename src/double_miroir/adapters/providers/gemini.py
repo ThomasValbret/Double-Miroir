@@ -25,17 +25,22 @@ from double_miroir.adapters.providers.errors import (
 
 
 def _to_gemini_contents(
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     system: list[dict[str, Any]] = []
     contents: list[dict[str, Any]] = []
     for msg in messages:
         role = msg.get("role") or "user"
-        content = msg.get("content", "")
         if role == "system":
-            system.append({"text": content})
+            system.append({"text": msg.get("content", "")})
             continue
-        gem_role = "model" if role == "assistant" else "user"
+        # Pass through structured tool continuation (functionCall / functionResponse).
+        if msg.get("parts"):
+            gem_role = "model" if role in {"assistant", "model"} else "user"
+            contents.append({"role": gem_role, "parts": list(msg["parts"])})
+            continue
+        content = msg.get("content", "")
+        gem_role = "model" if role in {"assistant", "model"} else "user"
         contents.append({"role": gem_role, "parts": [{"text": content}]})
     return system, contents
 
@@ -88,12 +93,15 @@ class GeminiProvider:
         if tools:
             decls = []
             for tool in tools:
-                fn = tool.get("function") or {}
+                # Accept OpenAI-shaped or Gemini functionDeclarations-shaped tools.
+                fn = tool.get("function") or tool
                 decls.append(
                     {
                         "name": fn.get("name"),
                         "description": fn.get("description") or "",
-                        "parameters": fn.get("parameters") or {"type": "object"},
+                        "parameters": fn.get("parameters")
+                        or fn.get("input_schema")
+                        or {"type": "object"},
                     }
                 )
             if decls:

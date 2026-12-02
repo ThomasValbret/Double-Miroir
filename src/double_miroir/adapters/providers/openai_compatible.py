@@ -69,19 +69,21 @@ def default_openai_compat_pack(
     )
 
 
-def _flatten_messages(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+def _flatten_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Map internal role/layer dicts to OpenAI chat messages."""
-    out: list[dict[str, str]] = []
+    out: list[dict[str, Any]] = []
     for msg in messages:
         role = msg.get("role") or "user"
         if role not in {"system", "user", "assistant", "tool"}:
             role = "user"
         content = msg.get("content", "")
-        item: dict[str, str] = {"role": role, "content": content}
+        item: dict[str, Any] = {"role": role, "content": content}
         if msg.get("tool_call_id"):
             item["tool_call_id"] = msg["tool_call_id"]
         if msg.get("name"):
             item["name"] = msg["name"]
+        if msg.get("tool_calls"):
+            item["tool_calls"] = msg["tool_calls"]
         out.append(item)
     return out
 

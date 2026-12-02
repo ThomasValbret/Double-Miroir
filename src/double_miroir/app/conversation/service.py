@@ -17,7 +17,10 @@ from double_miroir.adapters.persistence.chat_store import InMemoryCommandStore
 from double_miroir.adapters.persistence.workspace import WorkspaceStore
 from double_miroir.adapters.providers.base import ToolCallDelta
 from double_miroir.adapters.providers.gateway import ProviderGateway
-from double_miroir.adapters.providers.tool_dialect import prepare_tools_for_pack
+from double_miroir.adapters.providers.tool_dialect import (
+    continuation_after_tools,
+    prepare_tools_for_pack,
+)
 from double_miroir.app.context.builder import ContextBuilder, token_budget_for_context_window
 from double_miroir.app.conversation.compaction import compact_history, split_history
 from double_miroir.app.conversation.debate import DebateTurn, moderate_debate
@@ -1029,6 +1032,7 @@ class ConversationService:
         # If the main model requested more tools mid-synthesis, execute once via
         # the same typed invoker (still no second harness).
         if pending_tools and finish_reason == "tool_calls":
+            observations: list[dict[str, Any]] = []
             for tc in pending_tools[: self.inference.max_tool_iterations]:
                 try:
                     args = json.loads(tc.arguments or "{}")
@@ -1041,27 +1045,57 @@ class ConversationService:
                         run_id=run_id,
                         idempotency_key=f"{run_id}:{tc.id or tc.name}",
                     )
-                    obs = invocation.output
-                except Exception as exc:
-                    obs = {"ok": False, "error": str(exc), "untrusted": True}
-                messages.append(
-                    {
-                        "role": "tool",
-                        "name": tc.name,
-                        "tool_call_id": tc.id,
-                        "content": json.dumps(obs, ensure_ascii=False, default=str)[:4000],
+                    obs = {
+                        "tool": tc.name,
+                        "ok": True,
+                        "output": invocation.output,
+                        "untrusted": True,
                     }
+                except Exception as exc:
+                    obs = {
+                        "tool": tc.name,
+                        "ok": False,
+                        "error": str(exc),
+                        "untrusted": True,
+                    }
+                observations.append(obs)
+                self.orchestrator.journal.append(
+                    run_id,
+                    "tool.observation",
+                    state=RunState.SYNTHESIZE,
+                    payload=obs,
                 )
-            # One follow-up synthesis without tools.
+            # Dialect-correct continuation: assistant tool-call block THEN results.
+            cont = continuation_after_tools(
+                pack, tool_calls=pending_tools, observations=observations
+            )
+            messages.extend(cont)
+            working["provider_messages"] = messages
+            # One follow-up synthesis without tools — never emit tokens after a
+            # second token_done for this turn's first stream.
+            follow_done = False
             for chunk in provider.stream(
                 messages,
                 cancel_check=lambda: self.orchestrator.get(run_id).cancel_requested,
                 temperature=self.inference.main.temperature,
                 max_tokens=self.inference.main.max_tokens,
             ):
+                if follow_done:
+                    break
                 if chunk.done or chunk.internal:
                     if chunk.done:
                         usage = chunk.usage or usage
+                        follow_done = True
+                        yield self.orchestrator.journal.append(
+                            run_id,
+                            "message.token_done",
+                            state=RunState.SYNTHESIZE,
+                            payload={
+                                "usage": usage,
+                                "finish_reason": chunk.finish_reason or "stop",
+                                "after_tools": True,
+                            },
+                        )
                     continue
                 if not chunk.text:
                     continue

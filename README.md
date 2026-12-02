@@ -122,6 +122,7 @@ GET  /artifacts/{id}/preview
 | Run executor vs SSE | Real: POST starts one executor (lease); SSE is journal reader only; `run.completed` / cancel / idempotency keys |
 | UI chat reload / new chat / stop | Real (embedded SPA keeps fil + modèle; frames SSE défaut `message`) |
 | Unified context → provider messages | Real: budget scaled to pack `context_tokens`; assembly hash + `provider_request_hash`; `DM_SIMPLE_CHAT=1` skips aux |
+| Tool-call continuation dialects | Real for OpenAI-shaped / Anthropic / Gemini (assistant tool block before results) |
 | Embeddings (Gemini/OpenAI-compat) | Real when keys/base URL set; local hash fallback |
 | Classifiers via provider | Real via gateway (mocks without keys) |
 | Hybrid memory retrieval | Real (in-memory vectors + cosine) |
