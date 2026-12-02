@@ -134,24 +134,95 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         return JSONResponse({"ok": True})
 
     async def list_providers(_: Request) -> JSONResponse:
+        from double_miroir.adapters.providers.registry import required_provider_report
+
         packs = [
             {
                 "provider": p.provider,
                 "model": p.model,
                 "available": p.available,
+                "tool_dialect": p.tool_dialect,
                 "capabilities": {
                     "streaming": p.capabilities.streaming,
                     "tools": p.capabilities.tools,
                     "structured_json": p.capabilities.structured_json,
+                    "vision": p.capabilities.vision,
                     "context_tokens": p.capabilities.context_tokens,
                 },
+                "supported_tools": list(p.supported_tools),
                 "resume_strategy": p.resume_strategy,
                 "quality_score": p.quality_score,
                 "risk_score": p.risk_score,
+                "auto_pack": True,
             }
             for p in svc.gateway.list_packs()
         ]
-        return JSONResponse({"providers": packs})
+        required = required_provider_report(svc.gateway)
+        return JSONResponse(
+            {
+                "providers": packs,
+                "required_live": required,
+                "pack_policy": (
+                    "Selecting a provider auto-applies its CompatibilityPack "
+                    "(prompt adaptation, tool dialect, capabilities) on the "
+                    "single ReAct harness — no manual pack step."
+                ),
+            }
+        )
+
+    async def test_provider(request: Request) -> Response:
+        """Validate pack registration / dialect for a provider. Never logs secrets.
+
+        Does not require a live network call when the key is absent: returns a
+        clear missing-env message. When the adapter is registered, reports pack
+        auto-bind details (CI-friendly).
+        """
+        from double_miroir.adapters.providers.required import describe_missing, missing_env_for
+
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        name = str((body or {}).get("provider") or "").strip()
+        if not name:
+            return _json_error(DomainError("provider required"), 400)
+        missing = missing_env_for(name)
+        try:
+            prov = svc.gateway.get(name)
+        except DomainError as exc:
+            msg = describe_missing(name) if missing else str(exc)
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "provider": name,
+                    "registered": False,
+                    "missing_env": list(missing),
+                    "error": msg,
+                },
+                status_code=400,
+            )
+        pack = prov.pack
+        return JSONResponse(
+            {
+                "ok": True,
+                "provider": pack.provider,
+                "model": pack.model,
+                "registered": True,
+                "missing_env": list(missing),
+                "tool_dialect": pack.tool_dialect,
+                "capabilities": {
+                    "streaming": pack.capabilities.streaming,
+                    "tools": pack.capabilities.tools,
+                    "structured_json": pack.capabilities.structured_json,
+                    "context_tokens": pack.capabilities.context_tokens,
+                },
+                "auto_pack": True,
+                "message": (
+                    f"Pack « {pack.provider}/{pack.model} » prêt — "
+                    f"dialecte {pack.tool_dialect} appliqué automatiquement à la sélection."
+                ),
+            }
+        )
 
     async def create_profile(request: Request) -> Response:
         body = await request.json()
@@ -424,6 +495,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/auth/me", auth_me),
         Route("/auth/password", auth_change_password, methods=["POST"]),
         Route("/providers", list_providers),
+        Route("/providers/test", test_provider, methods=["POST"]),
         Route("/settings/prompts", settings_prompts, methods=["GET", "POST"]),
         Route("/profiles", create_profile, methods=["POST"]),
         Route("/projects", create_project, methods=["POST"]),

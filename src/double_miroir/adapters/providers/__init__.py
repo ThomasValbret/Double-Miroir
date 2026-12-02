@@ -19,7 +19,11 @@ from double_miroir.adapters.providers.mock_alpha import MockAlphaProvider
 from double_miroir.adapters.providers.mock_beta import MockBetaProvider
 from double_miroir.adapters.providers.mock_gamma import MockGammaProvider
 from double_miroir.adapters.providers.openai_compatible import OpenAICompatibleProvider
-from double_miroir.adapters.providers.registry import register_http_providers
+from double_miroir.adapters.providers.packs import REQUIRED_LIVE_PROVIDERS
+from double_miroir.adapters.providers.registry import (
+    register_http_providers,
+    required_provider_report,
+)
 
 __all__ = [
     "CompatibilityPack",
@@ -35,7 +39,9 @@ __all__ = [
     "ProviderGateway",
     "ProviderRateLimitError",
     "ProviderTimeoutError",
+    "REQUIRED_LIVE_PROVIDERS",
     "StreamChunk",
     "ToolCallDelta",
     "register_http_providers",
+    "required_provider_report",
 ]

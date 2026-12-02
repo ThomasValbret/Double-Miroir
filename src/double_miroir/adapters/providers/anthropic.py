@@ -13,7 +13,6 @@ from double_miroir.adapters.providers.base import (
     CompatibilityPack,
     CompletionRequest,
     CompletionResult,
-    ProviderCapabilities,
     StreamChunk,
     ToolCallDelta,
 )
@@ -22,7 +21,6 @@ from double_miroir.adapters.providers.errors import (
     ProviderTimeoutError,
     map_http_error,
 )
-from double_miroir.adapters.providers.openai_compatible import default_openai_compat_pack
 
 
 def _to_anthropic_messages(
@@ -57,21 +55,32 @@ def _to_anthropic_messages(
     return "\n\n".join(system_parts), out
 
 
-def _openai_tools_to_anthropic(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+def _normalize_anthropic_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Accept openai-tools or already-converted anthropic-tools payloads."""
     if not tools:
         return []
     out: list[dict[str, Any]] = []
     for tool in tools:
-        if tool.get("type") != "function":
+        if tool.get("type") == "function":
+            fn = tool.get("function") or {}
+            out.append(
+                {
+                    "name": fn.get("name"),
+                    "description": fn.get("description") or "",
+                    "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+                }
+            )
             continue
-        fn = tool.get("function") or {}
-        out.append(
-            {
-                "name": fn.get("name"),
-                "description": fn.get("description") or "",
-                "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
-            }
-        )
+        if tool.get("name") and ("input_schema" in tool or "parameters" in tool):
+            out.append(
+                {
+                    "name": tool.get("name"),
+                    "description": tool.get("description") or "",
+                    "input_schema": tool.get("input_schema")
+                    or tool.get("parameters")
+                    or {"type": "object", "properties": {}},
+                }
+            )
     return out
 
 
@@ -124,10 +133,15 @@ class AnthropicProvider:
             body["system"] = system
         if temperature is not None:
             body["temperature"] = temperature
-        anth_tools = _openai_tools_to_anthropic(tools)
+        anth_tools = _normalize_anthropic_tools(tools)
         if anth_tools:
             body["tools"] = anth_tools
         return body
+
+    def _client_or_new(self) -> tuple[httpx.Client, bool]:
+        if self._client is not None:
+            return self._client, False
+        return httpx.Client(timeout=self.timeout), True
 
     def complete(self, request: CompletionRequest) -> CompletionResult:
         body = self._body(
@@ -137,27 +151,31 @@ class AnthropicProvider:
             max_tokens=request.max_tokens,
             tools=request.tools,
         )
+        client, owns = self._client_or_new()
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            try:
                 resp = client.post(
                     f"{self.base_url}/v1/messages",
                     headers=self._headers(),
                     json=body,
                 )
-        except httpx.TimeoutException as exc:
-            raise ProviderTimeoutError(
-                f"{self._pack.provider} timeout", provider=self._pack.provider
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise ProviderError(
-                f"{self._pack.provider} transport error: {exc}",
-                provider=self._pack.provider,
-                retryable=True,
-                code="transport",
-            ) from exc
-        if resp.status_code >= 400:
-            raise map_http_error(self._pack.provider, resp.status_code, resp.text)
-        data = resp.json()
+            except httpx.TimeoutException as exc:
+                raise ProviderTimeoutError(
+                    f"{self._pack.provider} timeout", provider=self._pack.provider
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise ProviderError(
+                    f"{self._pack.provider} transport error: {exc}",
+                    provider=self._pack.provider,
+                    retryable=True,
+                    code="transport",
+                ) from exc
+            if resp.status_code >= 400:
+                raise map_http_error(self._pack.provider, resp.status_code, resp.text)
+            data = resp.json()
+        finally:
+            if owns:
+                client.close()
         text_parts: list[str] = []
         tool_calls: list[ToolCallDelta] = []
         for block in data.get("content") or []:
@@ -204,8 +222,9 @@ class AnthropicProvider:
         current_tool_index = -1
         finish_reason = "stop"
         usage: dict[str, Any] = {}
+        client, owns = self._client_or_new()
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            try:
                 with client.stream(
                     "POST",
                     f"{self.base_url}/v1/messages",
@@ -254,19 +273,22 @@ class AnthropicProvider:
                             usage = dict(data.get("usage") or usage)
                         elif et == "message_stop":
                             break
-        except httpx.TimeoutException as exc:
-            raise ProviderTimeoutError(
-                f"{self._pack.provider} timeout", provider=self._pack.provider
-            ) from exc
-        except ProviderError:
-            raise
-        except httpx.HTTPError as exc:
-            raise ProviderError(
-                f"{self._pack.provider} transport error: {exc}",
-                provider=self._pack.provider,
-                retryable=True,
-                code="transport",
-            ) from exc
+            except httpx.TimeoutException as exc:
+                raise ProviderTimeoutError(
+                    f"{self._pack.provider} timeout", provider=self._pack.provider
+                ) from exc
+            except ProviderError:
+                raise
+            except httpx.HTTPError as exc:
+                raise ProviderError(
+                    f"{self._pack.provider} transport error: {exc}",
+                    provider=self._pack.provider,
+                    retryable=True,
+                    code="transport",
+                ) from exc
+        finally:
+            if owns:
+                client.close()
 
         tool_calls = [
             ToolCallDelta(id=v["id"], name=v["name"], arguments=v["arguments"])
@@ -304,44 +326,15 @@ class AnthropicProvider:
 
 
 def from_env() -> AnthropicProvider | None:
+    from double_miroir.adapters.providers.packs import anthropic_pack
+
     api_key = (os.environ.get("ANTHROPIC_API_KEY") or "").strip()
     if not api_key:
         return None
     model = (os.environ.get("ANTHROPIC_MODEL") or "claude-sonnet-4-5").strip()
     base_url = (os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com").strip()
-    pack = default_openai_compat_pack(
-        provider="anthropic",
-        model=model,
-        prompt_adaptation=(
-            f"PROVIDER ADAPTATION anthropic/{model}\n"
-            "- Anthropic Messages API dialect with tool_use blocks."
-        ),
-        cost_per_1k_tokens_usd=0.006,
-        quality_score=0.92,
-        risk_score=0.3,
-        data_residency="us",
-        tool_dialect="anthropic-tools",
-        context_tokens=200_000,
+    return AnthropicProvider(
+        pack=anthropic_pack(model=model),
+        api_key=api_key,
+        base_url=base_url,
     )
-    # Ensure capabilities reflect Anthropic strengths.
-    pack = CompatibilityPack(
-        provider=pack.provider,
-        model=pack.model,
-        capabilities=ProviderCapabilities(
-            streaming=True,
-            tools=True,
-            structured_json=True,
-            vision=True,
-            context_tokens=200_000,
-        ),
-        prompt_adaptation=pack.prompt_adaptation,
-        cost_per_1k_tokens_usd=pack.cost_per_1k_tokens_usd,
-        quality_score=pack.quality_score,
-        risk_score=pack.risk_score,
-        data_residency=pack.data_residency,
-        tool_dialect=pack.tool_dialect,
-        supported_tools=pack.supported_tools,
-        error_rate=pack.error_rate,
-        available=True,
-    )
-    return AnthropicProvider(pack=pack, api_key=api_key, base_url=base_url)
