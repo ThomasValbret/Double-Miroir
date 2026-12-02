@@ -178,7 +178,10 @@ def build_phase6_tool_stack(
         ToolDefinition(
             name="research.deep",
             version="0.6.0",
-            description="Durable deep research with coverage, contradictions, stop/cost controls.",
+            description=(
+                "Durable deep research with coverage, contradictions, stop/cost. "
+                "Pertinence scored automatically; for_llm = relevant residual only."
+            ),
             input_schema={
                 "type": "object",
                 "required": ["question"],

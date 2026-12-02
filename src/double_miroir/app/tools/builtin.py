@@ -149,8 +149,9 @@ def build_read_tool_stack(*, allow_sensitive: bool = False) -> ReadToolStack:
             version="0.9.0",
             description=(
                 "Deep durable research without paid search APIs: public web "
-                "(DuckDuckGo HTML + Wikipedia + page fetch) + local corpus. "
-                "Returns sources with URL/title/excerpt/timestamp and span-linked citations."
+                "(DuckDuckGo HTML + Wikipedia + page fetch + crawl) + local corpus. "
+                "Pertinence scored automatically (lexical/aspect); for_llm contains "
+                "only relevant residual for the model. Citations stay span-linked."
             ),
             input_schema={
                 "type": "object",

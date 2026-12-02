@@ -9,6 +9,7 @@ from uuid import UUID
 from double_miroir.app.research.contradictions import find_contradictions
 from double_miroir.app.research.cost_controls import QUERY_COST_USD, ResearchCostController
 from double_miroir.app.research.coverage import empty_matrix, mark_covered, match_aspects
+from double_miroir.app.research.recovery import RecoveryBundle, recover_from_sources
 from double_miroir.app.research.sources import (
     DEFAULT_FAMILIES,
     diversify_query_plan,
@@ -45,8 +46,22 @@ class DeepResearchResult:
     checkpoints: int = 0
     untrusted: bool = True
     backend: str = "web_public"
+    recovery: RecoveryBundle | None = None
+
+    def build_recovery(self) -> RecoveryBundle:
+        if self.recovery is None:
+            self.recovery = recover_from_sources(
+                self.question,
+                self.sources,
+                coverage=self.coverage,
+                contradictions=self.contradictions,
+            )
+        return self.recovery
 
     def as_dict(self) -> dict[str, Any]:
+        """Tool payload: automatic pertinence first; LLM sees residual only."""
+        bundle = self.build_recovery()
+        recovery = bundle.as_dict()
         return {
             "ok": True,
             "untrusted": True,
@@ -63,10 +78,17 @@ class DeepResearchResult:
             "contradictions": [c.model_dump(mode="json") for c in self.contradictions],
             "evidence_ids": [str(i) for i in self.evidence_ids],
             "families_used": self.families_used,
+            # Full crawl kept for harness/debug — not the primary LLM path.
             "sources": self.sources,
+            # Automatic pertinence split (lexical/aspect scoring, no model).
+            "deterministic": recovery["deterministic"],
+            "for_llm": recovery["llm_residual"],
+            "relevant_sources": recovery["relevant_sources"],
+            "recovery_stats": recovery["stats"],
             "backend": self.backend,
             "cost": self.cost,
             "checkpoints": self.checkpoints,
+            "pertinence": "automatic",
         }
 
 
@@ -320,6 +342,7 @@ class DeepResearchService:
             checkpoints=checkpoints,
             backend="web_public" if used_public else ("stub" if used_stub_only else "mixed"),
         )
+        result.build_recovery()
         final_mem = {
             "matrix": matrix.model_dump(mode="json"),
             "plan_offset": plan_offset,
