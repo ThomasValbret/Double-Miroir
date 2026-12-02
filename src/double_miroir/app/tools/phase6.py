@@ -81,13 +81,21 @@ def build_phase6_tool_stack(
             families=list(families) if isinstance(families, list) else None,
             job_id=job_id,
         )
-        return result.as_dict()
+        return result.as_dict(compact=True)
 
     def _research_status(payload: dict[str, Any]) -> dict[str, Any]:
         job_id = _uuid(payload.get("job_id"))
         if job_id is None:
             return {"ok": False, "untrusted": True, "error": "job_id required"}
-        return research.status(job_id)
+        compact = payload.get("compact", True) is not False
+        return research.status(job_id, compact=bool(compact))
+
+    def _research_evidence(payload: dict[str, Any]) -> dict[str, Any]:
+        return research.evidence_payload(
+            span_id=_uuid(payload.get("span_id")),
+            source_id=_uuid(payload.get("source_id")),
+            max_chars=int(payload.get("max_chars") or 2000),
+        )
 
     def _image_generate(payload: dict[str, Any]) -> dict[str, Any]:
         actor = _uuid(payload.get("profile_id"))
@@ -177,10 +185,10 @@ def build_phase6_tool_stack(
     registry.register(
         ToolDefinition(
             name="research.deep",
-            version="0.6.0",
+            version="0.6.1",
             description=(
-                "Durable deep research with coverage, contradictions, stop/cost. "
-                "Pertinence scored automatically; for_llm = relevant residual only."
+                "Deep research compact: pertinence auto, fact_ledger + for_llm. "
+                "Détail span via research.evidence."
             ),
             input_schema={
                 "type": "object",
@@ -206,17 +214,38 @@ def build_phase6_tool_stack(
     registry.register(
         ToolDefinition(
             name="research.status",
-            version="0.6.0",
-            description="Inspect deep-research job status, checkpoints, and coverage.",
+            version="0.6.1",
+            description="Inspect deep-research job status (compact by default).",
             input_schema={
                 "type": "object",
                 "required": ["job_id"],
-                "properties": {"job_id": {"type": "string"}},
+                "properties": {
+                    "job_id": {"type": "string"},
+                    "compact": {"type": "boolean"},
+                },
             },
             effect_class=EffectClass.READ,
             idempotent=True,
         ),
         handler=_research_status,
+    )
+    registry.register(
+        ToolDefinition(
+            name="research.evidence",
+            version="0.6.1",
+            description="Fetch on-demand d’un span/source déjà récupéré.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "span_id": {"type": "string"},
+                    "source_id": {"type": "string"},
+                    "max_chars": {"type": "integer"},
+                },
+            },
+            effect_class=EffectClass.READ,
+            idempotent=True,
+        ),
+        handler=_research_evidence,
     )
     registry.register(
         ToolDefinition(

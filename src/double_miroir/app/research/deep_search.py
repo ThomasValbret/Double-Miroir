@@ -58,14 +58,69 @@ class DeepResearchResult:
             )
         return self.recovery
 
-    def as_dict(self) -> dict[str, Any]:
-        """Tool payload: automatic pertinence first; LLM sees residual only."""
+    def as_dict(self, *, compact: bool = True) -> dict[str, Any]:
+        """Tool payload.
+
+        compact=True (default): minimize tokens for the model — coverage sketch,
+        automatic fact ledger (clips), residual only, fetch hint. Fat crawl stays
+        in the evidence register / worker memory; pull spans via research.evidence.
+        compact=False: full debug dump (harness / persistence).
+        """
         bundle = self.build_recovery()
+        if compact:
+            cost = self.cost or {}
+            return {
+                "ok": True,
+                "untrusted": True,
+                "tool": "research.deep",
+                "context_mode": "compact",
+                "pertinence": "automatic",
+                "job_id": str(self.job_id),
+                "question": self.question,
+                "stop_reason": self.stop_reason.value,
+                "backend": self.backend,
+                "families_used": self.families_used,
+                "coverage": {
+                    "ratio": self.coverage.coverage_ratio(),
+                    "open_aspects": bundle.open_aspects,
+                    "covered_aspects": bundle.covered_aspects,
+                    "aspects": [
+                        {"key": a.key, "label": a.label, "required": a.required}
+                        for a in self.coverage.aspects
+                        if a.required
+                    ],
+                },
+                "fact_ledger": bundle.fact_ledger(),
+                "for_llm": bundle.llm_residual_payload(compact=True),
+                "fetch": {
+                    "tool": "research.evidence",
+                    "hint": "span_id ou source_id pour le texte d’un passage pertinent.",
+                },
+                "recovery_stats": {
+                    "resolved_count": len(bundle.resolved),
+                    "residual_count": len(bundle.residual),
+                    "relevant_count": len(bundle.relevant_sources()),
+                    "indexed_count": len(bundle.sources_index),
+                    "dropped_noise": max(
+                        0, len(bundle.sources_index) - len(bundle.relevant_sources())
+                    ),
+                },
+                "cost": {
+                    "queries_used": cost.get("queries_used"),
+                    "cost_usd_used": cost.get("cost_usd_used"),
+                    "steps_used": cost.get("steps_used"),
+                },
+                "checkpoints": self.checkpoints,
+                "evidence_ids": [str(i) for i in self.evidence_ids[:32]],
+            }
+
         recovery = bundle.as_dict()
         return {
             "ok": True,
             "untrusted": True,
             "tool": "research.deep",
+            "context_mode": "full",
+            "pertinence": "automatic",
             "job_id": str(self.job_id),
             "question": self.question,
             "stop_reason": self.stop_reason.value,
@@ -78,9 +133,7 @@ class DeepResearchResult:
             "contradictions": [c.model_dump(mode="json") for c in self.contradictions],
             "evidence_ids": [str(i) for i in self.evidence_ids],
             "families_used": self.families_used,
-            # Full crawl kept for harness/debug — not the primary LLM path.
             "sources": self.sources,
-            # Automatic pertinence split (lexical/aspect scoring, no model).
             "deterministic": recovery["deterministic"],
             "for_llm": recovery["llm_residual"],
             "relevant_sources": recovery["relevant_sources"],
@@ -88,7 +141,6 @@ class DeepResearchResult:
             "backend": self.backend,
             "cost": self.cost,
             "checkpoints": self.checkpoints,
-            "pertinence": "automatic",
         }
 
 
@@ -367,27 +419,100 @@ class DeepResearchService:
         else:
             self.workers.complete(
                 job.id,
-                result=result.as_dict(),
+                result=result.as_dict(compact=False),
                 working_memory=final_mem,
             )
         self._results[job.id] = result
         return result
 
-    def status(self, job_id: UUID) -> dict[str, Any]:
+    def status(self, job_id: UUID, *, compact: bool = True) -> dict[str, Any]:
         job = self.workers.get(job_id)
         result = self._results.get(job_id)
         payload: dict[str, Any] = {
             "ok": True,
             "untrusted": True,
             "tool": "research.status",
-            "job": job.model_dump(mode="json"),
-            "checkpoints": [
-                c.model_dump(mode="json") for c in self.workers.list_checkpoints(job_id)
-            ],
+            "context_mode": "compact" if compact else "full",
+            "job": {
+                "id": str(job.id),
+                "status": job.status.value if hasattr(job.status, "value") else str(job.status),
+                "kind": job.kind.value if hasattr(job.kind, "value") else str(job.kind),
+                "checkpoint_seq": job.checkpoint_seq,
+                "goal": job.goal,
+            },
+            "checkpoint_count": len(self.workers.list_checkpoints(job_id)),
         }
+        if not compact:
+            payload["job"] = job.model_dump(mode="json")
+            payload["checkpoints"] = [
+                c.model_dump(mode="json") for c in self.workers.list_checkpoints(job_id)
+            ]
         if result is not None:
-            payload["result"] = result.as_dict()
+            payload["result"] = result.as_dict(compact=compact)
         return payload
+
+    def evidence_payload(
+        self,
+        *,
+        span_id: UUID | None = None,
+        source_id: UUID | None = None,
+        max_chars: int = 2_000,
+    ) -> dict[str, Any]:
+        """On-demand span/source text — keeps deep research turns slim."""
+        if span_id is None and source_id is None:
+            return {
+                "ok": False,
+                "untrusted": True,
+                "tool": "research.evidence",
+                "error": "span_id or source_id required",
+            }
+        try:
+            if span_id is not None:
+                span = self.evidence.get_span(span_id)
+                source = self.evidence.get_source(span.source_id)
+                text = span.text or ""
+                truncated = len(text) > max_chars
+                return {
+                    "ok": True,
+                    "untrusted": True,
+                    "tool": "research.evidence",
+                    "span_id": str(span.id),
+                    "source_id": str(source.id),
+                    "uri": source.uri,
+                    "title": source.title,
+                    "locator": span.locator,
+                    "text": text[:max_chars],
+                    "truncated": truncated,
+                    "metadata": source.metadata,
+                }
+            source = self.evidence.get_source(source_id)  # type: ignore[arg-type]
+            spans = self.evidence.list_spans_for_source(source.id)
+            clips = []
+            for sp in spans[:8]:
+                clips.append(
+                    {
+                        "span_id": str(sp.id),
+                        "locator": sp.locator,
+                        "text": (sp.text or "")[: max(200, max_chars // 4)],
+                    }
+                )
+            return {
+                "ok": True,
+                "untrusted": True,
+                "tool": "research.evidence",
+                "source_id": str(source.id),
+                "uri": source.uri,
+                "title": source.title,
+                "spans": clips,
+                "metadata": source.metadata,
+            }
+        except Exception as exc:  # noqa: BLE001 — surface as tool error
+            return {
+                "ok": False,
+                "untrusted": True,
+                "tool": "research.evidence",
+                "error": str(exc),
+            }
 
     def get_result(self, job_id: UUID) -> DeepResearchResult | None:
         return self._results.get(job_id)

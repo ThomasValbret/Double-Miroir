@@ -135,23 +135,30 @@ def build_read_tool_stack(*, allow_sensitive: bool = False) -> ReadToolStack:
             families=list(families) if isinstance(families, list) else None,
             job_id=_uuid(payload.get("job_id")),
         )
-        return result.as_dict()
+        return result.as_dict(compact=True)
 
     def _research_status(payload: dict[str, Any]) -> dict[str, Any]:
         job_id = _uuid(payload.get("job_id"))
         if job_id is None:
             return {"ok": False, "untrusted": True, "error": "job_id required"}
-        return research.status(job_id)
+        compact = payload.get("compact", True) is not False
+        return research.status(job_id, compact=bool(compact))
+
+    def _research_evidence(payload: dict[str, Any]) -> dict[str, Any]:
+        return research.evidence_payload(
+            span_id=_uuid(payload.get("span_id")),
+            source_id=_uuid(payload.get("source_id")),
+            max_chars=int(payload.get("max_chars") or 2000),
+        )
 
     registry.register(
         ToolDefinition(
             name="research.deep",
-            version="0.9.0",
+            version="0.9.1",
             description=(
-                "Deep durable research without paid search APIs: public web "
-                "(DuckDuckGo HTML + Wikipedia + page fetch + crawl) + local corpus. "
-                "Pertinence scored automatically (lexical/aspect); for_llm contains "
-                "only relevant residual for the model. Citations stay span-linked."
+                "Deep research compact: crawl/search hors prompt, pertinence auto, "
+                "retour = coverage + fact_ledger (clips) + for_llm (résidu). "
+                "Pour le texte d’un span : research.evidence."
             ),
             input_schema={
                 "type": "object",
@@ -176,17 +183,41 @@ def build_read_tool_stack(*, allow_sensitive: bool = False) -> ReadToolStack:
     registry.register(
         ToolDefinition(
             name="research.status",
-            version="0.9.0",
-            description="Inspect deep-research job status, checkpoints, and coverage.",
+            version="0.9.1",
+            description="Statut job deep-research (compact par défaut).",
             input_schema={
                 "type": "object",
                 "required": ["job_id"],
-                "properties": {"job_id": {"type": "string"}},
+                "properties": {
+                    "job_id": {"type": "string"},
+                    "compact": {"type": "boolean"},
+                },
             },
             effect_class=EffectClass.READ,
             idempotent=True,
         ),
         handler=_research_status,
+    )
+    registry.register(
+        ToolDefinition(
+            name="research.evidence",
+            version="0.9.1",
+            description=(
+                "Fetch on-demand d’un span/source déjà récupéré (texte utile sans "
+                "renvoyer tout le crawl dans le contexte)."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "span_id": {"type": "string"},
+                    "source_id": {"type": "string"},
+                    "max_chars": {"type": "integer"},
+                },
+            },
+            effect_class=EffectClass.READ,
+            idempotent=True,
+        ),
+        handler=_research_evidence,
     )
 
     policy = ToolPolicy(registry, allow_sensitive=allow_sensitive)

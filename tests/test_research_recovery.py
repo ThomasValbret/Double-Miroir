@@ -16,6 +16,47 @@ from double_miroir.domain.entities import (
 from double_miroir.workers.base import DurableWorkerStore
 
 
+def test_compact_payload_much_smaller_than_full_dump():
+    question = "ReAct orchestrator coverage checkpoints"
+    sources = []
+    for i in range(20):
+        sources.append(
+            {
+                "uri": f"https://example.org/p{i}",
+                "title": f"Page {i} ReAct orchestrator" if i < 5 else f"Noise {i} baking",
+                "excerpt": (
+                    "The ReAct orchestrator advances checkpoints and coverage matrices. "
+                    + ("x" * 800)
+                )
+                if i < 5
+                else ("banana flour oven " * 100),
+                "source_id": str(uuid4()),
+                "span_id": str(uuid4()),
+                "provider": "web_crawl",
+                "stub": False,
+            }
+        )
+    from double_miroir.app.research.deep_search import DeepResearchResult
+    from double_miroir.domain.entities import StopReason
+
+    result = DeepResearchResult(
+        job_id=uuid4(),
+        question=question,
+        stop_reason=StopReason.COVERAGE_MET,
+        coverage=empty_matrix(question),
+        sources=sources,
+        backend="web_public",
+    )
+    import json
+
+    compact = json.dumps(result.as_dict(compact=True), ensure_ascii=False)
+    full = json.dumps(result.as_dict(compact=False), ensure_ascii=False)
+    assert "fact_ledger" in compact
+    assert "for_llm" in compact
+    assert len(compact) < len(full)
+    assert len(compact) < len(full) * 0.7
+
+
 def test_tokenize_and_overlap_are_deterministic():
     q = tokenize("ReAct orchestrator durable checkpoints")
     assert "react" in q or "orchestrator" in q
@@ -173,12 +214,24 @@ def test_deep_research_as_dict_exposes_automatic_pertinence():
                 max_queries=3, max_steps=5, min_coverage=0.2, max_cost_usd=0.2
             ),
         )
-        payload = result.as_dict()
+        payload = result.as_dict(compact=True)
         assert payload.get("pertinence") == "automatic"
+        assert payload.get("context_mode") == "compact"
         assert "for_llm" in payload
         assert payload["for_llm"]["mode"] == "relevant_residual_only"
-        assert "deterministic" in payload
-        assert "recovery_stats" in payload
+        assert "fact_ledger" in payload
+        assert "sources" not in payload
+        assert "cells" not in payload
+        full = result.as_dict(compact=False)
+        assert full.get("context_mode") == "full"
+        assert "sources" in full
         assert result.recovery is not None
+        # On-demand evidence fetch keeps turns slim.
+        if result.sources and result.sources[0].get("span_id"):
+            ev = research.evidence_payload(
+                span_id=__import__("uuid").UUID(result.sources[0]["span_id"])
+            )
+            assert ev.get("ok") is True
+            assert ev.get("text")
     finally:
         set_public_backend(None)

@@ -200,16 +200,55 @@ class RecoveryBundle:
                 )
         return out
 
-    def llm_residual_payload(self) -> dict[str, Any]:
+    def fact_ledger(self, *, excerpt_chars: int = 160, limit: int = 12) -> list[dict[str, Any]]:
+        """Compact ledger of auto-relevant facts — pointers + short clip."""
+        out: list[dict[str, Any]] = []
+        for fact in self.resolved[:limit]:
+            clip = fact.excerpt[:excerpt_chars]
+            if len(fact.excerpt) > excerpt_chars:
+                clip = clip.rstrip() + "…"
+            out.append(
+                {
+                    "uri": fact.uri,
+                    "title": fact.title,
+                    "score": round(fact.score, 4),
+                    "aspect_keys": fact.aspect_keys,
+                    "span_id": fact.span_id,
+                    "citation_id": fact.citation_id,
+                    "clip": clip,
+                    "stub": fact.stub,
+                }
+            )
+        return out
+
+    def llm_residual_payload(
+        self, *, compact: bool = True, passage_chars: int = 220, max_passages: int = 8
+    ) -> dict[str, Any]:
+        items: list[dict[str, Any]] = []
+        for item in self.residual:
+            row = item.as_dict()
+            if compact:
+                clipped = []
+                for p in row.get("passages") or []:
+                    p2 = dict(p)
+                    for key in ("excerpt", "claim"):
+                        if key in p2 and isinstance(p2[key], str) and len(p2[key]) > passage_chars:
+                            p2[key] = p2[key][:passage_chars].rstrip() + "…"
+                    clipped.append(p2)
+                    if len(clipped) >= max_passages:
+                        break
+                row["passages"] = clipped
+            items.append(row)
         return {
             "mode": "relevant_residual_only",
             "instruction": (
-                "Uniquement ce qui est pertinent et non déjà tranché hors modèle. "
-                "Ignorer le bruit du crawl. Synthèse / arbitrage / aspects ouverts ; "
-                "citer les spans fournis."
+                "Budget contexte serré : trancher uniquement ce résidu pertinent. "
+                "Les faits auto-scorés sont dans fact_ledger (clips). "
+                "Pour plus de texte : research.evidence(span_id=…). "
+                "Ne pas redemander le crawl brut."
             ),
             "open_aspects": self.open_aspects,
-            "items": [r.as_dict() for r in self.residual],
+            "items": items,
             "resolved_fact_refs": [
                 {
                     "uri": f.uri,
@@ -219,41 +258,29 @@ class RecoveryBundle:
                     "score": round(f.score, 4),
                     "aspect_keys": f.aspect_keys,
                 }
-                for f in self.resolved
-            ],
-            "sources_index": [
-                s
-                for s in self.sources_index
-                if s.get("uri")
-                and s["uri"].rstrip("/")
-                in {f.uri.rstrip("/") for f in self.resolved}
-                | {
-                    str(p.get("uri") or "").rstrip("/")
-                    for item in self.residual
-                    for p in item.passages
-                    if p.get("uri")
-                }
+                for f in self.resolved[:12]
             ],
         }
 
     def for_llm(self) -> dict[str, Any]:
-        """Primary payload for provider / ReAct — pertinence only."""
+        """Primary payload for provider / ReAct — pertinence only, compact."""
         return {
             "ok": True,
             "untrusted": True,
-            "for_llm": self.llm_residual_payload(),
+            "for_llm": self.llm_residual_payload(compact=True),
+            "fact_ledger": self.fact_ledger(),
             "deterministic_summary": {
                 "resolved_count": len(self.resolved),
                 "covered_aspects": self.covered_aspects,
-                "top_facts": [f.as_dict() for f in self.resolved[:8]],
             },
         }
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "deterministic": self.deterministic_payload(),
-            "llm_residual": self.llm_residual_payload(),
+            "llm_residual": self.llm_residual_payload(compact=False),
             "relevant_sources": self.relevant_sources(),
+            "fact_ledger": self.fact_ledger(),
             "stats": {
                 "resolved_count": len(self.resolved),
                 "residual_count": len(self.residual),

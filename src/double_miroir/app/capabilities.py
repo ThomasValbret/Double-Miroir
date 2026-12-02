@@ -131,10 +131,9 @@ def capability_catalog() -> list[dict[str, Any]]:
                     "Recherche désactivée (DM_RESEARCH_OFFLINE=1)."
                     if offline
                     else (
-                        "Backend public sans clé payante : DuckDuckGo HTML + Wikipédia + "
-                        "fetch + crawl borné (DM_CRAWL_*). Pertinence automatique "
-                        "(overlap/aspects) ; le LLM ne reçoit que le résidu pertinent. "
-                        "Citations liées aux SourceSpan. "
+                        "Backend public : DDG/Wiki/fetch/crawl. Pertinence auto. "
+                        "Contexte compact (fact_ledger + for_llm) ; détail via "
+                        "research.evidence. Citations SourceSpan. "
                         + (
                             "Clés Tavily/Brave optionnelles non requises."
                             if not paid_web

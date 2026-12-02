@@ -101,6 +101,7 @@ def test_research_deep_registered_on_chat_tool_stack():
     names = {d.name for d in stack.registry.list()}
     assert "research.deep" in names
     assert "research.status" in names
+    assert "research.evidence" in names
     set_public_backend(
         PublicWebBackend(fetch_fn=_mock_fetch, allow_network=False, stub_fallback=False)
     )
@@ -120,7 +121,10 @@ def test_research_deep_registered_on_chat_tool_stack():
         assert data.get("ok") is True
         assert data.get("tool") == "research.deep"
         assert data.get("backend") == "web_public"
-        assert data.get("sources")
+        assert data.get("context_mode") == "compact"
+        assert data.get("for_llm")
+        assert "fact_ledger" in data
+        assert "sources" not in data  # fat crawl kept out of model path
     finally:
         set_public_backend(None)
 
