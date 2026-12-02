@@ -526,7 +526,23 @@ class ConversationService:
                 ]
                 self._stream_buffers[run_id] = "".join(parts)
             else:
-                yield from self._synthesize_stream(run_id, package, provider)
+                try:
+                    yield from self._synthesize_stream(run_id, package, provider)
+                except Exception as exc:  # noqa: BLE001 — provider/network fault
+                    self.orchestrator.journal.append(
+                        run_id,
+                        "run.provider_error",
+                        state=RunState.SYNTHESIZE,
+                        payload={"error": type(exc).__name__, "detail": str(exc)[:500]},
+                    )
+                    run = self.orchestrator.get(run_id)
+                    if run.state not in TERMINAL_STATES:
+                        self.orchestrator.advance(
+                            run_id, RunState.FAILED, reason=f"provider_error:{type(exc).__name__}"
+                        )
+                        yield self._latest_transition_event(run_id, RunState.FAILED)
+                    self._finalize_assistant_message(run_id)
+                    return
                 if self.orchestrator.get(run_id).cancel_requested:
                     yield from self._cancel_now(run_id)
                     return
@@ -937,6 +953,7 @@ class ConversationService:
             if not chunk.text:
                 continue
             parts.append(chunk.text)
+            self._stream_buffers[run_id] = "".join(parts)
             yield self.orchestrator.journal.append(
                 run_id,
                 "message.token",
@@ -985,6 +1002,7 @@ class ConversationService:
                 if not chunk.text:
                     continue
                 parts.append(chunk.text)
+                self._stream_buffers[run_id] = "".join(parts)
                 yield self.orchestrator.journal.append(
                     run_id,
                     "message.token",

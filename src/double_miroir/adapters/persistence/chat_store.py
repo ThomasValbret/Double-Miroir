@@ -500,15 +500,16 @@ class PostgresChatStore:
         )
 
     def next_event_seq(self, run_id: UUID) -> int:
-        # Atomic allocate under row lock on runs.
-        with self.pg._conn.cursor() as cur:
-            cur.execute("SELECT id FROM runs WHERE id = %s FOR UPDATE", (str(run_id),))
-            cur.execute(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = %s",
-                (str(run_id),),
-            )
-            seq = int(cur.fetchone()[0])
-        self.pg._conn.commit()
+        # Atomic allocate under row lock on runs (and the process PG lock).
+        with self.pg._lock:
+            with self.pg._conn.cursor() as cur:
+                cur.execute("SELECT id FROM runs WHERE id = %s FOR UPDATE", (str(run_id),))
+                cur.execute(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = %s",
+                    (str(run_id),),
+                )
+                seq = int(cur.fetchone()[0])
+            self.pg._conn.commit()
         return seq
 
     def append_event(self, event: RunEvent) -> RunEvent:
@@ -521,22 +522,23 @@ class PostgresChatStore:
     def try_acquire_lease(self, run_id: UUID, owner: str, *, ttl_seconds: int = 120) -> bool:
         until = _utcnow().timestamp() + ttl_seconds
         until_dt = datetime.fromtimestamp(until, tz=timezone.utc)
-        with self.pg._conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO run_leases (run_id, owner, until_ts, updated_at)
-                VALUES (%s, %s, %s, now())
-                ON CONFLICT (run_id) DO UPDATE SET
-                  owner = EXCLUDED.owner,
-                  until_ts = EXCLUDED.until_ts,
-                  updated_at = now()
-                WHERE run_leases.until_ts < now() OR run_leases.owner = EXCLUDED.owner
-                RETURNING owner
-                """,
-                (str(run_id), owner, until_dt),
-            )
-            row = cur.fetchone()
-        self.pg._conn.commit()
+        with self.pg._lock:
+            with self.pg._conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO run_leases (run_id, owner, until_ts, updated_at)
+                    VALUES (%s, %s, %s, now())
+                    ON CONFLICT (run_id) DO UPDATE SET
+                      owner = EXCLUDED.owner,
+                      until_ts = EXCLUDED.until_ts,
+                      updated_at = now()
+                    WHERE run_leases.until_ts < now() OR run_leases.owner = EXCLUDED.owner
+                    RETURNING owner
+                    """,
+                    (str(run_id), owner, until_dt),
+                )
+                row = cur.fetchone()
+            self.pg._conn.commit()
         return bool(row) and str(row[0]) == owner
 
     def release_lease(self, run_id: UUID, owner: str) -> None:

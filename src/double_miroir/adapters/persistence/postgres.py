@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -15,7 +16,11 @@ MIGRATIONS_DIR = Path(__file__).resolve().parents[4] / "db" / "migrations"
 
 
 class Postgres:
-    """Thin psycopg wrapper. Optional when DATABASE_URL is unset."""
+    """Thin psycopg wrapper. Optional when DATABASE_URL is unset.
+
+    One lock serializes access: the run executor and SSE readers may share the
+    process-level store without corrupting the underlying connection.
+    """
 
     def __init__(self, dsn: str | None = None) -> None:
         self.dsn = dsn or os.environ.get("DATABASE_URL")
@@ -25,21 +30,25 @@ class Postgres:
 
         self._psycopg = psycopg
         self._conn = psycopg.connect(self.dsn, autocommit=False)
+        self._lock = threading.RLock()
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def execute(self, sql: str, params: tuple[Any, ...] | None = None) -> None:
-        with self._conn.cursor() as cur:
-            cur.execute(sql, params)
-        self._conn.commit()
+        with self._lock:
+            with self._conn.cursor() as cur:
+                cur.execute(sql, params)
+            self._conn.commit()
 
     def fetchall(self, sql: str, params: tuple[Any, ...] | None = None) -> list[tuple]:
-        with self._conn.cursor() as cur:
-            cur.execute(sql, params)
-            rows = cur.fetchall()
-        self._conn.commit()
-        return rows
+        with self._lock:
+            with self._conn.cursor() as cur:
+                cur.execute(sql, params)
+                rows = cur.fetchall()
+            self._conn.commit()
+            return rows
 
     def upsert_run(self, run: Run) -> None:
         self.execute(

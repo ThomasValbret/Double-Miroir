@@ -140,9 +140,9 @@
 
     if (!forceNew) {
       const listed = await api("/conversations");
-      const existing = (listed.conversations || []).find(
-        (c) => c.project_id === state.projectId
-      );
+      const existing = (listed.conversations || [])
+        .filter((c) => c.project_id === state.projectId)
+        .sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))[0];
       if (existing) {
         state.conversationId = existing.id;
         const msgs = await api(`/conversations/${state.conversationId}/messages`);

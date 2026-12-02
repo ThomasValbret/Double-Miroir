@@ -20,6 +20,26 @@ from double_miroir.domain.entities import (
 from double_miroir.domain.errors import IsolationError, NotFoundError
 
 
+def _stable_thread_order(messages: list[Message]) -> list[Message]:
+    """Order by each run's user-message time so late assistants stay with their turn."""
+    by_id = {m.id: m for m in messages}
+    run_user_time: dict[UUID, object] = {}
+    for msg in messages:
+        if msg.role is MessageRole.USER and msg.run_id is not None:
+            run_user_time[msg.run_id] = msg.created_at
+
+    def sort_key(msg: Message) -> tuple:
+        if msg.run_id and msg.run_id in run_user_time:
+            anchor = run_user_time[msg.run_id]
+        else:
+            anchor = msg.created_at
+        role_rank = 0 if msg.role is MessageRole.USER else 1
+        return (anchor, role_rank, msg.created_at, str(msg.id))
+
+    del by_id
+    return sorted(messages, key=sort_key)
+
+
 class WorkspaceStore:
     """Process-local isolated store for accounts, profiles, projects, messages."""
 
@@ -215,7 +235,7 @@ class WorkspaceStore:
         self.get_conversation(conversation_id, actor=actor)
         if self.chat_store is not None:
             self._messages[conversation_id] = self.chat_store.list_messages(conversation_id)
-        return list(self._messages.get(conversation_id, []))
+        return _stable_thread_order(list(self._messages.get(conversation_id, [])))
 
     def update_message(
         self,
