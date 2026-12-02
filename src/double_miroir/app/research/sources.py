@@ -1,4 +1,9 @@
-"""Diversified research sources — corpus + web/connector stubs (no live providers)."""
+"""Diversified research sources — corpus + web/connector stubs (no live providers).
+
+Live deep research requires a real web-search backend (Tavily / Brave / Serper /
+Bing). None is wired by default: synthetic corpora stay reserved for demos and
+harness tests. See `app.capabilities` (`research.deep` → unavailable).
+"""
 
 from __future__ import annotations
 

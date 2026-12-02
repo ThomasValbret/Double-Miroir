@@ -357,13 +357,101 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         conversation_id = UUID(request.path_params["conversation_id"])
         try:
             sess = _require_session(request, svc)
-            messages = svc.list_messages(conversation_id, actor=sess.profile_id)
+            include_hidden = request.query_params.get("include_hidden") == "1"
+            messages = svc.list_messages(
+                conversation_id,
+                actor=sess.profile_id,
+                include_hidden=include_hidden,
+            )
         except (ValueError, DomainError) as exc:
             status = 403 if isinstance(exc, IsolationError) else 400
             if isinstance(exc, NotFoundError):
                 status = 404
             return _json_error(exc, status)
         return JSONResponse({"messages": [m.model_dump(mode="json") for m in messages]})
+
+    async def edit_message(request: Request) -> Response:
+        conversation_id = UUID(request.path_params["conversation_id"])
+        message_id = UUID(request.path_params["message_id"])
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            run, user_msg = svc.edit_and_resend(
+                conversation_id=conversation_id,
+                actor=sess.profile_id,
+                message_id=message_id,
+                content=str(body["content"]),
+                provider=body.get("provider", "mock-alpha"),
+                start_executor=True,
+            )
+        except (KeyError, ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            if isinstance(exc, NotFoundError):
+                status = 404
+            return _json_error(exc, status)
+        return JSONResponse(
+            {
+                "run": run.model_dump(mode="json"),
+                "user_message": user_msg.model_dump(mode="json"),
+                "stream_url": f"/runs/{run.id}/events",
+                "lineage_kind": "edit",
+            },
+            status_code=201,
+        )
+
+    async def regenerate_message(request: Request) -> Response:
+        conversation_id = UUID(request.path_params["conversation_id"])
+        message_id = UUID(request.path_params["message_id"])
+        try:
+            sess = _require_session(request, svc)
+            body: dict[str, Any] = {}
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+            run, user_msg = svc.regenerate(
+                conversation_id=conversation_id,
+                actor=sess.profile_id,
+                assistant_message_id=message_id,
+                provider=body.get("provider"),
+                start_executor=True,
+            )
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            if isinstance(exc, NotFoundError):
+                status = 404
+            return _json_error(exc, status)
+        return JSONResponse(
+            {
+                "run": run.model_dump(mode="json"),
+                "user_message": user_msg.model_dump(mode="json"),
+                "stream_url": f"/runs/{run.id}/events",
+                "lineage_kind": "regenerate",
+            },
+            status_code=201,
+        )
+
+    async def run_citations(request: Request) -> Response:
+        run_id = UUID(request.path_params["run_id"])
+        try:
+            sess = _require_session(request, svc)
+            refs = svc.citations_for_run(run_id, actor=sess.profile_id)
+            md = ""
+            if getattr(svc.tools, "evidence", None) is not None:
+                md = svc.tools.evidence.render_markdown_citations(run_id=run_id)
+        except DomainError as exc:
+            status = 403 if isinstance(exc, IsolationError) else 404
+            return _json_error(exc, status)
+        return JSONResponse({"run_id": str(run_id), "citations": refs, "markdown": md})
+
+    async def list_capabilities(request: Request) -> Response:
+        from double_miroir.app.capabilities import capabilities_snapshot
+
+        try:
+            _require_session(request, svc)
+        except DomainError as exc:
+            return _json_error(exc, 401)
+        return JSONResponse(capabilities_snapshot())
 
     async def get_run(request: Request) -> Response:
         run_id = UUID(request.path_params["run_id"])
@@ -983,10 +1071,22 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             list_messages,
             methods=["GET"],
         ),
+        Route(
+            "/conversations/{conversation_id}/messages/{message_id}/edit",
+            edit_message,
+            methods=["POST"],
+        ),
+        Route(
+            "/conversations/{conversation_id}/messages/{message_id}/regenerate",
+            regenerate_message,
+            methods=["POST"],
+        ),
         Route("/runs/{run_id}", get_run),
         Route("/runs/{run_id}/events", stream_events),
         Route("/runs/{run_id}/cancel", cancel_run, methods=["POST"]),
         Route("/runs/{run_id}/resume", resume_run, methods=["POST"]),
+        Route("/runs/{run_id}/citations", run_citations, methods=["GET"]),
+        Route("/capabilities", list_capabilities, methods=["GET"]),
         Route("/attachments", upload_attachment, methods=["POST"]),
         Route("/attachments", list_attachments, methods=["GET"]),
         Route("/attachments/{attachment_id}/download", download_attachment),

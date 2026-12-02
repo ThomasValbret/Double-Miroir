@@ -1304,14 +1304,173 @@ class ConversationService:
     def get_run(self, run_id: UUID) -> Run:
         return self.orchestrator.get(run_id)
 
-    def list_messages(self, conversation_id: UUID, *, actor: UUID) -> list[Message]:
-        return self.workspace.list_messages(conversation_id, actor=actor)
+    def list_messages(
+        self,
+        conversation_id: UUID,
+        *,
+        actor: UUID,
+        include_hidden: bool = False,
+    ) -> list[Message]:
+        return self.workspace.list_messages(
+            conversation_id, actor=actor, include_hidden=include_hidden
+        )
 
     def search_threads(
         self, *, actor: UUID, query: str, limit: int = 20
     ) -> list[dict[str, Any]]:
         """Recherche lexicale autonome sur les fils accessibles à l'acteur."""
         return self.workspace.search_threads(actor=actor, query=query, limit=limit)
+
+    def edit_and_resend(
+        self,
+        *,
+        conversation_id: UUID,
+        actor: UUID,
+        message_id: UUID,
+        content: str,
+        provider: str = "mock-alpha",
+        start_executor: bool = True,
+    ) -> tuple[Run, Message]:
+        """Edit a user message: hide it and later turns, resend with lineage."""
+        msgs = self.workspace.list_messages(
+            conversation_id, actor=actor, include_hidden=True
+        )
+        target = next((m for m in msgs if m.id == message_id), None)
+        if target is None:
+            raise NotFoundError(f"Unknown message {message_id}")
+        if target.role is not MessageRole.USER:
+            raise DomainError("only user messages can be edited")
+        if target.hidden:
+            raise DomainError("cannot edit a hidden lineage message")
+        parent_run = target.run_id
+        self.workspace.hide_from(
+            conversation_id, actor=actor, after_message_id=message_id, include_anchor=True
+        )
+        run, user_msg = self.send_message(
+            conversation_id=conversation_id,
+            actor=actor,
+            content=content,
+            provider=provider,
+            parent_run_id=parent_run,
+            start_executor=start_executor,
+        )
+        # Stamp lineage on the new user message.
+        user_msg = self.workspace.update_message(
+            conversation_id,
+            user_msg.id,
+            actor=actor,
+            parent_message_id=message_id,
+            supersedes_message_id=message_id,
+            lineage_kind="edit",
+        )
+        self.orchestrator.journal.append(
+            run.id,
+            "message.edited",
+            payload={
+                "from_message_id": str(message_id),
+                "to_message_id": str(user_msg.id),
+                "parent_run_id": str(parent_run) if parent_run else None,
+            },
+        )
+        return run, user_msg
+
+    def regenerate(
+        self,
+        *,
+        conversation_id: UUID,
+        actor: UUID,
+        assistant_message_id: UUID,
+        provider: str | None = None,
+        start_executor: bool = True,
+    ) -> tuple[Run, Message]:
+        """Regenerate an assistant turn: hide it, reuse the user message, parent_run link."""
+        msgs = self.workspace.list_messages(
+            conversation_id, actor=actor, include_hidden=True
+        )
+        assistant = next((m for m in msgs if m.id == assistant_message_id), None)
+        if assistant is None:
+            raise NotFoundError(f"Unknown message {assistant_message_id}")
+        if assistant.role is not MessageRole.ASSISTANT:
+            raise DomainError("regenerate requires an assistant message")
+        if assistant.hidden:
+            raise DomainError("cannot regenerate a hidden lineage message")
+        if assistant.run_id is None:
+            raise DomainError("assistant message has no run_id")
+        old_run = self.orchestrator.get(assistant.run_id)
+        user_msg = None
+        if old_run.user_message_id:
+            user_msg = next((m for m in msgs if m.id == old_run.user_message_id), None)
+        if user_msg is None:
+            # Fallback: previous user message before this assistant.
+            ordered = [m for m in msgs if not m.hidden or m.id == assistant.id]
+            idx = next(i for i, m in enumerate(ordered) if m.id == assistant.id)
+            for prev in reversed(ordered[:idx]):
+                if prev.role is MessageRole.USER:
+                    user_msg = prev
+                    break
+        if user_msg is None:
+            raise DomainError("no user message found for regeneration")
+
+        self.workspace.update_message(
+            conversation_id, assistant.id, actor=actor, hidden=True
+        )
+        # Hide any messages after the assistant as well (branch cut).
+        self.workspace.hide_from(
+            conversation_id,
+            actor=actor,
+            after_message_id=assistant.id,
+            include_anchor=False,
+        )
+
+        use_provider = provider or old_run.provider or "mock-alpha"
+        run, _dup_user = self.send_message(
+            conversation_id=conversation_id,
+            actor=actor,
+            content=user_msg.content,
+            provider=use_provider,
+            parent_run_id=old_run.id,
+            start_executor=False,
+        )
+        # The send_message created a duplicate user bubble — hide it and point
+        # the new run at the original user message for transcript continuity.
+        self.workspace.update_message(
+            conversation_id,
+            _dup_user.id,
+            actor=actor,
+            hidden=True,
+            lineage_kind="regenerate",
+            parent_message_id=user_msg.id,
+            supersedes_message_id=assistant.id,
+        )
+        run = run.model_copy(
+            update={
+                "user_message_id": user_msg.id,
+                "goal": user_msg.content,
+            }
+        )
+        run = self.orchestrator.update_run(run)
+        working = self.orchestrator.working_memory(run.id)
+        working["parent_run_id"] = str(old_run.id)
+        working["regenerate_of"] = str(assistant.id)
+        working["lineage_kind"] = "regenerate"
+        self.orchestrator.journal.append(
+            run.id,
+            "message.regenerated",
+            payload={
+                "from_assistant_id": str(assistant.id),
+                "user_message_id": str(user_msg.id),
+                "parent_run_id": str(old_run.id),
+            },
+        )
+        if start_executor:
+            self.ensure_executor(run.id)
+        return run, user_msg
+
+    def citations_for_run(self, run_id: UUID, *, actor: UUID) -> list[dict[str, Any]]:
+        run = self.orchestrator.get(run_id)
+        if run.profile_id != actor:
+            raise IsolationError("Cross-profile run citations denied")
+        return self._collect_citation_refs(run_id)
 
     def postprocess_for(self, run_id: UUID) -> dict[str, Any]:
         return dict(self._postprocess.get(run_id) or {})
@@ -1364,6 +1523,22 @@ class ConversationService:
                 state=run.state,
                 payload={"chars": len(rewritten), "reason": run.state.value},
             )
+        citation_refs = self._collect_citation_refs(run_id)
+        working = self.orchestrator.working_memory(run_id)
+        lineage_kind = str(working.get("lineage_kind") or "")
+        parent_message_id = None
+        supersedes_message_id = None
+        if working.get("regenerate_of"):
+            try:
+                supersedes_message_id = UUID(str(working["regenerate_of"]))
+            except ValueError:
+                supersedes_message_id = None
+            lineage_kind = lineage_kind or "regenerate"
+            parent_message_id = run.user_message_id
+        # Append footnote markers when citations exist and body has none.
+        if citation_refs and rewritten and "[^" not in rewritten:
+            marks = " ".join(f"[^{i}]" for i in range(1, len(citation_refs) + 1))
+            rewritten = rewritten.rstrip() + "\n\n" + marks
         try:
             msg = self.workspace.append_message(
                 conversation_id=run.conversation_id,
@@ -1374,6 +1549,10 @@ class ConversationService:
                 run_id=run.id,
                 run_event_seq=self.orchestrator.journal.last_seq(run.id),
                 artifact_refs=refs,
+                citation_refs=citation_refs,
+                parent_message_id=parent_message_id,
+                supersedes_message_id=supersedes_message_id,
+                lineage_kind=lineage_kind,
             )
         except NotFoundError:
             return None
@@ -1388,6 +1567,8 @@ class ConversationService:
                 "chars": len(rewritten),
                 "partial": partial,
                 "artifact_ids": [str(r.artifact_id) for r in refs],
+                "citation_count": len(citation_refs),
+                "lineage_kind": lineage_kind,
             },
         )
         if refs:
@@ -1439,7 +1620,51 @@ class ConversationService:
             },
         )
 
+    def _collect_citation_refs(self, run_id: UUID) -> list[dict[str, Any]]:
+        """Build navigable citation refs from the shared evidence register."""
+        evidence = getattr(self.tools, "evidence", None)
+        if evidence is None:
+            return []
+        refs: list[dict[str, Any]] = []
+        seen_spans: set[UUID] = set()
+        for entry in evidence.list_entries(run_id=run_id):
+            if entry.span_id in seen_spans:
+                continue
+            try:
+                source = evidence.get_source(entry.source_id)
+                span = evidence.get_span(entry.span_id)
+            except Exception:
+                continue
+            claim = ""
+            citation_id = None
+            if entry.citation_id is not None:
+                try:
+                    citation = evidence.get_citation(entry.citation_id)
+                    claim = citation.claim or ""
+                    citation_id = str(citation.id)
+                except Exception:
+                    pass
+            seen_spans.add(entry.span_id)
+            refs.append(
+                {
+                    "index": len(refs) + 1,
+                    "citation_id": citation_id,
+                    "source_id": str(source.id),
+                    "span_id": str(span.id),
+                    "title": source.title or source.uri,
+                    "uri": source.uri,
+                    "locator": span.locator or str(span.id),
+                    "claim": claim,
+                    "excerpt": (span.text or "")[:240],
+                    "tool_name": entry.tool_name,
+                    "untrusted": True,
+                }
+            )
+        return refs
+
     def snapshot(self) -> dict[str, Any]:
+        from double_miroir.app.capabilities import capabilities_snapshot
+
         return {
             "providers": [p.provider for p in self.gateway.list_packs()],
             "runs": len(getattr(self.orchestrator, "_runs")),
@@ -1448,4 +1673,5 @@ class ConversationService:
                 "max_tool_iterations": self.inference.max_tool_iterations,
                 "aux_provider": self.inference.aux_provider,
             },
+            "capabilities": capabilities_snapshot(),
         }

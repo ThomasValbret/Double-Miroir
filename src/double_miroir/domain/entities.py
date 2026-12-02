@@ -79,6 +79,13 @@ class Message(BaseModel):
     run_event_seq: int | None = None
     # Code/canvas live in Artifact/ArtifactVersion — messages only hold refs.
     artifact_refs: list[ArtifactRef] = Field(default_factory=list)
+    # Transcript lineage: edit / regenerate keep prior turns as hidden ancestors.
+    parent_message_id: UUID | None = None
+    supersedes_message_id: UUID | None = None
+    lineage_kind: str = ""  # "", "edit", "regenerate"
+    hidden: bool = False
+    # Structured citations (navigable) — claim + locator + source ids.
+    citation_refs: list[dict[str, Any]] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=_utcnow)
 
 

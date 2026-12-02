@@ -96,9 +96,47 @@ nav button { background: transparent; border: 1px solid var(--line); }
   margin-bottom: 0.8rem;
   background: rgba(0,0,0,0.2);
 }
-.msg { margin: 0.6rem 0; white-space: pre-wrap; }
+.msg { margin: 0.75rem 0; }
 .msg.user { color: var(--accent); }
 .msg.assistant { color: var(--ink); }
+.msg-body { white-space: normal; line-height: 1.5; }
+.msg-body pre {
+  margin: 0.55rem 0;
+  padding: 0.75rem 0.85rem;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: rgba(0,0,0,0.35);
+  overflow-x: auto;
+  white-space: pre;
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 0.86rem;
+}
+.msg-body code {
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 0.9em;
+  background: rgba(0,0,0,0.28);
+  padding: 0.08rem 0.28rem;
+  border-radius: 4px;
+}
+.msg-body pre code { background: transparent; padding: 0; }
+.msg-body h1, .msg-body h2, .msg-body h3 {
+  font-family: var(--font-display);
+  font-weight: 500;
+  margin: 0.7rem 0 0.35rem;
+}
+.msg-body ul, .msg-body ol { margin: 0.4rem 0 0.4rem 1.2rem; }
+.msg-body p { margin: 0.35rem 0; }
+.msg-body a.cite-ref {
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 600;
+  margin: 0 0.1rem;
+  cursor: pointer;
+}
+.msg-body a.cite-ref:hover { text-decoration: underline; }
+.msg-actions { display: flex; gap: 0.35rem; flex-wrap: wrap; margin-top: 0.35rem; }
+.msg-actions button { font-size: 0.8rem; padding: 0.3rem 0.55rem; }
+.msg-meta { color: var(--muted); font-size: 0.78rem; margin-top: 0.2rem; }
 .msg .artifact-chip {
   display: inline-block;
   margin: 0.35rem 0.35rem 0 0;
@@ -110,6 +148,35 @@ nav button { background: transparent; border: 1px solid var(--line); }
   cursor: pointer;
   font-size: 0.85rem;
 }
+.citation-panel {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 0.75rem 0.9rem;
+  margin-bottom: 0.75rem;
+  background: rgba(196, 163, 90, 0.08);
+}
+.citation-body { color: var(--ink); font-size: 0.92rem; margin-top: 0.45rem; }
+.citation-body .excerpt {
+  margin-top: 0.45rem;
+  padding: 0.55rem 0.7rem;
+  border-left: 3px solid var(--accent);
+  background: rgba(0,0,0,0.22);
+  white-space: pre-wrap;
+  font-size: 0.88rem;
+}
+.cap-pill {
+  display: inline-block;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  margin-right: 0.25rem;
+  border: 1px solid var(--line);
+}
+.cap-pill.qualified { background: rgba(61, 143, 110, 0.25); color: #b7e0cb; }
+.cap-pill.harness { background: rgba(196, 163, 90, 0.22); color: #edd9a3; }
+.cap-pill.experimental { background: rgba(120, 140, 200, 0.22); color: #c5d0f0; }
+.cap-pill.unavailable { background: rgba(212, 101, 101, 0.18); color: #e8a0a0; }
+.card .cap-pill { margin-top: 0.35rem; }
 .canvas-rail {
   border: 1px solid var(--line);
   border-radius: 12px;

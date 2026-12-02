@@ -102,6 +102,7 @@
     await refreshProviders();
     await refreshLibrary();
     await refreshArtifacts();
+    await refreshCapabilities();
     await loadPrompts();
   }
 
@@ -163,21 +164,157 @@
     setChatStatus(`Nouveau fil ${state.conversationId.slice(0, 8)}`);
   }
 
+  function renderMarkdown(src) {
+    const raw = String(src || "");
+    const fences = [];
+    let text = raw.replace(/```([^\n`]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+      const i = fences.length;
+      fences.push({ lang: String(lang || "").trim(), code: String(code || "").replace(/\n$/, "") });
+      return `\u0000FENCE${i}\u0000`;
+    });
+    text = escapeHtml(text);
+    text = text.replace(/^### (.+)$/gm, "<h3>$1</h3>");
+    text = text.replace(/^## (.+)$/gm, "<h2>$1</h2>");
+    text = text.replace(/^# (.+)$/gm, "<h1>$1</h1>");
+    text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    text = text.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+    text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    text = text.replace(
+      /\[(\d+)\]|\(\^(\d+)\)|\[\^(\d+)\]/g,
+      (m, a, b, c) => {
+        const n = a || b || c;
+        return `<a href="#cite-${n}" class="cite-ref" data-cite="${n}">[${n}]</a>`;
+      }
+    );
+    text = text.replace(/(^|\n)- (.+)/g, "$1<li>$2</li>");
+    text = text.replace(/(?:<li>.*<\/li>\n?)+/g, (block) => `<ul>${block}</ul>`);
+    text = text.replace(/\n{2,}/g, "</p><p>");
+    text = `<p>${text}</p>`;
+    text = text.replace(/<p><\/p>/g, "");
+    text = text.replace(/\u0000FENCE(\d+)\u0000/g, (_, i) => {
+      const f = fences[Number(i)] || { lang: "", code: "" };
+      const lang = f.lang ? ` data-lang="${escapeHtml(f.lang)}"` : "";
+      return `</p><pre${lang}><code>${escapeHtml(f.code)}</code></pre><p>`;
+    });
+    return text;
+  }
+
+  function showCitation(ref) {
+    const panel = $("#citation-panel");
+    const body = $("#citation-body");
+    if (!panel || !body || !ref) return;
+    panel.hidden = false;
+    body.innerHTML = `
+      <div><strong>${escapeHtml(ref.title || "Source")}</strong></div>
+      <div class="hint">${escapeHtml(ref.uri || "")} · ${escapeHtml(ref.locator || "")}</div>
+      ${ref.claim ? `<div>Affirmation : ${escapeHtml(ref.claim)}</div>` : ""}
+      <div class="excerpt">${escapeHtml(ref.excerpt || "")}</div>
+      <div class="hint">non fiable · ${escapeHtml(ref.tool_name || "tool")}</div>
+    `;
+  }
+
+  function bindCitationClicks(root, citations) {
+    root.querySelectorAll("a.cite-ref").forEach((a) => {
+      a.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        const n = Number(a.getAttribute("data-cite") || "0");
+        const ref = (citations || []).find((c) => Number(c.index) === n) || (citations || [])[n - 1];
+        if (ref) showCitation(ref);
+      });
+    });
+  }
+
   function renderThread(messages) {
     const log = $("#chat-log");
     log.innerHTML = "";
     for (const m of messages) {
-      const el = document.createElement("div");
-      el.className = `msg ${m.role}`;
-      if (m.role === "assistant") {
-        renderAssistantContent(el, m.content, m.artifact_refs || []);
-      } else {
-        el.textContent = m.content || "";
-      }
-      if (m.run_id) el.dataset.runId = m.run_id;
-      log.appendChild(el);
+      log.appendChild(buildMessageEl(m));
     }
     log.scrollTop = log.scrollHeight;
+  }
+
+  function buildMessageEl(m) {
+    const el = document.createElement("div");
+    el.className = `msg ${m.role}`;
+    el.dataset.messageId = m.id || "";
+    if (m.run_id) el.dataset.runId = m.run_id;
+    if (m.role === "assistant") {
+      renderAssistantContent(el, m.content, m.artifact_refs || [], m.citation_refs || [], m);
+    } else {
+      renderUserContent(el, m);
+    }
+    return el;
+  }
+
+  function renderUserContent(el, m) {
+    el.innerHTML = "";
+    const body = document.createElement("div");
+    body.className = "msg-body";
+    body.textContent = m.content || "";
+    el.appendChild(body);
+    if (m.lineage_kind) {
+      const meta = document.createElement("div");
+      meta.className = "msg-meta";
+      meta.textContent = m.lineage_kind === "edit" ? "édition (filiation)" : m.lineage_kind;
+      el.appendChild(meta);
+    }
+    const actions = document.createElement("div");
+    actions.className = "msg-actions";
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "ghost";
+    editBtn.textContent = "Éditer";
+    editBtn.addEventListener("click", () => beginEditMessage(m, el));
+    actions.appendChild(editBtn);
+    el.appendChild(actions);
+  }
+
+  function beginEditMessage(m, el) {
+    const body = el.querySelector(".msg-body");
+    if (!body) return;
+    const ta = document.createElement("textarea");
+    ta.rows = 3;
+    ta.value = m.content || "";
+    ta.style.width = "100%";
+    body.replaceWith(ta);
+    const actions = el.querySelector(".msg-actions");
+    if (actions) actions.remove();
+    const row = document.createElement("div");
+    row.className = "msg-actions";
+    const save = document.createElement("button");
+    save.type = "button";
+    save.textContent = "Renvoyer";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "ghost";
+    cancel.textContent = "Annuler";
+    cancel.addEventListener("click", async () => {
+      const msgs = await api(`/conversations/${state.conversationId}/messages`);
+      renderThread(msgs.messages || []);
+    });
+    save.addEventListener("click", async () => {
+      const content = ta.value.trim();
+      if (!content) return;
+      setChatError("");
+      try {
+        const posted = await api(
+          `/conversations/${state.conversationId}/messages/${m.id}/edit`,
+          {
+            method: "POST",
+            json: {
+              content,
+              provider: $("#chat-provider").value || state.lastProvider || "mock-alpha",
+            },
+          }
+        );
+        await followRunStream(posted, { skipOptimisticUser: false, edited: true });
+      } catch (ex) {
+        setChatError(String(ex.message || ex));
+      }
+    });
+    row.appendChild(save);
+    row.appendChild(cancel);
+    el.appendChild(row);
   }
 
   async function refreshProviders() {
@@ -348,11 +485,13 @@
     document.querySelector(".chat-layout").classList.remove("with-rail");
   }
 
-  function renderAssistantContent(el, text, refs) {
+  function renderAssistantContent(el, text, refs, citations, message) {
     el.innerHTML = "";
     const body = document.createElement("div");
-    body.textContent = text || "";
+    body.className = "msg-body";
+    body.innerHTML = renderMarkdown(text || "");
     el.appendChild(body);
+    bindCitationClicks(body, citations || []);
     for (const r of refs || []) {
       const chip = document.createElement("button");
       chip.type = "button";
@@ -364,6 +503,186 @@
       });
       el.appendChild(chip);
     }
+    if ((citations || []).length) {
+      const citeRow = document.createElement("div");
+      citeRow.className = "msg-actions";
+      (citations || []).forEach((c) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "ghost";
+        b.textContent = `[${c.index}] ${c.title || "source"}`;
+        b.addEventListener("click", () => showCitation(c));
+        citeRow.appendChild(b);
+      });
+      el.appendChild(citeRow);
+    }
+    if (message && message.id) {
+      const actions = document.createElement("div");
+      actions.className = "msg-actions";
+      const regen = document.createElement("button");
+      regen.type = "button";
+      regen.className = "ghost";
+      regen.textContent = "Régénérer";
+      regen.addEventListener("click", async () => {
+        setChatError("");
+        try {
+          const posted = await api(
+            `/conversations/${state.conversationId}/messages/${message.id}/regenerate`,
+            {
+              method: "POST",
+              json: {
+                provider: $("#chat-provider").value || state.lastProvider || undefined,
+              },
+            }
+          );
+          await followRunStream(posted, { skipOptimisticUser: true, regenerated: true });
+        } catch (ex) {
+          setChatError(String(ex.message || ex));
+        }
+      });
+      actions.appendChild(regen);
+      if (message.lineage_kind) {
+        const meta = document.createElement("span");
+        meta.className = "msg-meta";
+        meta.textContent = message.lineage_kind === "regenerate" ? "régénéré" : message.lineage_kind;
+        actions.appendChild(meta);
+      }
+      el.appendChild(actions);
+    }
+  }
+
+  async function refreshCapabilities() {
+    const box = $("#capabilities-list");
+    const summary = $("#capabilities-summary");
+    if (!box) return;
+    try {
+      const data = await api("/capabilities");
+      box.innerHTML = "";
+      const counts = data.counts || {};
+      if (summary) {
+        summary.textContent = Object.entries(counts)
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(" · ");
+      }
+      for (const c of data.capabilities || []) {
+        const card = document.createElement("div");
+        card.className = "card";
+        card.innerHTML = `<h3>${escapeHtml(c.label)}</h3>
+          <span class="cap-pill ${escapeHtml(c.status)}">${escapeHtml(c.status)}</span>
+          <p>${escapeHtml(c.detail || "")}</p>
+          ${c.demo_stub ? '<p class="hint">stub démo</p>' : ""}`;
+        box.appendChild(card);
+      }
+    } catch (ex) {
+      box.innerHTML = `<p class="error">${escapeHtml(String(ex.message || ex))}</p>`;
+    }
+  }
+
+  async function followRunStream(posted, opts = {}) {
+    const log = $("#chat-log");
+    const provider = posted.run?.provider || $("#chat-provider").value || "mock-alpha";
+    const runId = posted.run?.id;
+    state.activeRunId = runId;
+    $("#btn-cancel-run").hidden = false;
+    setChatStatus(
+      `${opts.edited ? "Édition" : opts.regenerated ? "Régénération" : "Run"} ${String(runId || "").slice(0, 8)} · ${posted.run?.model || provider}`
+    );
+
+    if (opts.edited || opts.regenerated) {
+      try {
+        const msgs = await api(`/conversations/${state.conversationId}/messages`);
+        renderThread(msgs.messages || []);
+      } catch {}
+    }
+
+    let assistant = [...log.querySelectorAll(".msg.assistant")].pop();
+    if (!assistant || opts.regenerated || opts.edited) {
+      assistant = document.createElement("div");
+      assistant.className = "msg assistant";
+      assistant.dataset.runId = runId || "";
+      log.appendChild(assistant);
+    } else {
+      assistant.dataset.runId = runId || "";
+    }
+
+    let streamed = "";
+    let lastEventId = 0;
+    if (state.activeEs) {
+      try { state.activeEs.close(); } catch {}
+    }
+    const es = new EventSource(posted.stream_url + `?cursor=0`, { withCredentials: true });
+    state.activeEs = es;
+    es.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(ev.data);
+        if (data.run_id && runId && data.run_id !== runId) return;
+        if (typeof data.seq === "number") lastEventId = data.seq;
+        if (data.event_type === "message.token") {
+          streamed += data.payload?.text || "";
+          const body = assistant.querySelector(".msg-body") || (() => {
+            const d = document.createElement("div");
+            d.className = "msg-body";
+            assistant.prepend(d);
+            return d;
+          })();
+          body.innerHTML = renderMarkdown(streamed);
+          log.scrollTop = log.scrollHeight;
+        }
+        if (data.event_type === "message.partial") {
+          setChatStatus("Résultat partiel (génération interrompue)");
+        }
+        const terminal = [
+          "run.completed",
+          "run.failed",
+          "run.cancelled",
+          "run.budget_exceeded",
+        ];
+        if (terminal.includes(data.event_type)) {
+          es.close();
+          state.activeEs = null;
+          state.activeRunId = null;
+          $("#btn-cancel-run").hidden = true;
+          setChatStatus(
+            data.event_type === "run.completed"
+              ? `Terminé · ${posted.run?.model || provider}`
+              : `Fin : ${data.event_type}`
+          );
+          (async () => {
+            try {
+              const msgs = await api(`/conversations/${state.conversationId}/messages`);
+              renderThread(msgs.messages || []);
+              const last = (msgs.messages || [])
+                .slice()
+                .reverse()
+                .find((m) => m.role === "assistant" && (!runId || m.run_id === runId));
+              if (last && (last.artifact_refs || []).length) {
+                const r = last.artifact_refs[0];
+                const c = await api(`/artifacts/${r.artifact_id}/content?version=${r.version}`);
+                showRail(r.artifact_id, r.title, (c.content || "").slice(0, 1200));
+                await refreshArtifacts();
+                await refreshLibrary();
+              }
+            } catch {
+              if (streamed) {
+                const body = assistant.querySelector(".msg-body");
+                if (body) body.innerHTML = renderMarkdown(streamed);
+              }
+            }
+          })();
+        }
+      } catch {}
+    };
+    es.onerror = () => {
+      if (!streamed) {
+        setChatError("Flux interrompu — la saisie a été conservée si l’envoi a échoué.");
+      } else {
+        setChatStatus(`Flux coupé après seq ${lastEventId} — résultat partiel affiché`);
+      }
+      try { es.close(); } catch {}
+      state.activeEs = null;
+      state.activeRunId = null;
+      $("#btn-cancel-run").hidden = true;
+    };
   }
 
   async function loadPrompts() {
@@ -379,6 +698,7 @@
       $$("[data-panel]").forEach((p) => {
         p.hidden = p.getAttribute("data-panel") !== btn.dataset.tab;
       });
+      if (btn.dataset.tab === "capabilities") refreshCapabilities();
     });
   });
 
@@ -458,6 +778,11 @@
     setChatStatus(`Modèle : ${state.lastProvider}`);
   });
 
+  $("#citation-close")?.addEventListener("click", () => {
+    const panel = $("#citation-panel");
+    if (panel) panel.hidden = true;
+  });
+
   $("#chat-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const input = $("#chat-input");
@@ -473,11 +798,16 @@
     const log = $("#chat-log");
     const userEl = document.createElement("div");
     userEl.className = "msg user";
-    userEl.textContent = content;
+    const userBody = document.createElement("div");
+    userBody.className = "msg-body";
+    userBody.textContent = content;
+    userEl.appendChild(userBody);
     log.appendChild(userEl);
     const assistant = document.createElement("div");
     assistant.className = "msg assistant";
-    assistant.textContent = "";
+    const aBody = document.createElement("div");
+    aBody.className = "msg-body";
+    assistant.appendChild(aBody);
     log.appendChild(assistant);
     input.value = "";
     let posted;
@@ -493,86 +823,9 @@
       setChatError(String(ex.message || ex));
       return;
     }
-    const runId = posted.run?.id;
-    state.activeRunId = runId;
-    assistant.dataset.runId = runId || "";
-    $("#btn-cancel-run").hidden = false;
-    setChatStatus(`Run ${String(runId || "").slice(0, 8)} · ${posted.run?.model || provider}`);
-
-    let streamed = "";
-    let lastEventId = 0;
-    if (state.activeEs) {
-      try { state.activeEs.close(); } catch {}
-    }
-    const es = new EventSource(posted.stream_url + `?cursor=0`, { withCredentials: true });
-    state.activeEs = es;
-    // EventSource cannot set Authorization — rely on cookie set at login.
-    // Frames are default `message` events; event_type is inside JSON.
-    es.onmessage = (ev) => {
-      try {
-        const data = JSON.parse(ev.data);
-        if (data.run_id && runId && data.run_id !== runId) return;
-        if (typeof data.seq === "number") lastEventId = data.seq;
-        if (data.event_type === "message.token") {
-          streamed += data.payload?.text || "";
-          assistant.textContent = streamed;
-          log.scrollTop = log.scrollHeight;
-        }
-        if (data.event_type === "message.partial") {
-          setChatStatus("Résultat partiel (génération interrompue)");
-        }
-        const terminal = [
-          "run.completed",
-          "run.failed",
-          "run.cancelled",
-          "run.budget_exceeded",
-        ];
-        if (terminal.includes(data.event_type)) {
-          es.close();
-          state.activeEs = null;
-          state.activeRunId = null;
-          $("#btn-cancel-run").hidden = true;
-          setChatStatus(
-            data.event_type === "run.completed"
-              ? `Terminé · ${posted.run?.model || provider}`
-              : `Fin : ${data.event_type}`
-          );
-          (async () => {
-            try {
-              const msgs = await api(`/conversations/${state.conversationId}/messages`);
-              const last = (msgs.messages || [])
-                .slice()
-                .reverse()
-                .find((m) => m.role === "assistant" && (!runId || m.run_id === runId));
-              if (last) {
-                renderAssistantContent(assistant, last.content, last.artifact_refs || []);
-                if ((last.artifact_refs || []).length) {
-                  const r = last.artifact_refs[0];
-                  const c = await api(`/artifacts/${r.artifact_id}/content?version=${r.version}`);
-                  showRail(r.artifact_id, r.title, (c.content || "").slice(0, 1200));
-                  await refreshArtifacts();
-                  await refreshLibrary();
-                }
-              } else if (streamed) {
-                assistant.textContent = streamed;
-              }
-            } catch {}
-          })();
-        }
-      } catch {}
-    };
-    es.onerror = () => {
-      // Keep draft text if the stream dies before any token.
-      if (!streamed) {
-        setChatError("Flux interrompu — la saisie a été conservée si l’envoi a échoué.");
-      } else {
-        setChatStatus(`Flux coupé après seq ${lastEventId} — résultat partiel affiché`);
-      }
-      try { es.close(); } catch {}
-      state.activeEs = null;
-      state.activeRunId = null;
-      $("#btn-cancel-run").hidden = true;
-    };
+    // Remove optimistic bubbles; followRunStream owns the live assistant node.
+    assistant.remove();
+    await followRunStream(posted, {});
   });
 
   $("#rail-close")?.addEventListener("click", hideRail);
@@ -730,6 +983,7 @@
         await refreshProviders();
         await refreshLibrary();
         await refreshArtifacts();
+        await refreshCapabilities();
         await loadPrompts();
       } else {
         showLogin();

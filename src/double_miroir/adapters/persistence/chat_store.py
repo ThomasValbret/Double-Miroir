@@ -399,17 +399,27 @@ class PostgresChatStore:
 
     def append_message(self, msg: Message) -> None:
         refs = [r.model_dump(mode="json") for r in msg.artifact_refs]
+        cites = list(msg.citation_refs or [])
         self.pg.execute(
             """
             INSERT INTO messages (
               id, conversation_id, profile_id, role, content, untrusted,
-              run_id, run_event_seq, artifact_refs, created_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+              run_id, run_event_seq, artifact_refs, created_at,
+              parent_message_id, supersedes_message_id, lineage_kind, hidden, citation_refs
+            ) VALUES (
+              %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s,
+              %s, %s, %s, %s, %s::jsonb
+            )
             ON CONFLICT (id) DO UPDATE SET
               content = EXCLUDED.content,
               run_id = EXCLUDED.run_id,
               run_event_seq = EXCLUDED.run_event_seq,
-              artifact_refs = EXCLUDED.artifact_refs
+              artifact_refs = EXCLUDED.artifact_refs,
+              parent_message_id = EXCLUDED.parent_message_id,
+              supersedes_message_id = EXCLUDED.supersedes_message_id,
+              lineage_kind = EXCLUDED.lineage_kind,
+              hidden = EXCLUDED.hidden,
+              citation_refs = EXCLUDED.citation_refs
             """,
             (
                 str(msg.id),
@@ -422,6 +432,11 @@ class PostgresChatStore:
                 msg.run_event_seq,
                 json.dumps(refs),
                 msg.created_at,
+                str(msg.parent_message_id) if msg.parent_message_id else None,
+                str(msg.supersedes_message_id) if msg.supersedes_message_id else None,
+                msg.lineage_kind or "",
+                bool(msg.hidden),
+                json.dumps(cites),
             ),
         )
 
@@ -432,7 +447,10 @@ class PostgresChatStore:
         rows = self.pg.fetchall(
             """
             SELECT id, conversation_id, profile_id, role, content, untrusted,
-                   run_id, run_event_seq, COALESCE(artifact_refs, '[]'::jsonb), created_at
+                   run_id, run_event_seq, COALESCE(artifact_refs, '[]'::jsonb), created_at,
+                   parent_message_id, supersedes_message_id,
+                   COALESCE(lineage_kind, ''), COALESCE(hidden, false),
+                   COALESCE(citation_refs, '[]'::jsonb)
             FROM messages WHERE conversation_id = %s
             ORDER BY created_at ASC, id ASC
             """,
@@ -442,6 +460,7 @@ class PostgresChatStore:
         for r in rows:
             refs_raw = r[8] if isinstance(r[8], list) else json.loads(r[8] or "[]")
             refs = [ArtifactRef.model_validate(x) for x in refs_raw]
+            cites_raw = r[14] if isinstance(r[14], list) else json.loads(r[14] or "[]")
             out.append(
                 Message(
                     id=UUID(str(r[0])),
@@ -454,6 +473,11 @@ class PostgresChatStore:
                     run_event_seq=int(r[7]) if r[7] is not None else None,
                     artifact_refs=refs,
                     created_at=r[9],
+                    parent_message_id=UUID(str(r[10])) if r[10] else None,
+                    supersedes_message_id=UUID(str(r[11])) if r[11] else None,
+                    lineage_kind=str(r[12] or ""),
+                    hidden=bool(r[13]),
+                    citation_refs=list(cites_raw or []),
                 )
             )
         return out

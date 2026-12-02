@@ -53,6 +53,8 @@ Tome 1 sketched a Nim modular monolith. Phase 1 implements the same shape in **P
 - Thread search is lexical over titles/messages (ACL-scoped); Markdown citation footnotes render from retrieved spans only.
 - Memory search always requires actor==profile ACL filters; project-scoped rows stay isolated.
 - Deep research still uses synthetic corpora until real search backends are wired; do not claim live web coverage.
+- Étape 5 UI: Markdown/code fences, citations navigables, édition/régénération avec filiation (`parent_message_id` / `supersedes` / `hidden`), panneau `/capabilities` (qualified|harness|experimental|unavailable).
+- Stubs (OAuth, multimodal, deep research web) are demo-only — surfaced as experimental/unavailable, never as qualified.
 - Connectors use minimal OAuth scope stubs (opaque handles), incremental sync cursors, revoke, source ACL propagation, and resync.
 - Deep research diversifies source families, fills a coverage matrix, records contradictions, and stops on coverage / cost / no-progress — policy budgets cannot be raised by the model.
 - Research and multimodal workers persist checkpoints before continuing; resume restores working memory without hidden model state.

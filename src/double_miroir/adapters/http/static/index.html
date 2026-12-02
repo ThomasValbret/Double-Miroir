@@ -29,6 +29,7 @@
         <nav>
           <button data-tab="overview" class="active">Overview</button>
           <button data-tab="canvas">Canvas</button>
+          <button data-tab="capabilities">Capacités</button>
           <button data-tab="settings">Réglages</button>
           <button data-tab="providers">Providers</button>
           <button data-tab="library">Bibliothèque</button>
@@ -49,6 +50,13 @@
           <div class="chat-layout">
             <div class="chat-main">
               <div id="chat-log" class="chat-log"></div>
+              <aside id="citation-panel" class="citation-panel" hidden>
+                <div class="row" style="justify-content:space-between">
+                  <strong>Citation</strong>
+                  <button type="button" id="citation-close" class="ghost">Fermer</button>
+                </div>
+                <div id="citation-body" class="citation-body"></div>
+              </aside>
               <form id="chat-form" class="row">
                 <input id="chat-input" placeholder="Message…" autocomplete="off" />
                 <select id="chat-provider"></select>
@@ -100,6 +108,19 @@
               <p id="canvas-status" class="hint"></p>
             </div>
           </div>
+        </section>
+
+        <section data-panel="capabilities" class="panel" hidden>
+          <h1>Capacités</h1>
+          <p class="hint">
+            Statut réel de chaque capacité :
+            <span class="cap-pill qualified">qualifié</span>
+            <span class="cap-pill harness">harnais</span>
+            <span class="cap-pill experimental">expérimental</span>
+            <span class="cap-pill unavailable">indisponible</span>
+          </p>
+          <p id="capabilities-summary" class="hint"></p>
+          <div id="capabilities-list" class="cards"></div>
         </section>
 
         <section data-panel="settings" class="panel" hidden>

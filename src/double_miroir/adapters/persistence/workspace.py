@@ -214,6 +214,11 @@ class WorkspaceStore:
         run_id: UUID | None = None,
         run_event_seq: int | None = None,
         artifact_refs: list | None = None,
+        parent_message_id: UUID | None = None,
+        supersedes_message_id: UUID | None = None,
+        lineage_kind: str = "",
+        hidden: bool = False,
+        citation_refs: list | None = None,
     ) -> Message:
         conv = self.get_conversation(conversation_id, actor=actor)
         msg = Message(
@@ -225,17 +230,57 @@ class WorkspaceStore:
             run_id=run_id,
             run_event_seq=run_event_seq,
             artifact_refs=list(artifact_refs or []),
+            parent_message_id=parent_message_id,
+            supersedes_message_id=supersedes_message_id,
+            lineage_kind=lineage_kind or "",
+            hidden=hidden,
+            citation_refs=list(citation_refs or []),
         )
         self._messages.setdefault(conv.id, []).append(msg)
         if self.chat_store is not None:
             self.chat_store.append_message(msg)
         return msg
 
-    def list_messages(self, conversation_id: UUID, *, actor: UUID) -> list[Message]:
+    def list_messages(
+        self,
+        conversation_id: UUID,
+        *,
+        actor: UUID,
+        include_hidden: bool = False,
+    ) -> list[Message]:
         self.get_conversation(conversation_id, actor=actor)
         if self.chat_store is not None:
             self._messages[conversation_id] = self.chat_store.list_messages(conversation_id)
-        return _stable_thread_order(list(self._messages.get(conversation_id, [])))
+        rows = list(self._messages.get(conversation_id, []))
+        if not include_hidden:
+            rows = [m for m in rows if not m.hidden]
+        return _stable_thread_order(rows)
+
+    def hide_from(
+        self,
+        conversation_id: UUID,
+        *,
+        actor: UUID,
+        after_message_id: UUID,
+        include_anchor: bool = True,
+    ) -> list[Message]:
+        """Hide the anchor message and every later message (edit branch cut)."""
+        self.get_conversation(conversation_id, actor=actor)
+        msgs = list(self._messages.get(conversation_id, []))
+        if self.chat_store is not None:
+            msgs = self.chat_store.list_messages(conversation_id)
+            self._messages[conversation_id] = msgs
+        ordered = _stable_thread_order(msgs)
+        idx = next((i for i, m in enumerate(ordered) if m.id == after_message_id), None)
+        if idx is None:
+            raise NotFoundError(f"Unknown message {after_message_id}")
+        start = idx if include_anchor else idx + 1
+        hidden: list[Message] = []
+        for m in ordered[start:]:
+            updated = m.model_copy(update={"hidden": True})
+            self.update_message(conversation_id, m.id, actor=actor, hidden=True)
+            hidden.append(updated)
+        return hidden
 
     def search_threads(
         self,
