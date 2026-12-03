@@ -207,8 +207,20 @@ def _map_anthropic(resolved: str, *, model: str) -> tuple[bool, dict[str, Any], 
 
 
 def _map_gemini(resolved: str, *, model: str) -> tuple[bool, dict[str, Any], dict[str, Any]]:
-    budgets = {"rapide": 0, "auto": 2_048, "approfondi": 8_192}
+    # Live GenerateContent rejects thinkingBudget=0 (HTTP 400 INVALID_ARGUMENT).
+    # Rapide = omit thinkingConfig so the model answers without a forced budget.
+    budgets = {"rapide": None, "auto": 2_048, "approfondi": 8_192}
     budget = budgets.get(resolved, 2_048)
+    if budget is None:
+        return (
+            _gemini_thinking(model),
+            {"temperature_hint": 0.8},
+            {
+                "gemini_mode": "omit_thinking",
+                "thinkingBudget": None,
+                "includeThoughts": False,
+            },
+        )
     include = budget > 0
     cfg = {
         "thinkingConfig": {

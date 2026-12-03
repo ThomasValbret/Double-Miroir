@@ -38,9 +38,10 @@ def test_resolve_effort_auto_keeps_model_and_picks_mid():
 
 
 def test_resolve_effort_gemini_thinking_config():
+    # Live API rejects thinkingBudget=0 — Rapide omits thinkingConfig.
     r = resolve_effort("rapide", provider="gemini", model="gemini-2.5-flash")
-    assert "thinkingConfig" in r.wire
-    assert r.wire["thinkingConfig"]["thinkingBudget"] == 0
+    assert "thinkingConfig" not in r.wire
+    assert r.display.get("gemini_mode") == "omit_thinking"
     deep = resolve_effort("approfondi", provider="gemini", model="gemini-2.5-pro")
     assert deep.wire["thinkingConfig"]["thinkingBudget"] == 8192
 

@@ -25,6 +25,40 @@ from double_miroir.adapters.providers.errors import (
 from double_miroir.adapters.providers.finish import normalize_finish_reason
 
 
+def _openai_multimodal_to_gemini_parts(content: Any) -> list[dict[str, Any]]:
+    """Map harness OpenAI-shaped vision content → Gemini generateContent parts."""
+    if isinstance(content, str):
+        return [{"text": content}]
+    if not isinstance(content, list):
+        return [{"text": str(content)}]
+    parts: list[dict[str, Any]] = []
+    for item in content:
+        if not isinstance(item, dict):
+            parts.append({"text": str(item)})
+            continue
+        kind = str(item.get("type") or "")
+        if kind == "text" or ("text" in item and kind not in {"image_url", "image"}):
+            parts.append({"text": str(item.get("text") or "")})
+            continue
+        if kind in {"image_url", "image"}:
+            url = ""
+            if isinstance(item.get("image_url"), dict):
+                url = str(item["image_url"].get("url") or "")
+            elif item.get("url"):
+                url = str(item.get("url") or "")
+            if url.startswith("data:") and "," in url:
+                header, b64 = url.split(",", 1)
+                mime = "image/png"
+                if header.startswith("data:") and ";" in header:
+                    mime = header[5:].split(";", 1)[0] or "image/png"
+                parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+            elif url:
+                parts.append({"text": f"[unsupported remote image_url:{url[:96]}]"})
+            continue
+        parts.append({"text": str(item)})
+    return parts or [{"text": ""}]
+
+
 def _to_gemini_contents(
     messages: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -42,7 +76,9 @@ def _to_gemini_contents(
             continue
         content = msg.get("content", "")
         gem_role = "model" if role in {"assistant", "model"} else "user"
-        contents.append({"role": gem_role, "parts": [{"text": content}]})
+        contents.append(
+            {"role": gem_role, "parts": _openai_multimodal_to_gemini_parts(content)}
+        )
     return system, contents
 
 
@@ -331,7 +367,7 @@ def from_env() -> GeminiProvider | None:
     ).strip()
     if not api_key:
         return None
-    model = (os.environ.get("GEMINI_MODEL") or "gemini-3.8-flash").strip()
+    model = (os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
     base_url = (
         os.environ.get("GEMINI_BASE_URL")
         or "https://generativelanguage.googleapis.com/v1beta"
