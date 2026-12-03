@@ -48,6 +48,8 @@ class TurnService:
                 effort=effort,
                 max_output_tokens=max_output_tokens,
                 provider=provider,
+                model=model,
+                connection_id=connection_id,
             )
 
         # Resolve vision capability before planning (connection-aware).
@@ -68,6 +70,12 @@ class TurnService:
             actor=actor,
             vision_capable=vision_capable,
         )
+
+        # Idempotence before creating a new thread: same key+command → prior receipt.
+        if idempotency_key and conversation_id is None:
+            prior = self.svc._commands.get_command(idempotency_key)  # noqa: SLF001
+            if prior is not None:
+                conversation_id = prior["conversation_id"]
 
         if conversation_id is None:
             conv = self.svc.create_conversation(
@@ -126,8 +134,35 @@ class TurnService:
             "idempotency_key": idempotency_key,
         }
 
-    def get_turn(self, turn_id: UUID, *, actor: UUID) -> dict[str, Any]:
+    def assert_token_on_resolved(
+        self, turn_id: UUID, *, actor: UUID, api_token: Any | None = None
+    ) -> Any:
+        """Re-check api token against the resolved plan (not just create kwargs)."""
         run = self.svc.assert_run_access(turn_id, actor=actor)
+        if api_token is None:
+            return run
+        working = self.svc.orchestrator.working_memory(run.id)
+        self.svc.api_tokens.assert_scope(
+            api_token,
+            conversation_id=run.conversation_id,
+            project_id=run.project_id,
+            source_ids=[UUID(str(s)) for s in (working.get("source_ids") or [])],
+            effort=working.get("effort") or "auto",
+            max_output_tokens=working.get("max_output_tokens_request"),
+            provider=run.provider,
+            model=run.model,
+            connection_id=(
+                UUID(str(working["connection_id"]))
+                if working.get("connection_id")
+                else None
+            ),
+        )
+        return run
+
+    def get_turn(
+        self, turn_id: UUID, *, actor: UUID, api_token: Any | None = None
+    ) -> dict[str, Any]:
+        run = self.assert_token_on_resolved(turn_id, actor=actor, api_token=api_token)
         working = self.svc.orchestrator.working_memory(run.id)
         payload: dict[str, Any] = {
             "turn_id": str(run.id),
@@ -243,8 +278,10 @@ class TurnService:
             "context_assembly_hash": working.get("context_assembly_hash"),
         }
 
-    def cancel(self, turn_id: UUID, *, actor: UUID) -> dict[str, Any]:
-        self.svc.assert_run_access(turn_id, actor=actor)
+    def cancel(
+        self, turn_id: UUID, *, actor: UUID, api_token: Any | None = None
+    ) -> dict[str, Any]:
+        self.assert_token_on_resolved(turn_id, actor=actor, api_token=api_token)
         run = self.svc.cancel(turn_id)
         self.svc.ensure_executor(turn_id)
         return {

@@ -145,9 +145,37 @@ def new_session_token() -> str:
 
 
 def ensure_fernet_key() -> bytes:
-    """Optional symmetric key for wrapping provider API keys at rest."""
+    """Symmetric key for wrapping provider API keys at rest.
+
+    Order: ``DM_FERNET_KEY`` env → durable file under ``DM_DATA_ROOT``
+    (created once per instance) → ephemeral process key for demos without
+    a data root. Never log the key value.
+    """
     raw = os.environ.get("DM_FERNET_KEY", "").strip()
     if raw:
         return raw.encode("utf-8")
-    # Ephemeral process key — fine for local demos.
-    return base64.urlsafe_b64encode(hashlib.sha256(b"double-miroir-local").digest())
+
+    data_root = os.environ.get("DM_DATA_ROOT", "").strip()
+    if not data_root and os.environ.get("DATABASE_URL", "").strip():
+        data_root = ".dm-data"
+    if data_root:
+        from pathlib import Path
+
+        root = Path(data_root)
+        root.mkdir(parents=True, exist_ok=True)
+        key_path = root / "fernet.key"
+        if key_path.is_file():
+            stored = key_path.read_text(encoding="ascii").strip()
+            if stored:
+                return stored.encode("utf-8")
+        generated = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
+        # Restrictive perms when the OS supports them.
+        key_path.write_text(generated + "\n", encoding="ascii")
+        try:
+            os.chmod(key_path, 0o600)
+        except OSError:
+            pass
+        return generated.encode("utf-8")
+
+    # Ephemeral process key for in-memory demos / unit tests (no durable store).
+    return base64.urlsafe_b64encode(secrets.token_bytes(32))

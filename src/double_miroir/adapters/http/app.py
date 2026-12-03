@@ -304,6 +304,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     ok=True,
                     capabilities=caps,
                     actor=actor,
+                    model=pack.model,
+                    probe_kind="text_inference",
                 )
             except DomainError:
                 pass
@@ -317,6 +319,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 "connection_id": str(connection_id) if connection_id else None,
                 "registered": True,
                 "inference": True,
+                "probe_kind": "text_inference",
                 "missing_env": list(missing),
                 "tool_dialect": pack.tool_dialect,
                 "capabilities": caps,
@@ -747,12 +750,17 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         try:
             sess = _require_session(request, svc)
             body = await request.json()
+            conn_raw = body.get("connection_id")
             run, user_msg = svc.edit_and_resend(
                 conversation_id=conversation_id,
                 actor=sess.profile_id,
                 message_id=message_id,
                 content=str(body["content"]),
                 provider=body.get("provider", "mock-alpha"),
+                model=str(body.get("model") or ""),
+                effort=str(body.get("effort") or "auto"),
+                connection_id=UUID(str(conn_raw)) if conn_raw else None,
+                max_output_tokens=body.get("max_output_tokens"),
                 start_executor=True,
             )
         except (KeyError, ValueError, DomainError) as exc:
@@ -780,11 +788,16 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 body = await request.json()
             except Exception:
                 body = {}
+            conn_raw = body.get("connection_id")
             run, user_msg = svc.regenerate(
                 conversation_id=conversation_id,
                 actor=sess.profile_id,
                 assistant_message_id=message_id,
                 provider=body.get("provider"),
+                model=str(body.get("model") or ""),
+                effort=str(body.get("effort") or "auto"),
+                connection_id=UUID(str(conn_raw)) if conn_raw else None,
+                max_output_tokens=body.get("max_output_tokens"),
                 start_executor=True,
             )
         except (ValueError, DomainError) as exc:
@@ -1925,7 +1938,9 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     if run.state in TERMINAL_STATES:
                         break
                     time.sleep(0.05)
-            out = svc.turns.get_turn(turn_id, actor=actor.profile_id)
+            out = svc.turns.get_turn(
+                turn_id, actor=actor.profile_id, api_token=actor.api_token
+            )
         except DomainError as exc:
             status = 404 if isinstance(exc, NotFoundError) else 401
             if isinstance(exc, IsolationError):
@@ -1937,7 +1952,9 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         turn_id = UUID(request.path_params["turn_id"])
         try:
             actor = _require_actor(request, svc)
-            out = svc.turns.cancel(turn_id, actor=actor.profile_id)
+            out = svc.turns.cancel(
+                turn_id, actor=actor.profile_id, api_token=actor.api_token
+            )
         except DomainError as exc:
             status = 404 if isinstance(exc, NotFoundError) else 401
             if isinstance(exc, IsolationError):

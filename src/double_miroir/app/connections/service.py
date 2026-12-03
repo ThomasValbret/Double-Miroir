@@ -119,12 +119,22 @@ class ProviderConnection:
         }
 
 
+def _probe_key(*, endpoint: str, model: str, revision: int) -> str:
+    return f"{(endpoint or '').rstrip('/') }::{model or ''}@{int(revision)}"
+
+
 def effective_capabilities(
     conn: ProviderConnection,
     *,
     declared: dict[str, Any] | None = None,
+    model: str = "",
+    endpoint: str = "",
 ) -> dict[str, Any]:
-    """Declared pack caps refined by verified inference probe when present."""
+    """Declared pack caps refined by verified probe for endpoint+model+revision.
+
+    A successful text inference does not qualify vision/tools/effort — those
+    need their own probe entries under ``verified_capabilities['probes']``.
+    """
     base = dict(declared or {})
     if not base:
         base = {
@@ -135,7 +145,30 @@ def effective_capabilities(
             "cache_prefix": False,
             "context_tokens": 8192,
         }
-    verified = dict(conn.verified_capabilities or {})
+    raw = dict(conn.verified_capabilities or {})
+    probes = dict(raw.get("probes") or {})
+    endpoint_eff = endpoint or conn.base_url or ""
+    model_eff = model or (conn.models[0] if conn.models else "")
+    probe: dict[str, Any] = {}
+    if probes and model_eff:
+        exact = _probe_key(endpoint=endpoint_eff, model=model_eff, revision=conn.revision)
+        probe = dict(probes.get(exact) or {})
+        if not probe:
+            # Same model + endpoint, any recorded revision.
+            for _k, v in probes.items():
+                if not isinstance(v, dict):
+                    continue
+                if str(v.get("model") or "") != model_eff:
+                    continue
+                if endpoint_eff and str(v.get("endpoint") or "").rstrip("/") != endpoint_eff.rstrip("/"):
+                    continue
+                probe = dict(v)
+                break
+    elif not probes:
+        # Legacy flat fields (pre-probe map) count as a text-inference probe.
+        probe = {k: v for k, v in raw.items() if k not in {"probes", "last_probe_kind"}}
+    # Model requested with no matching probe → stay on declared caps.
+    verified = probe
     if not verified:
         return {**base, "source": "declared", "inference_ok": bool(conn.inference_ok)}
     out = dict(base)
@@ -155,6 +188,9 @@ def effective_capabilities(
             pass
     out["source"] = "verified"
     out["inference_ok"] = bool(conn.inference_ok)
+    out["probe_kind"] = verified.get("probe_kind") or raw.get("last_probe_kind") or "text_inference"
+    out["probe_model"] = verified.get("model") or model_eff
+    out["probe_endpoint"] = verified.get("endpoint") or endpoint_eff
     return out
 
 
@@ -465,6 +501,8 @@ class ConnectionService:
         ok: bool,
         capabilities: dict[str, Any] | None = None,
         actor: UUID | None = None,
+        model: str = "",
+        probe_kind: str = "text_inference",
     ) -> ProviderConnection:
         if actor is not None:
             conn = self.require_owner(connection_id, profile_id=actor, allow_shared=True)
@@ -472,7 +510,25 @@ class ConnectionService:
             conn = self.get(connection_id)
         conn.inference_ok = bool(ok)
         if ok and capabilities is not None:
-            conn.verified_capabilities = dict(capabilities)
+            model_eff = (model or (conn.models[0] if conn.models else "")).strip()
+            endpoint = conn.base_url or ""
+            key = _probe_key(endpoint=endpoint, model=model_eff, revision=conn.revision)
+            prev = dict(conn.verified_capabilities or {})
+            probes = dict(prev.get("probes") or {})
+            probes[key] = {
+                **dict(capabilities),
+                "probe_kind": probe_kind,
+                "model": model_eff,
+                "endpoint": endpoint,
+                "revision": int(conn.revision),
+            }
+            # Flat fields = last text probe for backward-compatible public_dict.
+            flat = {k: v for k, v in capabilities.items()}
+            conn.verified_capabilities = {
+                **flat,
+                "probes": probes,
+                "last_probe_kind": probe_kind,
+            }
         conn.updated_at = _utcnow()
         self._put(conn)
         return conn
@@ -488,6 +544,7 @@ class ConnectionService:
         """Return (connection|None, provider_kind, wire_model).
 
         When connection_id is set, that endpoint/secret wins (A≠B).
+        Multiple same-kind connections without an explicit id are refused.
         """
         if connection_id is not None:
             conn = self.get(connection_id)
@@ -508,9 +565,11 @@ class ConnectionService:
             for c in self.list(include_disabled=False, profile_id=profile_id)
             if c.kind == kind
         ]
-        conn = matches[0] if len(matches) == 1 else (matches[0] if matches else None)
-        # Ambiguous same-kind connections without connection_id: still pick first
-        # but callers should pass connection_id (composer does).
+        if len(matches) > 1:
+            raise DomainError(
+                f"plusieurs connexions « {kind} » — choisissez connection_id explicitement"
+            )
+        conn = matches[0] if matches else None
         if not wire_model and conn and conn.models:
             wire_model = conn.models[0]
         if not wire_model:
@@ -518,13 +577,16 @@ class ConnectionService:
         return conn, kind, wire_model
 
     def _put(self, conn: ProviderConnection) -> None:
-        self._items[conn.id] = conn
+        """Persist first when a durable store is wired, then update memory.
+
+        A rejected durable write must not be announced as a committed revision.
+        """
         if self._store is not None:
             try:
                 self._store.upsert(conn)
-            except Exception:
-                # Keep in-memory truth; durable write failures surface on next reload.
-                pass
+            except Exception as exc:  # noqa: BLE001 — surface to caller/API
+                raise DomainError(f"échec persistance connexion: {exc}") from exc
+        self._items[conn.id] = conn
 
 
 def _default_model(kind: str) -> str:

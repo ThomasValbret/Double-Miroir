@@ -416,6 +416,93 @@ class ConversationService:
                 return list(rows)
         return list(self._canvas_pending.pop(conversation_id, []))
 
+    def _admit_transport(
+        self,
+        *,
+        actor: UUID,
+        provider: str,
+        model: str = "",
+        connection_id: UUID | None = None,
+        effort: str = "auto",
+    ) -> dict[str, Any]:
+        """Resolve connection/model and materialize transport before any write.
+
+        Kind is metadata; an explicit ``conn:<id>`` binds the run to that
+        endpoint even when no same-kind bootstrap is registered on the gateway.
+        """
+        from double_miroir.app.connections.materialize import (
+            connection_alias,
+            materialize_provider,
+        )
+        from double_miroir.domain.errors import NotFoundError
+
+        conn, kind, wire_model = self.connections.resolve_wire(
+            provider=provider,
+            model=model,
+            connection_id=connection_id,
+            profile_id=actor,
+        )
+        effort_norm = (effort or "auto").strip().lower() or "auto"
+        if effort_norm not in {"auto", "rapide", "approfondi"}:
+            raise DomainError("effort must be auto|rapide|approfondi")
+        try:
+            if conn is not None:
+                prov = materialize_provider(self.connections, conn, model=wire_model)
+                bind_key = connection_alias(conn.id)
+                if hasattr(self.gateway, "register_alias"):
+                    self.gateway.register_alias(bind_key, prov)
+                else:
+                    self.gateway.register(prov)
+                    try:
+                        self.gateway._providers[bind_key] = prov  # noqa: SLF001
+                    except Exception:
+                        pass
+            else:
+                prov = self.gateway.resolve(kind, model=wire_model)
+                bind_key = kind
+        except (DomainError, NotFoundError) as exc:
+            raise DomainError(f"unknown provider: {kind}") from exc
+        if not self.gateway.is_available(bind_key):
+            raise DomainError(f"Provider {kind} is unavailable")
+        return {
+            "conn": conn,
+            "kind": kind,
+            "wire_model": wire_model,
+            "prov": prov,
+            "pack": prov.pack,
+            "bind_key": bind_key,
+            "effort_norm": effort_norm,
+        }
+
+    @staticmethod
+    def _command_fingerprint(
+        *,
+        content: str,
+        provider: str,
+        model: str,
+        effort: str,
+        connection_id: UUID | None,
+        connection_revision: int | None,
+        attachment_ids: list[UUID] | None,
+        max_output_tokens: int | str | None,
+        route: str = "send",
+    ) -> str:
+        att = ",".join(str(a) for a in (attachment_ids or []))
+        raw = "|".join(
+            [
+                route,
+                content,
+                provider,
+                model,
+                effort,
+                str(connection_id or ""),
+                str(connection_revision if connection_revision is not None else ""),
+                att,
+                str(max_output_tokens if max_output_tokens is not None else ""),
+            ]
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
     def send_message(
         self,
         *,
@@ -438,34 +525,32 @@ class ConversationService:
         conv = self.workspace.get_conversation(conversation_id, actor=actor)
         if not content or not str(content).strip():
             raise DomainError("content required")
-        # Resolve connection + explicit model (Lot 2: connection ≠ model).
-        # connection_id pins endpoint/secret so two OpenAI-compat never cross.
-        conn, kind, wire_model = self.connections.resolve_wire(
+        # Admit transport before creating message/run — no residual on refusal.
+        admitted = self._admit_transport(
+            actor=actor,
             provider=provider,
             model=model,
             connection_id=connection_id,
-            profile_id=actor,
+            effort=effort,
         )
-        provider = kind
-        try:
-            if conn is not None:
-                from double_miroir.app.connections.materialize import materialize_provider
+        conn = admitted["conn"]
+        prov = admitted["prov"]
+        pack = admitted["pack"]
+        bind_key = admitted["bind_key"]
+        effort_norm = admitted["effort_norm"]
+        provider = admitted["kind"]
 
-                prov = materialize_provider(
-                    self.connections, conn, model=wire_model
-                )
-            else:
-                prov = self.gateway.resolve(provider, model=wire_model)
-        except DomainError as exc:
-            raise DomainError(f"unknown provider: {provider}") from exc
-        pack = prov.pack
-        effort_norm = (effort or "auto").strip().lower() or "auto"
-        if effort_norm not in {"auto", "rapide", "approfondi"}:
-            raise DomainError("effort must be auto|rapide|approfondi")
-
-        content_hash = hashlib.sha256(
-            f"{content}|{pack.provider}|{pack.model}|{effort_norm}".encode("utf-8")
-        ).hexdigest()
+        content_hash = self._command_fingerprint(
+            content=content,
+            provider=pack.provider,
+            model=pack.model,
+            effort=effort_norm,
+            connection_id=conn.id if conn else None,
+            connection_revision=int(conn.revision) if conn else None,
+            attachment_ids=attachment_ids,
+            max_output_tokens=max_output_tokens,
+            route="send",
+        )
         if idempotency_key:
             prior = self._commands.get_command(idempotency_key)
             if prior is not None:
@@ -544,7 +629,7 @@ class ConversationService:
             goal=content,
             budget=budget,
         )
-        self.gateway.bind_run(run.id, provider)
+        self.gateway.bind_run(run.id, bind_key)
         versions = {layer.layer.value: layer.version for layer in package.layers}
         run = run.model_copy(
             update={
@@ -565,6 +650,7 @@ class ConversationService:
         working["effort_resolved"] = resolved_effort.as_dict()
         working["connection_id"] = str(conn.id) if conn else None
         working["connection_revision"] = int(conn.revision) if conn else None
+        working["gateway_bind_key"] = bind_key
         working["endpoint"] = (conn.base_url if conn else "") or getattr(
             prov, "base_url", ""
         ) or ""
@@ -589,12 +675,19 @@ class ConversationService:
             "context_tokens": pack.capabilities.context_tokens,
         }
         working["effective_capabilities"] = (
-            effective_capabilities(conn, declared=declared_caps)
+            effective_capabilities(
+                conn,
+                declared=declared_caps,
+                model=pack.model,
+                endpoint=working["endpoint"],
+            )
             if conn
             else {**declared_caps, "source": "declared"}
         )
         working["portable_switch"] = portable_switch
         working["wire_id"] = f"{pack.provider}::{pack.model}"
+        if max_output_tokens is not None:
+            working["max_output_tokens_request"] = max_output_tokens
         self._run_bound_providers[run.id] = prov
         if att_ids:
             working["attachment_ids"] = [str(a) for a in att_ids]
@@ -2063,8 +2156,28 @@ class ConversationService:
         if run.cancel_requested and run.state not in TERMINAL_STATES:
             run = run.model_copy(update={"cancel_requested": False})
             run = self.orchestrator.update_run(run)
-        if run.provider:
-            self.gateway.bind_run(run.id, run.provider)
+        working = self.orchestrator.working_memory(run.id)
+        bind_key = str(working.get("gateway_bind_key") or "")
+        if not bind_key and working.get("connection_id"):
+            from double_miroir.app.connections.materialize import (
+                connection_alias,
+                materialize_provider,
+            )
+
+            try:
+                conn = self.connections.get(UUID(str(working["connection_id"])))
+                model = str(working.get("bound_model") or run.model or "")
+                prov = materialize_provider(self.connections, conn, model=model)
+                bind_key = connection_alias(conn.id)
+                if hasattr(self.gateway, "register_alias"):
+                    self.gateway.register_alias(bind_key, prov)
+                self._run_bound_providers[run.id] = prov
+            except Exception:
+                bind_key = ""
+        if not bind_key and run.provider:
+            bind_key = run.provider
+        if bind_key:
+            self.gateway.bind_run(run.id, bind_key)
         return run
 
     def get_run(self, run_id: UUID) -> Run:
@@ -2095,6 +2208,10 @@ class ConversationService:
         message_id: UUID,
         content: str,
         provider: str = "mock-alpha",
+        model: str = "",
+        effort: str = "auto",
+        connection_id: UUID | None = None,
+        max_output_tokens: int | str | None = None,
         start_executor: bool = True,
     ) -> tuple[Run, Message]:
         """Edit a user message: hide it and later turns, resend with lineage."""
@@ -2109,6 +2226,30 @@ class ConversationService:
         if target.hidden:
             raise DomainError("cannot edit a hidden lineage message")
         parent_run = target.run_id
+        # Prefer frozen identity from the prior run when the client omits fields.
+        use_provider = provider
+        use_model = model
+        use_effort = effort
+        use_conn = connection_id
+        use_ceiling = max_output_tokens
+        if parent_run is not None:
+            try:
+                old_working = self.orchestrator.working_memory(parent_run)
+                if use_conn is None and old_working.get("connection_id"):
+                    use_conn = UUID(str(old_working["connection_id"]))
+                if not use_model:
+                    use_model = str(old_working.get("bound_model") or "")
+                if (not use_effort or use_effort == "auto") and old_working.get("effort"):
+                    use_effort = str(old_working.get("effort") or "auto")
+                if use_ceiling is None and old_working.get("max_output_tokens_request") is not None:
+                    use_ceiling = old_working.get("max_output_tokens_request")
+                if use_provider in {"", "mock-alpha"} and old_working.get("connection_identity"):
+                    use_provider = str(
+                        (old_working.get("connection_identity") or {}).get("kind")
+                        or use_provider
+                    )
+            except Exception:
+                pass
         self.workspace.hide_from(
             conversation_id, actor=actor, after_message_id=message_id, include_anchor=True
         )
@@ -2116,7 +2257,11 @@ class ConversationService:
             conversation_id=conversation_id,
             actor=actor,
             content=content,
-            provider=provider,
+            provider=use_provider,
+            model=use_model,
+            effort=use_effort,
+            connection_id=use_conn,
+            max_output_tokens=use_ceiling,
             parent_run_id=parent_run,
             start_executor=start_executor,
         )
@@ -2147,6 +2292,10 @@ class ConversationService:
         actor: UUID,
         assistant_message_id: UUID,
         provider: str | None = None,
+        model: str = "",
+        effort: str = "auto",
+        connection_id: UUID | None = None,
+        max_output_tokens: int | str | None = None,
         start_executor: bool = True,
     ) -> tuple[Run, Message]:
         """Regenerate an assistant turn: hide it, reuse the user message, parent_run link."""
@@ -2188,12 +2337,27 @@ class ConversationService:
             include_anchor=False,
         )
 
+        old_working = self.orchestrator.working_memory(old_run.id)
         use_provider = provider or old_run.provider or "mock-alpha"
+        use_model = model or old_run.model or str(old_working.get("bound_model") or "")
+        use_effort = effort
+        if (not use_effort or use_effort == "auto") and old_working.get("effort"):
+            use_effort = str(old_working.get("effort") or "auto")
+        use_conn = connection_id
+        if use_conn is None and old_working.get("connection_id"):
+            use_conn = UUID(str(old_working["connection_id"]))
+        use_ceiling = max_output_tokens
+        if use_ceiling is None and old_working.get("max_output_tokens_request") is not None:
+            use_ceiling = old_working.get("max_output_tokens_request")
         run, _dup_user = self.send_message(
             conversation_id=conversation_id,
             actor=actor,
             content=user_msg.content,
             provider=use_provider,
+            model=use_model,
+            effort=use_effort,
+            connection_id=use_conn,
+            max_output_tokens=use_ceiling,
             parent_run_id=old_run.id,
             start_executor=False,
         )

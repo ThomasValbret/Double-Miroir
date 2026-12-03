@@ -221,6 +221,19 @@ class ApiTokenService:
             allowed_p = {str(x).lower() for x in providers}
             if str(provider).lower() not in allowed_p:
                 raise DomainError("api token scope denies this provider")
+        # Resolved-plan fields (post-admission): connection and model must match scope.
+        conn_ids = scopes.get("connection_ids")
+        connection_id = kwargs.get("connection_id")
+        if conn_ids and connection_id is not None:
+            allowed_c = {str(x) for x in conn_ids}
+            if str(connection_id) not in allowed_c:
+                raise DomainError("api token scope denies this connection")
+        models = scopes.get("models")
+        model = kwargs.get("model")
+        if models and model:
+            allowed_m = {str(x) for x in models}
+            if str(model) not in allowed_m:
+                raise DomainError("api token scope denies this model")
 
     def _check_rate(self, rec: ApiTokenRecord) -> None:
         limit = rec.rate_limit_per_minute
