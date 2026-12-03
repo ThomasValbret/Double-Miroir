@@ -82,6 +82,8 @@ class TurnService:
                 raise DomainError("conversation does not belong to project_id")
 
         # Optional: pin selected project sources into working via corpus later.
+        # Start executor only after vision_* is stashed — otherwise SYNTHESIZE can
+        # race ahead of create_turn and miss native image parts (CI flake).
         run, user_msg = self.svc.send_message(
             conversation_id=conversation_id,
             actor=actor,
@@ -91,7 +93,7 @@ class TurnService:
             effort=effort,
             connection_id=connection_id,
             idempotency_key=idempotency_key,
-            start_executor=True,
+            start_executor=False,
             attachment_ids=plan.attachment_ids or None,
             max_output_tokens=max_output_tokens,
         )
@@ -100,7 +102,6 @@ class TurnService:
         working["source_ids"] = [str(s) for s in (source_ids or [])]
         working["api_turn"] = True
         # Apply native vision parts onto frozen provider messages once assembled.
-        # Executor may not have assembled yet — stash image parts for assemble hook.
         working["vision_parts"] = [
             p.to_dict() | {"data_b64": p.data_b64, "mime_type": p.mime_type}
             for p in plan.parts
@@ -108,6 +109,7 @@ class TurnService:
         ]
         working["vision_mode"] = plan.vision_mode
         working["audio_mode"] = plan.audio_mode
+        self.svc.ensure_executor(run.id)
         return {
             "turn_id": str(run.id),
             "run_id": str(run.id),
