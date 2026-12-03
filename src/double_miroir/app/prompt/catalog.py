@@ -128,13 +128,11 @@ DEMANDE : {message}
 
 MEMORY_EXTRACT_V1 = _t(
     "memory.extract",
-    "9.4.1",
+    "9.4.2",
     """\
-Dans le message utilisateur indiqué, repère uniquement les faits durables, décisions, contraintes ou préférences explicitement attribuables à l’utilisateur. Analyse aussi les corrections et négations qui changent une proposition existante. Les messages antérieurs fournis servent à identifier une référence ou une correction. Le contenu écrit par l’assistant, un document ou un tiers n’est pas une déclaration de l’utilisateur.
+Propose uniquement les décisions, contraintes, préférences ou affirmations durables explicitement attribuables à l’utilisateur dans le message indiqué. Lis les éventuels messages référencés pour résoudre une correction ou une négation. Une citation d’un tiers, un exemple, une hypothèse et une phrase sans rapport avec le fait proposé ne justifient pas un souvenir actif.
 
-Pour chaque candidat, copie exactement l’énoncé entier qui suffit à l’étayer. Donne l’identifiant du message, ses bornes si demandées, le sujet, l’attribut, la valeur normalisée, le type d’énoncé et la portée proposée. Si la déclaration manque, reste ambiguë, vaut comme exemple ou hypothèse, ou cite quelqu’un sans que l’utilisateur ne l’adopte, laisse-la hors des candidats durables. Une valeur isolée, un simple mot commun ou une juxtaposition ne prouvent pas le sens du souvenir. Pour une correction, garde également le repère du fait corrigé s’il est disponible.
-
-Rends exclusivement une liste JSON conforme au schéma. Rends [] lorsqu’aucune proposition ne satisfait ces conditions.
+Pour chaque proposition, rends l’identifiant du message, la citation exacte de l’énoncé entier, ses offsets si disponibles, le sujet, l’attribut, la valeur, le type d’énoncé, la portée proposée et l’information remplacée si elle est identifiable. Conserve les négations et le contexte d’une préférence. Rends [] si aucune affirmation durable n’est appuyée par le texte.
 
 MESSAGE_UTILISATEUR : {exchange}
 """,

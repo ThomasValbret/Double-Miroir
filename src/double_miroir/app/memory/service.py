@@ -39,6 +39,130 @@ def _utcnow() -> datetime:
 
 _TOKEN_RE = re.compile(r"[A-Za-zÀ-ÿ0-9_]{3,}")
 
+# Lightweight French/function-word filter for FTS term extraction.
+_SEARCH_STOPWORDS = frozenset(
+    {
+        "les",
+        "des",
+        "une",
+        "dans",
+        "pour",
+        "avec",
+        "sur",
+        "que",
+        "qui",
+        "est",
+        "sont",
+        "pas",
+        "plus",
+        "mais",
+        "donc",
+        "comme",
+        "cette",
+        "ces",
+        "mon",
+        "ma",
+        "mes",
+        "ton",
+        "ta",
+        "tes",
+        "son",
+        "sa",
+        "ses",
+        "nos",
+        "vos",
+        "leur",
+        "leurs",
+        "aux",
+        "du",
+        "de",
+        "la",
+        "le",
+        "un",
+        "et",
+        "ou",
+        "en",
+        "ce",
+        "se",
+        "ne",
+        "je",
+        "tu",
+        "il",
+        "elle",
+        "nous",
+        "vous",
+        "ils",
+        "elles",
+        "me",
+        "te",
+        "lui",
+        "au",
+        "par",
+        "si",
+        "quand",
+        "comment",
+        "pourquoi",
+        "quoi",
+        "dont",
+        "où",
+        "rappelle",
+        "souvenir",
+        "mémoire",
+        "memoire",
+        "dis",
+        "moi",
+        "peux",
+        "pouvez",
+        "voudrais",
+        "svp",
+        "merci",
+        "bonjour",
+        "hello",
+        "the",
+        "and",
+        "for",
+        "with",
+        "that",
+        "this",
+        "from",
+        "your",
+        "have",
+        "what",
+        "when",
+        "where",
+        "please",
+        "about",
+        "into",
+        "than",
+        "then",
+        "them",
+        "they",
+        "were",
+        "been",
+        "being",
+    }
+)
+
+
+def useful_search_terms(
+    query: str,
+    *,
+    max_terms: int = 8,
+    min_len: int = 3,
+) -> list[str]:
+    """Extract budgeted content terms — never ship a whole natural phrase to FTS."""
+    tokens = _TOKEN_RE.findall((query or "").lower())
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        if len(tok) < min_len or tok in _SEARCH_STOPWORDS or tok in seen:
+            continue
+        seen.add(tok)
+        out.append(tok)
+        if len(out) >= max_terms:
+            break
+    return out
+
 
 def stable_subject_key(
     *,
@@ -609,21 +733,39 @@ class MemoryService:
             status_filter = {MemoryStatus(s) for s in statuses}
 
         # Prefer filtered SQL when querying — avoid loading every row.
+        # Chat path uses useful terms (not the whole natural phrase) under budget.
         sql_ids: list[UUID] | None = None
+        search_terms = useful_search_terms(query) if q else []
+        sql_query = " ".join(search_terms) if search_terms else query
         if self._store is not None and q and hasattr(self._store, "lexical_search"):
             try:
                 status_values = [s.value for s in status_filter] if not include_history else None
-                sql_ids = list(
-                    self._store.lexical_search(
-                        profile_id=profile_id,
-                        query=query,
-                        project_id=project_id,
-                        statuses=status_values,
-                        limit=max(limit, 32),
-                        include_profile_rows=include_profile,
-                        include_project_rows=include_project,
+                try:
+                    sql_ids = list(
+                        self._store.lexical_search(
+                            profile_id=profile_id,
+                            query=sql_query,
+                            project_id=project_id,
+                            statuses=status_values,
+                            limit=max(limit, 32),
+                            include_profile_rows=include_profile,
+                            include_project_rows=include_project,
+                            terms=search_terms or None,
+                        )
                     )
-                )
+                except TypeError:
+                    # Older store signature without ``terms``.
+                    sql_ids = list(
+                        self._store.lexical_search(
+                            profile_id=profile_id,
+                            query=sql_query,
+                            project_id=project_id,
+                            statuses=status_values,
+                            limit=max(limit, 32),
+                            include_profile_rows=include_profile,
+                            include_project_rows=include_project,
+                        )
+                    )
                 self._sql_search_calls += 1
                 for mid in sql_ids:
                     if mid not in self._items:
@@ -713,9 +855,13 @@ class MemoryService:
             return candidates[: max(0, limit)]
 
         # SQL / lexical first. Vectors only when they add unseen hits.
+        # Chat defaults to lexical; hybrid/pgvector is opt-in after a proven gap.
         lexical = [m for m in candidates if self._is_relevant(q, m)]
-        # Recent corrections (higher version) win over older summaries.
-        lexical.sort(key=lambda m: (m.version, m.created_at), reverse=True)
+        # Bounded lexical rank, then recent corrections (higher version).
+        lexical.sort(
+            key=lambda m: (self._lexical_score(q, m), m.version, m.created_at),
+            reverse=True,
+        )
         if not hybrid or self._embeddings is None or len(lexical) >= limit:
             return lexical[: max(0, limit)]
 
@@ -1179,11 +1325,22 @@ class MemoryService:
         blob = f"{item.content} {item.subject_key}".lower()
         if q in blob:
             return True
-        q_tokens = [t for t in _TOKEN_RE.findall(q) if len(t) >= 3]
+        q_tokens = useful_search_terms(q) or [
+            t for t in _TOKEN_RE.findall(q) if len(t) >= 3
+        ]
         if not q_tokens:
             return False
         hits = sum(1 for t in q_tokens if t in blob)
         return (hits / float(len(q_tokens))) >= float(self.relevance_min_overlap)
+
+    def _lexical_score(self, query: str, item: MemoryItem) -> float:
+        """Bounded [0, 1] overlap score for ranking (not a write gate)."""
+        terms = useful_search_terms(query)
+        if not terms:
+            return 0.0
+        blob = f"{item.content} {item.subject_key}".lower()
+        hits = sum(1 for t in terms if t in blob)
+        return min(1.0, hits / float(len(terms)))
 
     @staticmethod
     def _default_subject(

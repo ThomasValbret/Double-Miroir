@@ -52,8 +52,11 @@ class _FakeMemoryStore:
         statuses=None,
         include_profile_rows: bool = True,
         include_project_rows: bool = True,
+        terms=None,
     ):
-        q = (query or "").lower()
+        term_list = [t.lower() for t in (terms or []) if t]
+        if not term_list:
+            term_list = [t for t in (query or "").lower().split() if len(t) >= 3][:8]
         hits = []
         for item in self.list_for_profile(profile_id=profile_id):
             if item.project_id is None and not include_profile_rows:
@@ -65,7 +68,8 @@ class _FakeMemoryStore:
                     continue
             if statuses and item.status.value not in statuses:
                 continue
-            if q and q not in f"{item.content} {item.subject_key}".lower():
+            blob = f"{item.content} {item.subject_key}".lower()
+            if term_list and not any(t in blob for t in term_list):
                 continue
             hits.append(item.id)
             if len(hits) >= limit:

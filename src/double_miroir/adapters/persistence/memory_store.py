@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
@@ -162,10 +163,19 @@ class PostgresMemoryStore:
         statuses: list[str] | None = None,
         include_profile_rows: bool = True,
         include_project_rows: bool = True,
+        terms: list[str] | None = None,
     ) -> list[UUID]:
-        """Filtered lexical SQL — actor/project/status/limit, no full scan."""
+        """Filtered lexical SQL — actor/project/status/limit, no full scan.
+
+        Prefer budgeted content ``terms`` (OR) over a raw natural-language
+        phrase for FTS / ILIKE. Chat stays lexical — no pgvector here.
+        """
         q = (query or "").strip()
-        if not q:
+        term_list = [t.strip().lower() for t in (terms or []) if t and t.strip()]
+        if not term_list and q:
+            # Last resort: split query, never pass a huge phrase as one ILIKE.
+            term_list = [t for t in q.lower().split() if len(t) >= 3][:8]
+        if not term_list:
             return []
 
         clauses = ["profile_id = %s", "purged = false"]
@@ -191,32 +201,62 @@ class PostgresMemoryStore:
             return []
 
         where = " AND ".join(clauses)
-        # Prefer FTS when available; fall back to ILIKE.
-        try:
-            rows = self.pg.fetchall(
-                f"""
-                SELECT id FROM memory_items
-                WHERE {where}
-                  AND to_tsvector('simple', coalesce(content,'') || ' ' || coalesce(subject_key,''))
-                      @@ plainto_tsquery('simple', %s)
-                ORDER BY version DESC, created_at DESC
-                LIMIT %s
-                """,
-                (*params, q, int(limit)),
-            )
-            if rows:
-                return [UUID(str(r[0])) for r in rows]
-        except Exception:
-            pass
+        # Sanitize tokens for to_tsquery (alphanumeric / underscore only).
+        safe_terms = [re.sub(r"[^a-z0-9à-ÿ_]", "", t) for t in term_list]
+        safe_terms = [t for t in safe_terms if t]
+        if not safe_terms:
+            return []
+        tsquery = " | ".join(safe_terms)
+
+        # Prefer FTS (french → simple); rank by overlap then version.
+        for config in ("french", "simple"):
+            try:
+                rows = self.pg.fetchall(
+                    f"""
+                    SELECT id FROM memory_items
+                    WHERE {where}
+                      AND to_tsvector(%s, coalesce(content,'') || ' ' || coalesce(subject_key,''))
+                          @@ to_tsquery(%s, %s)
+                    ORDER BY
+                      ts_rank_cd(
+                        to_tsvector(%s, coalesce(content,'') || ' ' || coalesce(subject_key,'')),
+                        to_tsquery(%s, %s)
+                      ) DESC,
+                      version DESC,
+                      created_at DESC
+                    LIMIT %s
+                    """,
+                    (
+                        *params,
+                        config,
+                        config,
+                        tsquery,
+                        config,
+                        config,
+                        tsquery,
+                        int(limit),
+                    ),
+                )
+                if rows:
+                    return [UUID(str(r[0])) for r in rows]
+            except Exception:
+                continue
+
+        # ILIKE fallback on individual terms (never the whole phrase).
+        like_bits: list[str] = []
+        like_params: list[Any] = []
+        for t in safe_terms:
+            like_bits.append("(content ILIKE %s OR subject_key ILIKE %s)")
+            like_params.extend([f"%{t}%", f"%{t}%"])
         rows = self.pg.fetchall(
             f"""
             SELECT id FROM memory_items
             WHERE {where}
-              AND (content ILIKE %s OR subject_key ILIKE %s)
+              AND ({' OR '.join(like_bits)})
             ORDER BY version DESC, created_at DESC
             LIMIT %s
             """,
-            (*params, f"%{q}%", f"%{q}%", int(limit)),
+            (*params, *like_params, int(limit)),
         )
         return [UUID(str(r[0])) for r in rows]
 

@@ -1383,6 +1383,7 @@ class ConversationService:
             temporary=bool(mem_pol_raw.get("temporary", False)),
         )
         if mem_policy.allow_read:
+            # Chat recall stays lexical (no pgvector) until a proven lexical gap.
             memory_rows = self.memory.search(
                 actor=run.profile_id,
                 profile_id=run.profile_id,
@@ -1390,8 +1391,8 @@ class ConversationService:
                 conversation_id=run.conversation_id,
                 query=memory_query,
                 limit=12,
-                hybrid=True,
-                embedding_provider=self.inference.aux_provider or None,
+                hybrid=False,
+                embedding_provider=None,
                 include_profile=mem_policy.include_profile,
                 include_project=mem_policy.include_project,
             )
@@ -1406,6 +1407,8 @@ class ConversationService:
                 "origin": m.preference_origin.value,
                 "status": m.status.value,
                 "version": m.version,
+                "passage": (m.passage or "")[:240],
+                "excerpt": (m.passage or m.content or "")[:240],
             }
             for m in memory_rows
         ]
