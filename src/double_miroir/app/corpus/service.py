@@ -404,6 +404,8 @@ class CorpusService:
                 for e in candidates
                 if e.source_id in allow
                 or (e.attachment_id and str(e.attachment_id) in allow)
+                or str(e.metadata.get("project_source_id") or "") in allow
+                or str(e.id) in allow
             ]
         scored: list[tuple[float, CorpusEntry]] = []
         for entry in candidates:
@@ -511,12 +513,15 @@ class CorpusService:
         if mode not in {"targeted", "exhaustive"}:
             mode = "targeted"
         budget = budget_chars if mode == "targeted" else max(budget_chars, 24_000)
+        allow = set(selected_source_ids) if selected_source_ids is not None else None
         corpus = [
             e
             for e in self._candidates(profile_id, project_id)
-            if selected_source_ids is None
-            or e.source_id in set(selected_source_ids)
-            or (e.attachment_id and str(e.attachment_id) in set(selected_source_ids))
+            if allow is None
+            or e.source_id in allow
+            or (e.attachment_id and str(e.attachment_id) in allow)
+            or str(e.metadata.get("project_source_id") or "") in allow
+            or str(e.id) in allow
         ]
         # Exhaustive aims at every document; targeted only scores hits under budget.
         hit_limit = 48 if mode == "exhaustive" else 12
@@ -870,8 +875,11 @@ class CorpusService:
         for entry in self._candidates(profile_id, project_id):
             if entry.revoked_at is not None or entry.metadata.get("unreadable"):
                 continue
-            if entry.source_id not in allow and not (
-                entry.attachment_id and str(entry.attachment_id) in allow
+            if (
+                entry.source_id not in allow
+                and not (entry.attachment_id and str(entry.attachment_id) in allow)
+                and str(entry.metadata.get("project_source_id") or "") not in allow
+                and str(entry.id) not in allow
             ):
                 continue
             remaining = max(0, budget_chars - used)

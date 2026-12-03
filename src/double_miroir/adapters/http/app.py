@@ -616,6 +616,16 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             body = await request.json()
             if body.get("revoke"):
                 src = svc.project_sources.revoke(source_id, actor=sess.profile_id)
+                # Revocation invalidates corpus recall for the linked ref.
+                if src.ref_id and getattr(svc, "corpus", None) is not None:
+                    try:
+                        svc.corpus.revoke_source(
+                            actor=sess.profile_id,
+                            profile_id=sess.profile_id,
+                            source_id=str(src.ref_id),
+                        )
+                    except DomainError:
+                        pass
             else:
                 src = svc.project_sources.set_selected(
                     source_id,
