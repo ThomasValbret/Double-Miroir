@@ -173,10 +173,51 @@ def capability_catalog() -> list[dict[str, Any]]:
             "backend": "web_public" if not offline else ("stub_fallback" if stub_fallback else "off"),
         },
         {
-            "id": "multimodal.media",
-            "label": "Image / ASR / TTS",
-            "status": "experimental",
-            "detail": "Stubs démo uniquement — pas de backend média live.",
+            "id": "api.v1.turns",
+            "label": "API /v1/turns",
+            "status": "qualified",
+            "detail": (
+                "Jetons applicatifs révocables (empreinte serveur, secret une fois) ; "
+                "tours idempotents ; état / annulation ; SSE rejouable ; résultat structuré."
+            ),
+        },
+        {
+            "id": "multimodal.vision",
+            "label": "Vision native / OCR",
+            "status": "harness",
+            "detail": (
+                "Parts image typées → vision native si pack.vision ; sinon OCR/texte. "
+                "Harness pixels via mock-alpha ; providers live à qualifier avec clé."
+            ),
+        },
+        {
+            "id": "multimodal.audio",
+            "label": "Audio + transcription éditable",
+            "status": "harness",
+            "detail": (
+                "Enregistrement stocké ; ASR stub auto ; transcript éditable. "
+                "Whisper/live ASR hors qualification tant que provider non branché."
+            ),
+            "demo_stub": True,
+        },
+        {
+            "id": "multimodal.tts",
+            "label": "Synthèse vocale",
+            "status": "harness",
+            "detail": "TTS stub via /v1/audio/speech — pas de voix temps réel (lot séparé).",
+            "demo_stub": True,
+        },
+        {
+            "id": "multimodal.realtime_voice",
+            "label": "Voix temps réel",
+            "status": "unavailable",
+            "detail": "Hors scope Lot 5 — lot séparé.",
+        },
+        {
+            "id": "multimodal.image_gen",
+            "label": "Génération d’images",
+            "status": "unavailable",
+            "detail": "Hors scope Lot 5 — stubs historiques non présentés comme branchés.",
             "demo_stub": True,
         },
         {

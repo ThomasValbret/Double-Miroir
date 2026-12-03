@@ -109,6 +109,8 @@ class ConversationService:
         connectors: Any | None = None,
         artifacts: Any | None = None,
         execution: ExecutionToolStack | None = None,
+        api_tokens: Any | None = None,
+        multimodal: Any | None = None,
     ) -> None:
         self.chat_store = chat_store
         self.workspace = workspace or WorkspaceStore(chat_store=chat_store)
@@ -154,6 +156,19 @@ class ConversationService:
 
             auth = AuthService(chat_store=chat_store)
         self.auth = auth
+        if api_tokens is None:
+            from double_miroir.app.api_tokens import ApiTokenService
+
+            api_tokens = ApiTokenService()
+        self.api_tokens = api_tokens
+        if multimodal is None:
+            from double_miroir.app.multimodal import MultimodalService
+
+            multimodal = MultimodalService()
+        self.multimodal = multimodal
+        from double_miroir.app.turns import TurnService
+
+        self.turns = TurnService(self)
         self.compaction_store = compaction_store or InMemoryCompactionStore()
         if corpus is None:
             from double_miroir.app.corpus import CorpusService
@@ -1260,6 +1275,12 @@ class ConversationService:
             current_user_text=str(working.get("raw_user_message") or run.goal),
         )
         working["provider_messages"] = provider_messages
+        # Lot 5: native vision parts (when staged by /v1/turns) replace last user content.
+        if working.get("vision_mode") == "native" and working.get("vision_parts"):
+            from double_miroir.app.turns.service import inject_vision_after_assemble
+
+            inject_vision_after_assemble(working)
+            provider_messages = list(working.get("provider_messages") or provider_messages)
         working["provider_request_hash"] = ContextBuilder.hash_provider_messages(
             provider_messages
         )

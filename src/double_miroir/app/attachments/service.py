@@ -75,6 +75,9 @@ class AttachmentRecord:
     provenance: dict[str, Any] = field(default_factory=dict)
     rights: dict[str, Any] = field(default_factory=lambda: {"mode": "read", "owner_only": True})
     segment_version: int = 1
+    transcript: str | None = None
+    transcript_edited: bool = False
+    modality: str = ""
     created_at: datetime = field(default_factory=_utcnow)
     updated_at: datetime = field(default_factory=_utcnow)
     revoked_at: datetime | None = None
@@ -96,6 +99,9 @@ class AttachmentRecord:
             "provenance": self.provenance,
             "rights": self.rights,
             "segment_version": self.segment_version,
+            "transcript": self.transcript,
+            "transcript_edited": self.transcript_edited,
+            "modality": self.modality,
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
             "revoked_at": self.revoked_at.isoformat() if self.revoked_at else None,
@@ -161,6 +167,11 @@ class AttachmentService:
             **(provenance or {}),
         }
         rights_payload = rights or {"mode": "read", "owner_only": True}
+        modality = ""
+        if parsed.format == "image":
+            modality = "image"
+        elif parsed.format == "audio":
+            modality = "audio"
         record = AttachmentRecord(
             id=att_id,
             profile_id=profile_id,
@@ -177,7 +188,22 @@ class AttachmentService:
             provenance=prov,
             rights=rights_payload,
             segment_version=1,
+            modality=modality,
         )
+        # Audio: auto stub transcription (editable later).
+        if modality == "audio":
+            from double_miroir.app.multimodal.transcription import StubTranscriptionProvider
+
+            asr = StubTranscriptionProvider().transcribe(
+                audio_ref=storage_ref,
+                profile_id=profile_id,
+            )
+            record.transcript = str(asr.get("text") or "")
+            record.parse_result = {
+                **record.parse_result,
+                "transcript": record.transcript,
+                "asr": {"provider": asr.get("provider"), "stub": True},
+            }
         self._items[att_id] = record
         self._blobs[att_id] = content
         self.store.upsert(record)
@@ -272,6 +298,28 @@ class AttachmentService:
         item.updated_at = item.revoked_at
         self._items[attachment_id] = item
         self.store.revoke(attachment_id)
+        self.store.upsert(item)
+        return item
+
+    def set_transcript(
+        self,
+        attachment_id: UUID,
+        *,
+        actor: UUID,
+        transcript: str,
+        edited: bool = True,
+    ) -> AttachmentRecord:
+        item = self.get(attachment_id, actor=actor)
+        item.transcript = str(transcript)
+        item.transcript_edited = bool(edited)
+        item.updated_at = _utcnow()
+        item.modality = item.modality or "audio"
+        item.parse_result = {
+            **(item.parse_result or {}),
+            "transcript": item.transcript,
+            "transcript_edited": item.transcript_edited,
+        }
+        self._items[attachment_id] = item
         self.store.upsert(item)
         return item
 

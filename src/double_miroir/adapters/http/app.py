@@ -1834,6 +1834,198 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             status_code=404,
         )
 
+    # --- Lot 5: API tokens + /v1/turns + modalities ---------------------------------
+
+    async def create_api_token(request: Request) -> Response:
+        try:
+            actor = _require_actor(request, svc)
+            if actor.kind != "session":
+                return _json_error(
+                    DomainError("create api token requires a user session"), 403
+                )
+            body = await request.json()
+            rec, secret = svc.api_tokens.create(
+                account_id=actor.account_id,
+                profile_id=actor.profile_id,
+                name=str(body.get("name") or "api"),
+                scopes=body.get("scopes") or {},
+                ttl_hours=body.get("ttl_hours"),
+                rate_limit_per_minute=body.get("rate_limit_per_minute", 60),
+            )
+        except DomainError as exc:
+            status = 401 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        payload = rec.public_dict()
+        payload["secret"] = secret  # revealed once
+        payload["secret_revealed"] = True
+        payload["warning"] = "Store the secret now — it will not be shown again."
+        return JSONResponse(payload, status_code=201)
+
+    async def list_api_tokens(request: Request) -> Response:
+        try:
+            actor = _require_actor(request, svc)
+            rows = svc.api_tokens.list_for_profile(actor.profile_id)
+        except DomainError as exc:
+            return _json_error(exc, 401)
+        return JSONResponse({"tokens": [r.public_dict() for r in rows]})
+
+    async def revoke_api_token(request: Request) -> Response:
+        token_id = UUID(request.path_params["token_id"])
+        try:
+            actor = _require_actor(request, svc)
+            rec = svc.api_tokens.revoke(token_id, actor=actor.profile_id)
+        except DomainError as exc:
+            status = 403 if isinstance(exc, IsolationError) else 404
+            return _json_error(exc, status)
+        return JSONResponse(rec.public_dict())
+
+    async def v1_create_turn(request: Request) -> Response:
+        try:
+            actor = _require_actor(request, svc)
+            body = await request.json()
+            attachment_ids = [UUID(str(a)) for a in (body.get("attachment_ids") or [])]
+            source_ids = [UUID(str(a)) for a in (body.get("source_ids") or [])]
+            conn_raw = body.get("connection_id")
+            conv_raw = body.get("conversation_id")
+            proj_raw = body.get("project_id")
+            out = svc.turns.create_turn(
+                actor=actor.profile_id,
+                content=body.get("content"),
+                parts=body.get("parts"),
+                attachment_ids=attachment_ids or None,
+                conversation_id=UUID(str(conv_raw)) if conv_raw else None,
+                project_id=UUID(str(proj_raw)) if proj_raw else None,
+                source_ids=source_ids or None,
+                title=body.get("title"),
+                provider=body.get("provider", "mock-alpha"),
+                model=str(body.get("model") or ""),
+                effort=str(body.get("effort") or "auto"),
+                connection_id=UUID(str(conn_raw)) if conn_raw else None,
+                max_output_tokens=body.get("max_output_tokens"),
+                idempotency_key=body.get("idempotency_key")
+                or request.headers.get("Idempotency-Key"),
+                api_token=actor.api_token,
+            )
+        except (KeyError, ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            if isinstance(exc, NotFoundError):
+                status = 404
+            return _json_error(exc, status)
+        return JSONResponse(out, status_code=201)
+
+    async def v1_get_turn(request: Request) -> Response:
+        turn_id = UUID(request.path_params["turn_id"])
+        try:
+            actor = _require_actor(request, svc)
+            wait = request.query_params.get("wait") == "1"
+            if wait:
+                deadline = time.time() + 30.0
+                while time.time() < deadline:
+                    run = svc.assert_run_access(turn_id, actor=actor.profile_id)
+                    if run.state in TERMINAL_STATES:
+                        break
+                    time.sleep(0.05)
+            out = svc.turns.get_turn(turn_id, actor=actor.profile_id)
+        except DomainError as exc:
+            status = 404 if isinstance(exc, NotFoundError) else 401
+            if isinstance(exc, IsolationError):
+                status = 403
+            return _json_error(exc, status)
+        return JSONResponse(out)
+
+    async def v1_cancel_turn(request: Request) -> Response:
+        turn_id = UUID(request.path_params["turn_id"])
+        try:
+            actor = _require_actor(request, svc)
+            out = svc.turns.cancel(turn_id, actor=actor.profile_id)
+        except DomainError as exc:
+            status = 404 if isinstance(exc, NotFoundError) else 401
+            if isinstance(exc, IsolationError):
+                status = 403
+            return _json_error(exc, status)
+        return JSONResponse(out)
+
+    async def v1_turn_events(request: Request) -> Response:
+        turn_id = UUID(request.path_params["turn_id"])
+        cursor_raw = request.query_params.get("cursor") or request.headers.get(
+            "Last-Event-ID", "0"
+        )
+        try:
+            cursor = int(cursor_raw)
+        except ValueError:
+            return _json_error(DomainError("invalid cursor"), 400)
+        try:
+            actor = _require_actor(request, svc)
+            svc.assert_run_access(turn_id, actor=actor.profile_id)
+        except DomainError as exc:
+            status = 404 if isinstance(exc, NotFoundError) else 401
+            if isinstance(exc, IsolationError):
+                status = 403
+            return _json_error(exc, status)
+        svc.ensure_executor(turn_id)
+
+        def event_stream() -> Any:
+            last = cursor
+            idle_rounds = 0
+            while True:
+                for event in svc.events_since(turn_id, last):
+                    last = event.seq
+                    idle_rounds = 0
+                    yield format_sse(event)
+                run = svc.get_run(turn_id)
+                if run.state in TERMINAL_STATES:
+                    for event in svc.events_since(turn_id, last):
+                        last = event.seq
+                        yield format_sse(event)
+                    break
+                idle_rounds += 1
+                if idle_rounds > 6000:
+                    break
+                time.sleep(0.05)
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    async def patch_attachment_transcript(request: Request) -> Response:
+        attachment_id = UUID(request.path_params["attachment_id"])
+        try:
+            actor = _require_actor(request, svc)
+            body = await request.json()
+            rec = svc.attachments.set_transcript(
+                attachment_id,
+                actor=actor.profile_id,
+                transcript=str(body.get("transcript") or ""),
+                edited=True,
+            )
+        except DomainError as exc:
+            status = 403 if isinstance(exc, IsolationError) else 404
+            return _json_error(exc, status)
+        return JSONResponse(rec.to_dict())
+
+    async def v1_audio_speech(request: Request) -> Response:
+        """TTS when supported — stub harness (not realtime voice)."""
+        try:
+            actor = _require_actor(request, svc)
+            body = await request.json()
+            text = str(body.get("text") or "").strip()
+            if not text:
+                raise DomainError("text required")
+            out = svc.multimodal.synthesize(
+                text,
+                actor=actor.profile_id,
+                project_id=UUID(str(body["project_id"])) if body.get("project_id") else None,
+                voice=str(body.get("voice") or "neutral"),
+            )
+            out["capability"] = "multimodal.tts"
+            out["realtime"] = False
+        except DomainError as exc:
+            status = 401 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse(out, status_code=201)
+
     routes = [
         Route("/health", health),
         Route("/auth/pubkey", auth_pubkey),
@@ -1915,6 +2107,19 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             revoke_attachment,
             methods=["POST"],
         ),
+        Route(
+            "/attachments/{attachment_id}/transcript",
+            patch_attachment_transcript,
+            methods=["PATCH"],
+        ),
+        Route("/api/tokens", list_api_tokens, methods=["GET"]),
+        Route("/api/tokens", create_api_token, methods=["POST"]),
+        Route("/api/tokens/{token_id}/revoke", revoke_api_token, methods=["POST"]),
+        Route("/v1/turns", v1_create_turn, methods=["POST"]),
+        Route("/v1/turns/{turn_id}", v1_get_turn, methods=["GET"]),
+        Route("/v1/turns/{turn_id}/cancel", v1_cancel_turn, methods=["POST"]),
+        Route("/v1/turns/{turn_id}/events", v1_turn_events, methods=["GET"]),
+        Route("/v1/audio/speech", v1_audio_speech, methods=["POST"]),
         Route("/isolation", isolation_status, methods=["GET"]),
         Route("/corpus/ingest", corpus_ingest, methods=["POST"]),
         Route("/corpus/query", corpus_query, methods=["POST"]),
@@ -1974,14 +2179,52 @@ def create_app(service: ConversationService | None = None) -> Starlette:
     return app
 
 
+class _ActorAuth:
+    """Session cookie/Bearer or application API token (Lot 5)."""
+
+    __slots__ = ("profile_id", "account_id", "kind", "api_token", "session")
+
+    def __init__(
+        self,
+        *,
+        profile_id: UUID,
+        account_id: UUID,
+        kind: str,
+        api_token: Any = None,
+        session: Any = None,
+    ) -> None:
+        self.profile_id = profile_id
+        self.account_id = account_id
+        self.kind = kind
+        self.api_token = api_token
+        self.session = session
+
+
 def _require_session(request: Request, svc: ConversationService):
+    """Backward-compatible: returns AuthSession or ActorAuth with same profile_id."""
+    return _require_actor(request, svc)
+
+
+def _require_actor(request: Request, svc: ConversationService) -> _ActorAuth:
     token = _bearer(request)
     if not token:
-        # Allow unauthenticated only when explicitly enabled (legacy demos).
-        if os.environ.get("DM_AUTH_OPTIONAL") == "1":
-            raise IsolationError("authentication required")
         raise IsolationError("authentication required")
-    return svc.auth.resolve_token(token)
+    # Application API tokens (dm_live_…) — no cookie required.
+    if token.startswith("dm_live_"):
+        rec = svc.api_tokens.resolve(token)
+        return _ActorAuth(
+            profile_id=rec.profile_id,
+            account_id=rec.account_id,
+            kind="api_token",
+            api_token=rec,
+        )
+    sess = svc.auth.resolve_token(token)
+    return _ActorAuth(
+        profile_id=sess.profile_id,
+        account_id=sess.account_id,
+        kind="session",
+        session=sess,
+    )
 
 
 def _secure_cookie() -> bool:

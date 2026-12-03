@@ -92,14 +92,22 @@ POST /projects  GET /projects  GET|PATCH /projects/{id}
 GET|POST /projects/{id}/sources
 POST /conversations  GET /conversations
 POST /conversations/{id}/messages
-GET  /runs/{id}/events   # SSE
+GET  /runs/{id}/events   # SSE (Bearer session OK, cookie optionnel)
 POST /attachments   # multi-file
 GET  /attachments
 GET  /attachments/{id}/download
 GET  /attachments/{id}/preview
 POST /attachments/{id}/save-to-project
 GET  /attachments/{id}/segments
+PATCH /attachments/{id}/transcript   # audio transcript éditable
 POST /attachments/{id}/revoke
+GET|POST /api/tokens                 # jetons applicatifs (secret révélé une fois)
+POST /api/tokens/{id}/revoke
+POST /v1/turns                       # même ConversationService que la SPA
+GET  /v1/turns/{id}                  # état + résultat structuré (?wait=1)
+POST /v1/turns/{id}/cancel
+GET  /v1/turns/{id}/events           # SSE rejouable (cursor / Last-Event-ID)
+POST /v1/audio/speech                # TTS harness (pas de voix temps réel)
 GET  /isolation
 POST /corpus/ingest  POST /corpus/query  GET /corpus/stats
 GET|POST /connectors/local-folder
@@ -115,15 +123,28 @@ POST /artifacts/{id}/restore
 GET  /artifacts/{id}/preview
 ```
 
+### API `/v1/turns` (Lot 5)
+
+1. Session UI → `POST /api/tokens` (scopes conversation/projet/sources/plafond/effort/providers) → secret `dm_live_…` + empreinte serveur `fp_…` (secret non rejouable).
+2. Client sans cookie : `Authorization: Bearer dm_live_…` sur `/v1/turns` + SSE.
+3. Parties typées `text|image|audio` ; vision native si `pack.vision`, sinon OCR/texte ; audio → transcription (stub éditable).
+4. Résultat : `effective_model`, `references`, `files`, `counters`, modalités.
+5. Exemple : `python scripts/v1_turns_client.py --self-test` ou `DM_API_TOKEN=… python scripts/v1_turns_client.py "…"`.
+
+Voix temps réel et génération d’images = hors scope (lots séparés) — marquées `unavailable` dans `/capabilities`.
+
 ## Layout (nouveautés 0.9)
 
 - `scripts/install.sh`, `scripts/init_db.sh`, `docker-compose.yml`
-- `db/migrations/008_auth_attachments_embeddings.sql`, `db/seed/`
+- `db/migrations/008_auth_attachments_embeddings.sql` … `017_lot5_api_tokens_modalities.sql`, `db/seed/`
 - `app/auth` — scrypt + envelope RSA + sessions
+- `app/api_tokens` — jetons applicatifs révocables (empreinte serveur)
+- `app/turns` + `app/modalities` — façade `/v1/turns` + parties typées
 - `app/embeddings` — provider field (gemini / openai-compat / ollama / local)
 - `app/classifiers` — intent/labels via gateway provider
-- `app/attachments` — pipeline déterministe avant LLM + bibliothèque
-- `adapters/http/static` — UI embarquée
+- `app/attachments` — pipeline déterministe avant LLM + bibliothèque + transcript audio
+- `adapters/http/static` — UI embarquée (onglet Capacités = statut réel)
+- `scripts/v1_turns_client.py` — client sans cookie
 - Mémoire hybride (lexical + embeddings) branchée sur `ContextBuilder` / harness §3.3
 
 ## Status (réel vs stub)
@@ -154,5 +175,10 @@ GET  /artifacts/{id}/preview
 | `code.exec` in chat registry | Real: workspace R/W, host.command allowlist, receipts, network off by default |
 | Durable assets (attachments + artifacts) | Real: PG metadata + local volume (`LocalObjectStore`) for bytes |
 | Canvas pins next-turn | Real: persisted (`canvas_pins`) ; version injected after restart |
+| Application API tokens | Real: hash + fingerprint server-side ; revoke ; rate limit ; scopes |
+| `/v1/turns` over same harness | Real: create / state / cancel / SSE replay ; structured result |
+| Typed modalities (vision / OCR / audio) | Real path: native vision when pack.vision (mock-alpha pixel harness) ; OCR fallback ; audio transcript editable ; live vision/ASR providers still to qualify |
+| TTS `/v1/audio/speech` | Harness stub — not realtime voice |
+| Realtime voice / image generation | Out of scope Lot 5 (`unavailable` in capabilities) |
 | Object/vector durable PG | Partially: SQL + local volume for objects; vectors optional pgvector |
 | Connectors OAuth calendar/mail stubs | Still stubs (prior phases) |

@@ -118,12 +118,12 @@ class PostgresAttachmentStore:
               id, profile_id, project_id, filename, content_type, byte_size,
               content_hash, storage_ref, format, parse_status, parse_result,
               untrusted, provenance, rights, segment_version, created_at, updated_at,
-              revoked_at
+              revoked_at, transcript, transcript_edited, modality
             ) VALUES (
               %s, %s, %s, %s, %s, %s,
               %s, %s, %s, %s, %s::jsonb,
               %s, %s::jsonb, %s::jsonb, %s, %s, %s,
-              %s
+              %s, %s, %s, %s
             )
             ON CONFLICT (id) DO UPDATE SET
               project_id = EXCLUDED.project_id,
@@ -140,7 +140,10 @@ class PostgresAttachmentStore:
               rights = EXCLUDED.rights,
               segment_version = EXCLUDED.segment_version,
               updated_at = EXCLUDED.updated_at,
-              revoked_at = EXCLUDED.revoked_at
+              revoked_at = EXCLUDED.revoked_at,
+              transcript = EXCLUDED.transcript,
+              transcript_edited = EXCLUDED.transcript_edited,
+              modality = EXCLUDED.modality
             """,
             (
                 str(record.id),
@@ -161,6 +164,9 @@ class PostgresAttachmentStore:
                 record.created_at,
                 record.updated_at,
                 record.revoked_at,
+                record.transcript,
+                bool(record.transcript_edited),
+                record.modality or "",
             ),
         )
 
@@ -170,7 +176,7 @@ class PostgresAttachmentStore:
             SELECT id, profile_id, project_id, filename, content_type, byte_size,
                    content_hash, storage_ref, format, parse_status, parse_result,
                    untrusted, provenance, rights, segment_version, created_at,
-                   updated_at, revoked_at
+                   updated_at, revoked_at, transcript, transcript_edited, modality
             FROM attachments WHERE id = %s
             """,
             (str(attachment_id),),
@@ -190,7 +196,7 @@ class PostgresAttachmentStore:
             SELECT id, profile_id, project_id, filename, content_type, byte_size,
                    content_hash, storage_ref, format, parse_status, parse_result,
                    untrusted, provenance, rights, segment_version, created_at,
-                   updated_at, revoked_at
+                   updated_at, revoked_at, transcript, transcript_edited, modality
             FROM attachments
             WHERE profile_id = %s
         """
@@ -264,6 +270,9 @@ class PostgresAttachmentStore:
         return [self._row_to_segment(r) for r in rows]
 
     def _row_to_record(self, r: tuple[Any, ...]) -> AttachmentRecord:
+        transcript = str(r[18]) if len(r) > 18 and r[18] is not None else None
+        transcript_edited = bool(r[19]) if len(r) > 19 else False
+        modality = str(r[20] or "") if len(r) > 20 else ""
         return AttachmentRecord(
             id=UUID(str(r[0])),
             profile_id=UUID(str(r[1])),
@@ -283,6 +292,9 @@ class PostgresAttachmentStore:
             created_at=_parse_dt(r[15]),
             updated_at=_parse_dt(r[16]),
             revoked_at=_parse_dt(r[17]) if r[17] else None,
+            transcript=transcript,
+            transcript_edited=transcript_edited,
+            modality=modality,
         )
 
     def _row_to_segment(self, r: tuple[Any, ...]) -> AttachmentSegment:

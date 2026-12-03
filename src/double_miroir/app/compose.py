@@ -38,10 +38,12 @@ def compose_service(
 
     from pathlib import Path
 
+    from double_miroir.adapters.persistence.api_token_store import PostgresApiTokenStore
     from double_miroir.adapters.persistence.artifact_store import PostgresArtifactStore
     from double_miroir.adapters.persistence.attachment_store import PostgresAttachmentStore
     from double_miroir.adapters.persistence.connection_store import PostgresConnectionStore
     from double_miroir.adapters.persistence.object_store import LocalObjectStore
+    from double_miroir.app.api_tokens import ApiTokenService
     from double_miroir.app.artifacts.manager import ArtifactManager
     from double_miroir.app.attachments import AttachmentService
     from double_miroir.app.connections.materialize import sync_connection_to_gateway
@@ -63,6 +65,7 @@ def compose_service(
     artifacts = ArtifactManager(store=object_store, artifact_store=artifact_store)
     corpus = CorpusService(attachments=attachments)
     auth = AuthService(chat_store=store)
+    api_tokens = ApiTokenService(store=PostgresApiTokenStore(pg))
     workspace = WorkspaceStore(chat_store=store)
     journal = EventJournal(store=PostgresJournalStore(store))
     orchestrator = RunOrchestrator(journal=journal, chat_store=store)
@@ -70,6 +73,7 @@ def compose_service(
     connections.bootstrap_from_env()
     kwargs = {
         "auth": auth,
+        "api_tokens": api_tokens,
         "workspace": workspace,
         "orchestrator": orchestrator,
         "chat_store": store,

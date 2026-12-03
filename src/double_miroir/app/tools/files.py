@@ -21,6 +21,7 @@ class FileFormat(StrEnum):
     HTML = "html"
     PDF = "pdf"
     IMAGE = "image"
+    AUDIO = "audio"
     ARCHIVE = "archive"
     BINARY = "binary"
     UNKNOWN = "unknown"
@@ -39,6 +40,12 @@ _EXT_MAP: dict[str, FileFormat] = {
     ".jpeg": FileFormat.IMAGE,
     ".gif": FileFormat.IMAGE,
     ".webp": FileFormat.IMAGE,
+    ".wav": FileFormat.AUDIO,
+    ".mp3": FileFormat.AUDIO,
+    ".m4a": FileFormat.AUDIO,
+    ".ogg": FileFormat.AUDIO,
+    ".flac": FileFormat.AUDIO,
+    ".webm": FileFormat.AUDIO,
     ".zip": FileFormat.ARCHIVE,
     ".tar": FileFormat.ARCHIVE,
     ".gz": FileFormat.ARCHIVE,
@@ -59,6 +66,12 @@ def detect_format(filename: str, *, content: bytes | None = None) -> dict[str, A
         elif content.startswith(b"\x89PNG"):
             fmt = FileFormat.IMAGE
             magic_hint = "png"
+        elif content.startswith(b"RIFF") and b"WAVE" in content[:16]:
+            fmt = FileFormat.AUDIO
+            magic_hint = "wav"
+        elif content.startswith(b"ID3") or content[:2] == b"\xff\xfb":
+            fmt = FileFormat.AUDIO
+            magic_hint = "mp3"
         elif content.startswith(b"PK\x03\x04"):
             fmt = FileFormat.ARCHIVE
             magic_hint = "zip"

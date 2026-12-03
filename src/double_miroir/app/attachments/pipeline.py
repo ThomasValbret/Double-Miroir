@@ -79,6 +79,8 @@ class AttachmentPipeline:
             return self._parse_pdf(content)
         if fmt is FileFormat.IMAGE:
             return self._parse_image(filename, content)
+        if fmt is FileFormat.AUDIO:
+            return self._parse_audio(filename, content)
         return ParseResult(
             ok=False,
             format=fmt.value,
@@ -341,6 +343,25 @@ class AttachmentPipeline:
                 "zones": zones,
             },
             references=[{"kind": "image_zone", "zone_id": z["zone_id"]} for z in zones],
+        )
+
+    def _parse_audio(self, filename: str, content: bytes) -> ParseResult:
+        """Recorded audio — bytes kept; transcript filled later (ASR / edit)."""
+        digest = __import__("hashlib").sha256(content).hexdigest()[:16]
+        return ParseResult(
+            ok=True,
+            format=FileFormat.AUDIO.value,
+            text="",
+            structure={
+                "kind": "audio",
+                "filename": PurePosixPath(filename).name,
+                "byte_size": len(content),
+                "digest": digest,
+                "stub": True,
+            },
+            ocr=None,
+            references=[{"kind": "audio", "digest": digest}],
+            segments=[],
         )
 
     @staticmethod
