@@ -142,9 +142,10 @@ def test_sse_second_subscriber_does_not_double_finalize():
     assert sum(1 for m in messages if m.role.value == "assistant") == 1
 
 
-@pytest.mark.skipif(not os.environ.get("DATABASE_URL"), reason="DATABASE_URL required")
 def test_seed_admin_shared_store_login_and_chat_persist():
-    dsn = os.environ["DATABASE_URL"]
+    from helpers_ci import require_database_url
+
+    dsn = require_database_url()
     os.environ["DM_ALLOW_PLAIN_PASSWORD"] = "1"
     email = f"admin-{uuid4().hex[:8]}@localhost"
     password = "change-me-now"

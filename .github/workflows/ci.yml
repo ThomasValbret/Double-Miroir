@@ -5,8 +5,15 @@ on:
     branches: [main, "cursor/**"]
   pull_request:
 
+env:
+  # Loopback providers A/B must not be swallowed by inherited proxies.
+  NO_PROXY: "127.0.0.1,localhost,::1"
+  no_proxy: "127.0.0.1,localhost,::1"
+
 jobs:
-  test:
+  # --- 13.2 Tests rapides sans DB ---
+  unit:
+    name: unit (no DB)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,7 +22,13 @@ jobs:
           python-version: "3.12"
       - name: Install
         run: pip install -e ".[dev]"
-      - name: Smoke tests
+      - name: Assert no DATABASE_URL (suite must stay green without PG)
+        run: |
+          if [ -n "${DATABASE_URL:-}" ]; then
+            echo "unit job must not inherit DATABASE_URL" >&2
+            exit 1
+          fi
+      - name: Pytest (no DB — PG tests skip, not fail)
         run: pytest -q
       - name: Demo CLI
         run: |
@@ -27,13 +40,163 @@ jobs:
           dm demo-research
           dm demo-ops
           dm seed-admin --email ci@localhost --password 'ci-password-ok'
-      - name: Gemini smoke (optional)
+
+  # --- 13.2 PostgreSQL réel + migrations + recomposition ---
+  postgres:
+    name: postgres + migrations
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: pgvector/pgvector:pg16
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          POSTGRES_USER: double_miroir
+          POSTGRES_PASSWORD: double_miroir
+          POSTGRES_DB: double_miroir
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U double_miroir -d double_miroir"
+          --health-interval 3s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://double_miroir:double_miroir@127.0.0.1:5432/double_miroir
+      DM_REQUIRE_DATABASE: "1"
+      DM_ALLOW_PLAIN_PASSWORD: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -e ".[dev]"
+      - name: Fail if DATABASE_URL missing (job must not soft-skip)
         run: |
-          if [ -n "${GEMINI_API_KEY:-}" ]; then
-            dm smoke-gemini
+          test -n "${DATABASE_URL}" || { echo "DATABASE_URL required" >&2; exit 1; }
+      - name: Migrate empty DB
+        run: dm migrate --database-url "$DATABASE_URL"
+      - name: PG durable recipes (compose restart + shared volume)
+        run: |
+          pytest -q \
+            tests/test_realign_sources_durables.py \
+            tests/test_chat_reliability.py
+
+  # --- 13.2 Transport providers A/B locaux + NO_PROXY ---
+  transport:
+    name: transport A/B + adapters
+    runs-on: ubuntu-latest
+    env:
+      # Explicit: clear inherited proxies for loopback SSE/HTTP captures.
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      http_proxy: ""
+      https_proxy: ""
+      ALL_PROXY: ""
+      all_proxy: ""
+      NO_PROXY: "127.0.0.1,localhost,::1"
+      no_proxy: "127.0.0.1,localhost,::1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -e ".[dev]"
+      - name: A/B loopback + adapter matrix + connexions
+        run: |
+          pytest -q \
+            tests/test_contre_audit_lot1_admission.py \
+            tests/test_lot2_connections.py \
+            tests/test_realign_lot_prompts.py \
+            tests/test_required_providers.py \
+            tests/test_unified_harness.py
+
+  # --- 13.2 Chromium : surfaces HTTP produit ; dump-dom si chrome dispo ---
+  chromium:
+    name: chromium / HTTP surfaces
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -e ".[dev]"
+      - name: Produit HTTP (TestClient = même contrat UI/API)
+        run: |
+          pytest -q \
+            tests/test_contre_audit_lot2_rail_sse.py \
+            tests/test_realign_lot_rail.py \
+            tests/test_realign_lot_admission.py \
+            tests/test_etape5_product_surface.py \
+            tests/test_lot5_api_modalities.py
+      - name: Chromium dump-dom (optionnel — documenté si absent)
+        run: |
+          if command -v google-chrome >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1; then
+            bash scripts/ci_chromium_smoke.sh
           else
-            echo "GEMINI_API_KEY not set in CI secrets — skip live smoke"
+            echo "chromium_status=not_installed"
+            echo "Chromium absent sur le runner — surfaces couvertes via TestClient ci-dessus."
+            echo "Recette navigateur locale : scripts/ci_chromium_smoke.sh (google-chrome / chromium)."
           fi
 
+  # --- 13.2 Effets et fichiers ---
+  effects:
+    name: effects + files
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -e ".[dev]"
+      - name: Isolation / host.command / Unicode / cancel
+        run: |
+          pytest -q \
+            tests/test_contre_audit_lot6_execution.py \
+            tests/test_lot4_code_executable_assets.py \
+            tests/test_phase4_sandbox_git.py \
+            tests/test_realign_lot_rail.py
+
+  # --- 13.2 Coût 8 tours + qualité hors facturation ---
+  cost:
+    name: cost 8-tours + corpus/memory
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -e ".[dev]"
+      - name: Witness 8 tours + CallPort + mémoire/corpus
+        run: |
+          pytest -q \
+            tests/test_realign_lot_cout.py \
+            tests/test_contre_audit_lot7_9_api_cout_prompts.py \
+            tests/test_realign_lot_memoire.py \
+            tests/test_realign_lot_corpus.py \
+            tests/test_lot3_usage_cache.py
+
+  # --- 13.2 Smokes live facultatifs (séparés, non bloquants) ---
+  live-smokes:
+    name: live smokes (optional)
+    runs-on: ubuntu-latest
+    # Never block merge on missing keys / provider outage.
+    continue-on-error: true
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      # Bound budget for optional live — prefer skip over spend when unset.
+      DM_LIVE_SMOKE_MAX_USD: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -e ".[dev]"
+      - name: Bounded live smokes
+        run: bash scripts/ci_live_smokes.sh

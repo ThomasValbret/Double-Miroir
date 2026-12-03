@@ -47,8 +47,24 @@ Demos / tests :
 dm demo-run && dm demo-chat && dm demo-read && dm demo-exec
 dm demo-memory && dm demo-research && dm demo-ops
 dm smoke-gemini   # utilise GEMINI_API_KEY / GOOGLE_API_KEY de l'env (jamais loggée)
-pytest -q
+pytest -q         # sans DATABASE_URL : tests PG skippés
 ```
+
+### CI (Partie IV)
+
+Jobs distincts dans `.github/workflows/ci.yml` :
+
+| Job | Rôle |
+| --- | --- |
+| `unit` | pytest sans DB + démos CLI |
+| `postgres` | pgvector:pg16 + `dm migrate` + recettes durables (`DM_REQUIRE_DATABASE=1`) |
+| `transport` | A/B loopback + adaptateurs ; `NO_PROXY` / proxies vides |
+| `chromium` | surfaces HTTP produit (TestClient) ; dump-dom si chrome installé, sinon documenté |
+| `effects` | isolation, `host.command`, Unicode, cancel |
+| `cost` | témoin 8 tours + CallPort + mémoire/corpus |
+| `live-smokes` | Gemini/OpenAI optionnels, `continue-on-error`, budget déclaré ≤ €1 |
+
+Contre-audit final : voir la matrice fe95f51 → tip `main` dans le Project store (`docs/contre-audit-matrice-realign-final.md`).
 
 ## Connexions facultatives
 
@@ -185,3 +201,9 @@ Voix temps réel et génération d’images = hors scope (lots séparés) — ma
 | Realtime voice / image generation | Out of scope Lot 5 (`unavailable` in capabilities) |
 | Object/vector durable PG | Partially: SQL + local volume for objects; vectors optional pgvector |
 | Connectors OAuth calendar/mail stubs | Still stubs (prior phases) |
+| Local folder connector (bounded sync) | Real: identity/revision/cursor ; revoke → corpus prefix purge ; bindings process-local |
+| Project URL capture | Real: versioned captures → corpus (no silent overwrite) |
+| Notion remote | Fixtures + pagination/resume ; live when `NOTION_API_KEY` |
+| Corpus LLM phases | Real: select/batch/synthesize/verify under budget (`POST /corpus/phases`) |
+| `research.deep` in chat allowlist | Real: announced ; simple auto-run stays `search.cited` |
+| CI matrix (unit / PG / transport / chromium / effects / cost / live) | Real jobs ; live smokes optional + non-blocking |

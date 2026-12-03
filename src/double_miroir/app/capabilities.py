@@ -27,8 +27,9 @@ def _asr_capability() -> dict[str, Any]:
     info = asr_status()
     status = str(info.get("status") or "preview")
     # Map engine statuses onto the product capability vocabulary.
-    if status == "live":
-        mapped: CapabilityStatus = "harness"
+    # asr_status may already return harness/qualified/preview/unavailable/live.
+    if status in {"live", "harness", "qualified"}:
+        mapped: CapabilityStatus = "harness" if status != "qualified" else "qualified"
     elif status == "unavailable":
         mapped = "unavailable"
     else:
@@ -204,9 +205,10 @@ def capability_catalog() -> list[dict[str, Any]]:
                     "Recherche désactivée (DM_RESEARCH_OFFLINE=1)."
                     if offline
                     else (
-                        "Backend public : DDG/Wiki/fetch/crawl. Pertinence auto. "
-                        "Contexte compact (fact_ledger + for_llm) ; détail via "
-                        "research.evidence. Citations SourceSpan. "
+                        "Allowlist chat : research.deep / .status / .evidence. "
+                        "Auto-run simple = search.cited ; deep annoncé "
+                        "(autorun si exhaustive / reason documentaire). "
+                        "Backend public : DDG/Wiki/fetch/crawl. "
                         + (
                             "Clés Tavily/Brave optionnelles non requises."
                             if not paid_web
@@ -217,6 +219,48 @@ def capability_catalog() -> list[dict[str, Any]]:
             ),
             "demo_stub": bool(offline and stub_fallback),
             "backend": "web_public" if not offline else ("stub_fallback" if stub_fallback else "off"),
+        },
+        {
+            "id": "connectors.local_folder",
+            "label": "Dossier local (sync borné)",
+            "status": "harness",
+            "detail": (
+                "Racines autorisées, lecture seule serveur ; sync_bounded avec "
+                "identité/révision/curseur ; révocation → purge index préfixe. "
+                "Bindings process-local (pas de store PG dédié)."
+            ),
+        },
+        {
+            "id": "connectors.project_url",
+            "label": "URL projet versionnée",
+            "status": "harness",
+            "detail": (
+                "Captures versionnées (digest, provenance) → corpus ; "
+                "anciennes versions conservées (pas d’écrasement silencieux)."
+            ),
+        },
+        {
+            "id": "connectors.notion",
+            "label": "Notion (fixtures / live)",
+            "status": "experimental" if not _env("NOTION_API_KEY") else "harness",
+            "detail": (
+                "Fixtures protocole + pagination/reprise/révocation. "
+                + (
+                    "NOTION_API_KEY présente — live qualifiable."
+                    if _env("NOTION_API_KEY")
+                    else "Sans clé : fixtures ; live_qualification ouverte."
+                )
+            ),
+            "demo_stub": not _env("NOTION_API_KEY"),
+        },
+        {
+            "id": "corpus.phases",
+            "label": "Phases corpus (select/batch/synth/verify)",
+            "status": "harness",
+            "detail": (
+                "CorpusPhaseRunner sous budget ; templates catalogue branchés "
+                "comme phases métriquées (hôte peut éviter 4 appels LLM)."
+            ),
         },
         {
             "id": "api.v1.turns",
@@ -276,8 +320,19 @@ def capability_catalog() -> list[dict[str, Any]]:
             "id": "connectors.oauth",
             "label": "Connecteurs OAuth",
             "status": "experimental",
-            "detail": "Handles opaques + sync stub ; pas d’OAuth live.",
+            "detail": "Handles opaques + sync stub ; pas d’OAuth live (calendar/mail).",
             "demo_stub": True,
+        },
+        {
+            "id": "persistence.postgres",
+            "label": "Persistance PostgreSQL",
+            "status": "qualified" if _env("DATABASE_URL") else "harness",
+            "detail": (
+                "compose_service → stores PG (sources, corpus, chat, connexions) ; "
+                "migrations 001–017 ; sans DSN : persistence.mode=volatile explicite."
+                if _env("DATABASE_URL")
+                else "Sans DATABASE_URL : mode volatil explicite (tests/CI unit)."
+            ),
         },
     ]
 

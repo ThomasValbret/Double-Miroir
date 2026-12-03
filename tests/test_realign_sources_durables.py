@@ -154,9 +154,10 @@ def test_public_source_id_admits_same_passage_chat_and_turns(tmp_path: Path):
     assert not (plan_turn.get("admitted_source_ids") or [])
 
 
-@pytest.mark.skipif(not os.environ.get("DATABASE_URL"), reason="DATABASE_URL required")
 def test_pg_two_compositions_shared_volume_survive_restart(tmp_path: Path, monkeypatch):
-    dsn = os.environ["DATABASE_URL"]
+    from helpers_ci import require_database_url
+
+    dsn = require_database_url()
     data_root = tmp_path / "dm-data"
     data_root.mkdir()
     monkeypatch.setenv("DM_DATA_ROOT", str(data_root))
