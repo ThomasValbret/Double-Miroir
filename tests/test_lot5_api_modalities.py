@@ -180,7 +180,8 @@ def test_ocr_fallback_when_vision_disabled():
     assert "IMAGE OCR" in plan.text
 
 
-def test_audio_transcript_editable():
+def test_audio_transcript_editable(monkeypatch):
+    monkeypatch.setenv("DM_ASR_MODE", "preview")
     client, svc, session = _client()
     headers = {"Authorization": f"Bearer {session}"}
     wav = b"RIFF" + b"\x00" * 4 + b"WAVE" + b"\x00" * 32
@@ -193,7 +194,10 @@ def test_audio_transcript_editable():
     att = r.json().get("attachment") or r.json()
     att_id = att["id"]
     assert att.get("format") == "audio" or att.get("modality") == "audio"
-    assert att.get("transcript") or (att.get("parse_result") or {}).get("transcript")
+    # Preview ASR must not present a stub as a real transcript.
+    asr = (att.get("parse_result") or {}).get("asr") or {}
+    assert asr.get("status") in {"preview", "unavailable"} or asr.get("preview") is True
+    assert not (att.get("transcript") or "").strip() or asr.get("preview")
 
     r = client.request(
         "PATCH",
@@ -217,7 +221,7 @@ def test_audio_transcript_editable():
         },
     )
     assert r.status_code == 201, r.text
-    assert r.json()["modalities"]["audio"] == "transcribed"
+    assert r.json()["modalities"]["audio"] == "manual"
 
 
 def test_tts_endpoint_harness_not_realtime():

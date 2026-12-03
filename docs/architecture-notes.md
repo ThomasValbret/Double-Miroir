@@ -58,7 +58,7 @@ Tome 1 sketched a Nim modular monolith. Phase 1 implements the same shape in **P
 - Connectors use minimal OAuth scope stubs (opaque handles), incremental sync cursors, revoke, source ACL propagation, and resync.
 - Deep research diversifies source families, fills a coverage matrix, records contradictions, and stops on coverage / cost / no-progress — policy budgets cannot be raised by the model.
 - Research and multimodal workers persist checkpoints before continuing; resume restores working memory without hidden model state.
-- Multimodal image/ASR/TTS providers are stubs; voice sessions support barge-in interrupt under session policy. All retrieved / generated media content stays labeled untrusted.
+- Multimodal: vision path is real (SPA+/v1/turns typed parts; Anthropic image conversion). ASR is Whisper when keyed, else explicit `preview`/`unavailable` (never a stub sold as live). TTS remains preview/stub; realtime voice out of scope. All retrieved / generated media stays untrusted.
 - Provider routing uses compatibility packs (quality / cost / risk / residency / tools); the model cannot override policy preferences.
 - Provider failover creates a new run from a portable checkpoint; missing tools/capabilities require explicit degradation acceptance (never silent).
 - Collaboration roles (owner→viewer) gate share / comment / review / approval; self-approval is denied; audit events are recorded.

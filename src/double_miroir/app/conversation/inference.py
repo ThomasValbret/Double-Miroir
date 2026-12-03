@@ -55,13 +55,14 @@ class ChatInferenceConfig:
     compaction_trigger_turns: int = 12
     suggestion_count: int = 3
 
-    # Lot 3 defaults: simple turn = one critical-path model call.
+    # Lot 3 / étape 8 defaults: simple turn = one critical-path model call.
     # Aux rewrite/classify only when explicitly enabled; title is local;
-    # extraction / suggestions / compaction refresh run after commit.
+    # suggestions off unless requested; extraction conditional after commit.
     enable_rewrite: bool = False
     enable_compaction: bool = True  # uses cached summary on critical path
     enable_async_memory: bool = True
-    enable_async_postprocess: bool = True
+    enable_async_postprocess: bool = False  # legacy umbrella; prefer enable_suggestions
+    enable_suggestions: bool = False  # on-demand only (étape 8)
     enable_debate: bool = False
     # When False, INTAKE uses heuristics only — no aux complete() calls.
     enable_intake_aux: bool = False
@@ -100,6 +101,10 @@ def config_from_env() -> ChatInferenceConfig:
     enable_async_postprocess = False if simple else _env_flag(
         "DM_ENABLE_ASYNC_POSTPROCESS", base.enable_async_postprocess
     )
+    enable_suggestions = False if simple else _env_flag(
+        "DM_ENABLE_SUGGESTIONS",
+        base.enable_suggestions or enable_async_postprocess,
+    )
     return ChatInferenceConfig(
         product_name=product,
         editor_name=editor,
@@ -119,6 +124,7 @@ def config_from_env() -> ChatInferenceConfig:
         enable_compaction=enable_compaction,
         enable_async_memory=enable_async_memory,
         enable_async_postprocess=enable_async_postprocess,
+        enable_suggestions=enable_suggestions,
         enable_debate=_env_flag("DM_ENABLE_DEBATE", False),
         enable_intake_aux=enable_intake_aux,
         compaction_after_commit=_env_flag(

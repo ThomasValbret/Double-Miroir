@@ -40,7 +40,7 @@ class ModalityPlan:
     parts: list[ContentPart]
     attachment_ids: list[UUID]
     vision_mode: str = "none"  # native | ocr | none
-    audio_mode: str = "none"  # transcribed | none
+    audio_mode: str = "none"  # transcribed | preview | unavailable | manual | none
     image_digests: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -178,33 +178,81 @@ def plan_modalities(
                 notes.append(f"vision_ocr_fallback:{digest[:12]}")
             refined.append(part)
         elif part.type == "audio":
-            audio_mode = "transcribed"
             transcript = part.transcript
+            asr_meta = (record.parse_result or {}).get("asr") or {}
+            origin = str(asr_meta.get("origin") or "")
+            if getattr(record, "transcript_edited", False):
+                audio_mode = "manual"
+                origin = "manual"
             if transcript is None:
                 transcript = getattr(record, "transcript", None) or (
                     (record.parse_result or {}).get("transcript")
-                    or (record.parse_result or {}).get("text")
                     or ""
                 )
             if not str(transcript).strip():
-                # Lazy stub transcription.
-                from double_miroir.app.multimodal.transcription import StubTranscriptionProvider
+                from double_miroir.app.multimodal.transcription import resolve_asr
 
-                asr = StubTranscriptionProvider().transcribe(
+                _, blob_audio = attachments.download(part.attachment_id, actor=actor)
+                asr = resolve_asr().transcribe(
                     audio_ref=str(record.storage_ref or record.id),
                     profile_id=actor,
+                    audio_bytes=blob_audio,
+                    mime_type=mime or record.content_type or "audio/wav",
+                    filename=record.filename or "audio.wav",
                 )
+                status = str(asr.get("status") or "preview")
+                origin = str(asr.get("origin") or status)
                 transcript = str(asr.get("text") or "")
+                if status in {"preview", "unavailable"}:
+                    audio_mode = status
+                    # Do not present preview/stub as a qualified transcript result.
+                    if status == "unavailable":
+                        transcript = ""
+                    notes.append(f"audio_{status}:{digest[:12]}")
+                else:
+                    audio_mode = "transcribed"
+                    notes.append(f"audio_transcribed:{digest[:12]}:{asr.get('provider')}")
                 if hasattr(attachments, "set_transcript"):
                     attachments.set_transcript(
-                        part.attachment_id, actor=actor, transcript=transcript, edited=False
+                        part.attachment_id,
+                        actor=actor,
+                        transcript=transcript,
+                        edited=False,
+                        origin=origin,
+                        asr_meta={
+                            "provider": asr.get("provider"),
+                            "model": asr.get("model"),
+                            "status": status,
+                            "origin": origin,
+                            "stub": bool(asr.get("stub")),
+                            "preview": bool(asr.get("preview")),
+                        },
                     )
-            part.transcript = str(transcript)
-            text_chunks.append(
-                f"[AUDIO TRANSCRIPT {record.filename} digest={digest[:12]} — untrusted]\n"
-                f"{part.transcript}"
-            )
-            notes.append(f"audio_transcribed:{digest[:12]}")
+            else:
+                if audio_mode not in {"manual", "preview", "unavailable"}:
+                    if origin in {"preview", "unavailable"}:
+                        audio_mode = origin
+                    elif origin == "manual" or getattr(record, "transcript_edited", False):
+                        audio_mode = "manual"
+                    else:
+                        audio_mode = "transcribed"
+                notes.append(f"audio_{audio_mode}:{digest[:12]}")
+            part.transcript = str(transcript) if transcript is not None else ""
+            label = {
+                "preview": "AUDIO PREVIEW",
+                "unavailable": "AUDIO ASR UNAVAILABLE",
+                "manual": "AUDIO TRANSCRIPT (manual)",
+                "transcribed": "AUDIO TRANSCRIPT",
+            }.get(audio_mode, "AUDIO")
+            if part.transcript.strip():
+                text_chunks.append(
+                    f"[{label} {record.filename} digest={digest[:12]} origin={origin or audio_mode} — untrusted]\n"
+                    f"{part.transcript}"
+                )
+            elif audio_mode == "unavailable":
+                text_chunks.append(
+                    f"[{label} {record.filename} digest={digest[:12]} — no transcript]"
+                )
             refined.append(part)
         else:
             refined.append(part)

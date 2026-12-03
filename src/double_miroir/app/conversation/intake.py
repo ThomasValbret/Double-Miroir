@@ -9,33 +9,17 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Sequence
 
 from double_miroir.adapters.providers.base import CompletionRequest, Provider
 from double_miroir.app.conversation.inference import ChatInferenceConfig, InferenceParams
+from double_miroir.app.prompt.catalog import CLASSIFY_V1, REWRITE_V1
 from double_miroir.app.tools.execution_allowlist import CODE_ANNOUNCED_TOOLS
 from double_miroir.domain.entities import Message
 
-
-INTENT_PROMPT = """Classifie la demande suivante. Sortie JSON stricte :
-{{"recherche_web": bool, "code": bool, "memoire": bool, "fichiers": bool,
-"conversationnelle": bool, "urgence_outils": "haute|moyenne|aucune"}}.
-Répond true uniquement si la demande est irrésoluble sans l'outil.
-Si plusieurs outils, indique-les tous.
-
-HISTORIQUE_RECENT : {history}
-DEMANDE : {message}
-"""
-
-REWRITE_PROMPT = """Réécris la dernière demande de l'utilisateur en une requête autonome,
-compréhensible sans l'historique. Conserve la langue de l'utilisateur,
-ses termes exacts, ses contraintes numériques et temporelles.
-Ne réponds pas à la demande. Ne fais aucun commentaire. Sortie : la requête seule.
-
-CONVERSATION : {history}
-DEMANDE : {message}
-REQUETE_REECRITE :
-"""
+# Backward-compatible names for fixtures that still import these strings.
+INTENT_PROMPT = CLASSIFY_V1.content
+REWRITE_PROMPT = REWRITE_V1.content
 
 
 @dataclass(frozen=True)
@@ -46,6 +30,11 @@ class IntentRoute:
     fichiers: bool = False
     conversationnelle: bool = True
     urgence_outils: str = "aucune"
+    goal: str = "answer"
+    freshness_needed: bool = False
+    corpus_mode: str = "none"
+    effect: str = "absent"
+    reason: str = ""
 
     @property
     def needs_tools(self) -> bool:
@@ -57,7 +46,6 @@ class IntentRoute:
         """Auto-run tools for the ReAct SELECT→ACT loop (subset of announced)."""
         names: list[str] = []
         if self.recherche_web:
-            # Deep research (public web, no paid API) + light cited corpus search.
             names.append("research.deep")
             names.append("search.cited")
         if self.code:
@@ -69,17 +57,28 @@ class IntentRoute:
         return names
 
     def announced_tool_names(self) -> list[str]:
-        """Tools the model may be offered this turn (policy allowlist).
-
-        Code turns also announce workspace / host.command / isolation so the
-        model can drive CSV→archive without enabling undeclared tools.
-        """
+        """Tools the model may be offered this turn (policy allowlist)."""
         names = list(self.tool_names())
         if self.code:
             for extra in CODE_ANNOUNCED_TOOLS:
                 if extra not in names:
                     names.append(extra)
         return names
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "recherche_web": self.recherche_web,
+            "code": self.code,
+            "memoire": self.memoire,
+            "fichiers": self.fichiers,
+            "conversationnelle": self.conversationnelle,
+            "urgence_outils": self.urgence_outils,
+            "goal": self.goal,
+            "freshness_needed": self.freshness_needed,
+            "corpus_mode": self.corpus_mode,
+            "effect": self.effect,
+            "reason": self.reason,
+        }
 
 
 def _history_blob(history: Sequence[Message], *, limit: int = 6) -> str:
@@ -135,9 +134,45 @@ def _heuristic_intent(message: str) -> IntentRoute:
             "workspace",
         )
     )
+    # Explanation without execution must not set code/execute effect.
+    negated_exec = any(
+        k in lower
+        for k in (
+            "sans le lancer",
+            "sans l'exécuter",
+            "sans executer",
+            "sans exécuter",
+            "without running",
+            "do not run",
+            "ne lance pas",
+            "n'exécute pas",
+        )
+    )
+    explain_only = negated_exec or any(k in lower for k in ("explique", "explain"))
+    explicit_exec = (not negated_exec) and any(
+        k in lower for k in ("exécute", "execute", "lance le", "run the", "run ")
+    )
+    if explain_only and not explicit_exec:
+        code = False
     mem = any(k in lower for k in ("souviens", "mémoire", "memory", "rappelle"))
     files = any(k in lower for k in ("fichier", "file", "pdf", "document"))
     tools = web or code or mem or files
+    goal = "answer"
+    effect = "absent"
+    if code:
+        goal = "execute"
+        effect = "explicit"
+    elif files or web:
+        goal = "read"
+        effect = "explicit" if web or files else "absent"
+    elif mem:
+        goal = "write" if any(k in lower for k in ("souviens", "retiens", "mémorise")) else "answer"
+        effect = "explicit" if goal == "write" else "absent"
+    if explain_only and not explicit_exec:
+        goal = "answer"
+        code = False
+        tools = web or code or mem or files
+        effect = "negated" if ("sans" in lower or "without" in lower or "ne lance" in lower) else "absent"
     return IntentRoute(
         recherche_web=web,
         code=code,
@@ -145,6 +180,10 @@ def _heuristic_intent(message: str) -> IntentRoute:
         fichiers=files,
         conversationnelle=not tools,
         urgence_outils="haute" if tools else "aucune",
+        goal=goal,
+        freshness_needed=web,
+        corpus_mode="targeted" if files else ("exhaustive" if "tout le corpus" in lower else "none"),
+        effect=effect,
     )
 
 
@@ -154,26 +193,46 @@ def classify_intent(
     message: str,
     history: Sequence[Message],
     params: InferenceParams,
+    call_port: Any | None = None,
+    run_id: Any | None = None,
 ) -> IntentRoute:
-    prompt = INTENT_PROMPT.format(history=_history_blob(history), message=message)
+    prompt = CLASSIFY_V1.render(history=_history_blob(history), message=message)
     try:
-        result = provider.complete(
-            CompletionRequest(
-                messages=[
-                    {"role": "system", "content": "Tu es un routeur d'intention JSON."},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=params.temperature,
-                max_tokens=params.max_tokens,
-                response_format={"type": "json_object"},
-            )
+        req = CompletionRequest(
+            messages=[
+                {"role": "system", "content": "Tu es un routeur d'intention JSON."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=params.temperature,
+            max_tokens=params.max_tokens,
+            response_format={"type": "json_object"},
         )
+        if call_port is not None:
+            result, _rec = call_port.complete(
+                provider,
+                req,
+                phase="classify",
+                kind="aux",
+                run_id=run_id,
+                prompt_meta=CLASSIFY_V1.meta(),
+            )
+        else:
+            result = provider.complete(req)
         data = _extract_json(result.text)
         if not data:
             return _heuristic_intent(message)
         urgence = str(data.get("urgence_outils") or "aucune")
         if urgence not in {"haute", "moyenne", "aucune"}:
             urgence = "aucune"
+        goal = str(data.get("goal") or "answer")
+        if goal not in {"answer", "read", "compute", "execute", "write"}:
+            goal = "answer"
+        corpus_mode = str(data.get("corpus_mode") or "none")
+        if corpus_mode not in {"none", "targeted", "exhaustive"}:
+            corpus_mode = "none"
+        effect = str(data.get("effect") or "absent")
+        if effect not in {"explicit", "negated", "ambiguous", "absent"}:
+            effect = "absent"
         return IntentRoute(
             recherche_web=bool(data.get("recherche_web")),
             code=bool(data.get("code")),
@@ -181,6 +240,11 @@ def classify_intent(
             fichiers=bool(data.get("fichiers")),
             conversationnelle=bool(data.get("conversationnelle", True)),
             urgence_outils=urgence,
+            goal=goal,
+            freshness_needed=bool(data.get("freshness_needed")),
+            corpus_mode=corpus_mode,
+            effect=effect,
+            reason=str(data.get("reason") or "")[:240],
         )
     except Exception:
         return _heuristic_intent(message)
@@ -193,23 +257,38 @@ def rewrite_query(
     history: Sequence[Message],
     params: InferenceParams,
     enabled: bool = True,
+    call_port: Any | None = None,
+    run_id: Any | None = None,
 ) -> str:
     if not enabled or not history:
         return message
-    prompt = REWRITE_PROMPT.format(history=_history_blob(history), message=message)
+    prompt = REWRITE_V1.render(history=_history_blob(history), message=message)
     try:
-        result = provider.complete(
-            CompletionRequest(
-                messages=[
-                    {"role": "system", "content": "Tu réécris des requêtes, rien d'autre."},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=params.temperature,
-                max_tokens=params.max_tokens,
-            )
+        req = CompletionRequest(
+            messages=[
+                {"role": "system", "content": "Tu réécris des requêtes, rien d'autre."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=params.temperature,
+            max_tokens=params.max_tokens,
         )
+        if call_port is not None:
+            result, _rec = call_port.complete(
+                provider,
+                req,
+                phase="rewrite",
+                kind="aux",
+                run_id=run_id,
+                prompt_meta=REWRITE_V1.meta(),
+            )
+        else:
+            result = provider.complete(req)
         text = (result.text or "").strip()
-        return text or message
+        data = _extract_json(text)
+        if data and data.get("query"):
+            return str(data["query"]).strip() or message
+        # Plain-text fallback when model ignores JSON object.
+        return text.splitlines()[0].strip() if text else message
     except Exception:
         return message
 
@@ -220,12 +299,19 @@ def run_intake(
     message: str,
     history: Sequence[Message],
     config: ChatInferenceConfig,
+    call_port: Any | None = None,
+    run_id: Any | None = None,
 ) -> tuple[IntentRoute, str]:
     """Classify + optional rewrite. Without aux, heuristics keep the original text."""
     if provider is None or not config.enable_intake_aux:
         return _heuristic_intent(message), message
     intent = classify_intent(
-        provider, message=message, history=history, params=config.classification
+        provider,
+        message=message,
+        history=history,
+        params=config.classification,
+        call_port=call_port,
+        run_id=run_id,
     )
     rewritten = rewrite_query(
         provider,
@@ -233,5 +319,7 @@ def run_intake(
         history=history,
         params=config.rewrite,
         enabled=config.enable_rewrite,
+        call_port=call_port,
+        run_id=run_id,
     )
     return intent, rewritten

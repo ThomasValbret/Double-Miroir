@@ -24,6 +24,53 @@ from double_miroir.adapters.providers.errors import (
 from double_miroir.adapters.providers.finish import normalize_finish_reason
 
 
+def _openai_image_to_anthropic(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Convert OpenAI image_url / data-URL part → Anthropic image block."""
+    url = ""
+    if isinstance(item.get("image_url"), dict):
+        url = str(item["image_url"].get("url") or "")
+    elif item.get("type") == "image" and item.get("source"):
+        return item  # already anthropic-shaped
+    else:
+        url = str(item.get("url") or "")
+    if not url:
+        return None
+    if url.startswith("data:") and ";base64," in url:
+        header, b64 = url.split(";base64,", 1)
+        mime = header[5:] if header.startswith("data:") else "image/png"
+        return {
+            "type": "image",
+            "source": {"type": "base64", "media_type": mime or "image/png", "data": b64},
+        }
+    # Remote URLs not inlined — leave a text note rather than a silent drop.
+    return {"type": "text", "text": f"[image_url omitted:{url[:96]}]"}
+
+
+def _normalize_anthropic_content(content: Any) -> Any:
+    """String passthrough; multimodal OpenAI list → Anthropic content blocks."""
+    if not isinstance(content, list):
+        return content
+    blocks: list[dict[str, Any]] = []
+    for item in content:
+        if not isinstance(item, dict):
+            blocks.append({"type": "text", "text": str(item)})
+            continue
+        kind = str(item.get("type") or "")
+        if kind == "text" or ("text" in item and kind not in {"image_url", "image"}):
+            blocks.append({"type": "text", "text": str(item.get("text") or "")})
+            continue
+        if kind in {"image_url", "image"}:
+            converted = _openai_image_to_anthropic(item)
+            if converted:
+                blocks.append(converted)
+            continue
+        if kind == "tool_result":
+            blocks.append(item)
+            continue
+        blocks.append({"type": "text", "text": str(item)})
+    return blocks or [{"type": "text", "text": ""}]
+
+
 def _to_anthropic_messages(
     messages: list[dict[str, str]],
     *,
@@ -35,7 +82,16 @@ def _to_anthropic_messages(
         role = msg.get("role") or "user"
         content = msg.get("content", "")
         if role == "system":
-            system_parts.append(content)
+            if isinstance(content, list):
+                system_parts.append(
+                    " ".join(
+                        str(p.get("text") or "")
+                        for p in content
+                        if isinstance(p, dict)
+                    )
+                )
+            else:
+                system_parts.append(str(content))
             continue
         if role == "tool":
             out.append(
@@ -45,16 +101,17 @@ def _to_anthropic_messages(
                         {
                             "type": "tool_result",
                             "tool_use_id": msg.get("tool_call_id") or "tool",
-                            "content": content,
+                            "content": content if isinstance(content, str) else str(content),
                         }
                     ],
                 }
             )
             continue
+        normalized = _normalize_anthropic_content(content)
         if role == "assistant":
-            out.append({"role": "assistant", "content": content})
+            out.append({"role": "assistant", "content": normalized})
         else:
-            out.append({"role": "user", "content": content})
+            out.append({"role": "user", "content": normalized})
     system_text = "\n\n".join(system_parts)
     if not system_text:
         return "", out

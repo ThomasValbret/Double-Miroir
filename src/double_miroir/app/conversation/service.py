@@ -56,10 +56,12 @@ from double_miroir.app.conversation.postprocess import generate_title_and_sugges
 from double_miroir.app.conversation.system_prompt import (
     build_system_skeleton,
     format_memory_header,
+    system_prompt_meta,
 )
 from double_miroir.app.memory.service import MemoryService
 from double_miroir.app.prompt.compiler import PromptCompiler
 from double_miroir.app.run.orchestrator import RunOrchestrator
+from double_miroir.app.telemetry.call_port import CallPort
 from double_miroir.app.tools.builtin import ReadToolStack, build_read_tool_stack
 from double_miroir.app.tools.execution import ExecutionToolStack, build_execution_tool_stack
 from double_miroir.app.tools.registry import ToolDefinition
@@ -118,11 +120,13 @@ class ConversationService:
         execution: ExecutionToolStack | None = None,
         api_tokens: Any | None = None,
         multimodal: Any | None = None,
+        call_port: CallPort | None = None,
     ) -> None:
         self.chat_store = chat_store
         self.workspace = workspace or WorkspaceStore(chat_store=chat_store)
         self.orchestrator = orchestrator or RunOrchestrator(chat_store=chat_store)
         self.gateway = gateway or ProviderGateway()
+        self.call_port = call_port or CallPort()
         self.compiler = compiler or PromptCompiler()
         if connections is None:
             from double_miroir.app.connections import ConnectionService
@@ -903,6 +907,22 @@ class ConversationService:
         }
         if debate_providers:
             working["debate_providers"] = list(debate_providers)
+        # SPA + API: same typed modality planning (vision/OCR/audio) before executor.
+        if att_ids and not working.get("modality_plan"):
+            from double_miroir.app.modalities.stage import stage_attachments_on_working
+
+            eff = working.get("effective_capabilities") or {}
+            vision_capable = bool(
+                eff.get("vision", pack.capabilities.vision)
+            )
+            stage_attachments_on_working(
+                working=working,
+                attachments=self.attachments,
+                actor=actor,
+                content=str(working.get("raw_user_message") or content),
+                attachment_ids=att_ids,
+                vision_capable=vision_capable,
+            )
         if start_executor:
             self.ensure_executor(run.id)
         return run, user_msg
@@ -1190,22 +1210,26 @@ class ConversationService:
             )
             aux_name = aux.pack.provider
         intent, rewritten = run_intake(
-            aux, message=message, history=history, config=self.inference
+            aux,
+            message=message,
+            history=history,
+            config=self.inference,
+            call_port=self.call_port if enable_aux else None,
+            run_id=run_id,
         )
         # Rewrite feeds search/memory only — never replaces the frontier user turn.
         working["intent"] = {
-            "recherche_web": intent.recherche_web,
-            "code": intent.code,
-            "memoire": intent.memoire,
-            "fichiers": intent.fichiers,
-            "conversationnelle": intent.conversationnelle,
-            "urgence_outils": intent.urgence_outils,
+            **intent.to_dict(),
             "tools": intent.tool_names(),
             "announced_tools": intent.announced_tool_names(),
         }
         working["rewritten_query"] = rewritten
         working["aux_provider"] = aux_name
-        working["aux_calls"] = 1 if aux is not None else 0
+        # Aux call count comes from the central CallPort for this run.
+        run_recs = [r for r in self.call_port.records() if r.run_id == str(run_id)]
+        working["aux_calls"] = sum(
+            1 for r in run_recs if r.kind == "aux" or r.phase != "main"
+        )
         event = self.orchestrator.journal.append(
             run_id,
             "run.intake",
@@ -1387,16 +1411,22 @@ class ConversationService:
         ]
         # Memory enters context once via ContextBuilder MEMORY bucket — not also
         # duplicated into the system skeleton header.
+        intent = self._intent_from_working(working)
+        announced = intent.announced_tool_names()
+        locked_inf = working.get("locked_inference") or {}
         system = build_system_skeleton(
             self.inference,
             personal_memory="",
-            include_tool_loop=True,
+            include_tool_loop=bool(announced),
+            announced_tools=announced,
+            effort=str(locked_inf.get("effort") or working.get("effort") or "auto"),
+            budget_note=str(locked_inf.get("ceiling_source") or ""),
         )
+        working["system_prompt_meta"] = system_prompt_meta()
         if summary:
             system = system + "\n\n[COMPACTION]\n" + summary
         working["system_skeleton"] = system
 
-        intent = self._intent_from_working(working)
         tool_schemas = []
         for name in intent.tool_names() or ["search.cited", "files.read"]:
             try:
@@ -1515,7 +1545,13 @@ class ConversationService:
         }
 
         package_layers: list[dict[str, str]] = [
-            {"role": "system", "layer": "system", "content": system, "version": "system:skeleton"}
+            {
+                "role": "system",
+                "layer": "system",
+                "content": system,
+                "version": system_prompt_meta().get("prompt_version", "system:skeleton"),
+                **{k: v for k, v in system_prompt_meta().items()},
+            }
         ]
         for layer in package.layers:
             if layer.layer.value in {"platform", "provider", "contract", "project", "profile"}:
@@ -2122,8 +2158,14 @@ class ConversationService:
             pending_tools: list[ToolCallDelta] = []
             round_done = False
             stream_tools = tools_payload if allow_tools and tool_round < max_tool_rounds else None
-            for chunk in provider.stream(
+            for chunk, call_rec in self.call_port.stream(
+                provider,
                 messages,
+                phase="main" if tool_round == 0 else "main_after_tools",
+                kind="main" if tool_round == 0 else "retry",
+                run_id=run_id,
+                endpoint=str(working.get("endpoint") or ""),
+                prompt_meta=working.get("system_prompt_meta") or system_prompt_meta(),
                 cancel_check=lambda: self.orchestrator.get(run_id).cancel_requested,
                 temperature=main_temperature,
                 max_tokens=main_max_tokens,
@@ -2159,7 +2201,11 @@ class ConversationService:
                         raw=usage,
                         kind="main" if tool_round == 0 else "main_after_tools",
                         transmitted_chars=transmitted,
+                        latency_ms=call_rec.latency_ms if call_rec else None,
+                        ttft_ms=call_rec.ttft_ms if call_rec else None,
                     )
+                    if call_rec is not None:
+                        usage_entry["call_port"] = call_rec.to_dict()
                     yield self.orchestrator.journal.append(
                         run_id,
                         "message.token_done",
@@ -2378,21 +2424,30 @@ class ConversationService:
         exchange = f"USER: {working.get('raw_user_message') or run.goal}\nASSISTANT: {text}"
         aux = self.gateway.resolve_aux(self.inference.aux_provider)
         result = dict(self._postprocess.get(run_id) or {})
-        aux_calls = int(working.get("aux_calls") or 0)
 
-        if self.inference.enable_async_postprocess:
+        want_suggestions = bool(
+            self.inference.enable_suggestions or self.inference.enable_async_postprocess
+        )
+        want_aux_title = bool(
+            (self.inference.enable_async_postprocess or want_suggestions)
+            and (not self.inference.local_title or not result.get("title"))
+        )
+        if want_suggestions or want_aux_title:
             post = generate_title_and_suggestions(
                 aux,
                 exchange=exchange,
                 params=self.inference.title_suggestions,
                 suggestion_count=self.inference.suggestion_count,
+                want_title=want_aux_title,
+                want_suggestions=want_suggestions,
+                call_port=self.call_port,
+                run_id=run_id,
             )
-            if not self.inference.local_title or not result.get("title"):
+            if want_aux_title:
                 result["title"] = post.title
                 result["title_source"] = "aux"
-                aux_calls += 1
-            result["suggestions"] = post.suggestions
-            aux_calls += 1
+            if want_suggestions:
+                result["suggestions"] = post.suggestions
 
         locked = working.get("locked_inference") or {}
         mem_pol_raw = locked.get("memory_policy") or working.get("memory_policy") or {}
@@ -2406,9 +2461,12 @@ class ConversationService:
             # Extractor sees only the user message (no isolated-value fallback).
             extract_exchange = user_text
             items = extract_memories(
-                aux, exchange=extract_exchange, params=self.inference.memory_extract
+                aux,
+                exchange=extract_exchange,
+                params=self.inference.memory_extract,
+                call_port=self.call_port,
+                run_id=run_id,
             )
-            aux_calls += 1
             uid = None
             try:
                 if run.user_message_id:
@@ -2482,8 +2540,9 @@ class ConversationService:
                         prior_summary=prior,
                         conversation_id=run.conversation_id,
                         profile_id=run.profile_id,
+                        call_port=self.call_port,
+                        run_id=run_id,
                     )
-                    aux_calls += 1
                     if summary:
                         self._compaction_by_conv[run.conversation_id] = summary
                         result["compaction_refreshed"] = True
@@ -2501,7 +2560,17 @@ class ConversationService:
                         except Exception:
                             pass
 
+        # Recompute aux_calls from the central port (source of truth).
+        run_recs = [r for r in self.call_port.records() if r.run_id == str(run_id)]
+        aux_calls = sum(1 for r in run_recs if r.phase != "main" and not r.phase.startswith("main"))
         working["aux_calls"] = aux_calls
+        working["call_port_summary"] = {
+            "calls": len(run_recs),
+            "by_phase": {
+                p: sum(1 for r in run_recs if r.phase == p)
+                for p in sorted({r.phase for r in run_recs})
+            },
+        }
         self._postprocess[run_id] = result
         working["postprocess"] = result
         self.orchestrator.journal.append(
@@ -2515,6 +2584,7 @@ class ConversationService:
                 "aux_calls": aux_calls,
                 "compaction_refreshed": bool(result.get("compaction_refreshed")),
                 "compaction_version": result.get("compaction_version"),
+                "call_port": working.get("call_port_summary"),
             },
         )
 
@@ -2527,7 +2597,7 @@ class ConversationService:
         transmitted_chars: int | None = None,
         latency_ms: float | None = None,
         ttft_ms: float | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any]:  # latency/ttft from CallPort when available
         run = self.orchestrator.get(run_id)
         working = self.orchestrator.working_memory(run_id)
         pack = working.get("active_pack") or {}
@@ -2589,6 +2659,11 @@ class ConversationService:
             fichiers=bool(raw.get("fichiers")),
             conversationnelle=bool(raw.get("conversationnelle", True)),
             urgence_outils=str(raw.get("urgence_outils") or "aucune"),
+            goal=str(raw.get("goal") or "answer"),
+            freshness_needed=bool(raw.get("freshness_needed")),
+            corpus_mode=str(raw.get("corpus_mode") or "none"),
+            effect=str(raw.get("effect") or "absent"),
+            reason=str(raw.get("reason") or ""),
         )
 
     def events_since(self, run_id: UUID, cursor: int = 0) -> list[RunEvent]:

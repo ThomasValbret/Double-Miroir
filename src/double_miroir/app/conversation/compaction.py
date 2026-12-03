@@ -12,30 +12,11 @@ from uuid import UUID
 from double_miroir.adapters.providers.base import CompletionRequest, Provider
 from double_miroir.app.cache.local import SUMMARY_CACHE, content_key
 from double_miroir.app.conversation.inference import InferenceParams
+from double_miroir.app.prompt.catalog import COMPACTION_DELTA_V1, COMPACTION_V1
 from double_miroir.domain.entities import Message
 
-COMPACTION_PROMPT = """Résume la conversation suivante en un mémoire de travail, sans tournure
-conversationnelle. Structure obligatoire :
-FAITS_ETABLIS : décisions, chiffres, définitions, identités.
-ENGAGEMENTS : promesses et tâches en cours.
-QUESTIONS_OUVERTES : sujets non tranchés.
-STYLE : préférences de l'utilisateur observées.
-Conserve exactement les nombres, noms propres et identifiants.
-Perte acceptable : digressions et politesses. Perte interdite : un fait cité par l'utilisateur.
-
-CONVERSATION_A_COMPACTER : {conversation}
-"""
-
-DELTA_PROMPT = """Mets à jour le mémoire de travail ci-dessous avec UNIQUEMENT le delta
-de nouveaux tours. Conserve la structure FAITS_ETABLIS / ENGAGEMENTS /
-QUESTIONS_OUVERTES / STYLE. N'invente rien.
-
-MEMOIRE_EXISTANT :
-{summary}
-
-DELTA :
-{conversation}
-"""
+COMPACTION_PROMPT = COMPACTION_V1.content
+DELTA_PROMPT = COMPACTION_DELTA_V1.content
 
 
 def split_history(
@@ -104,6 +85,8 @@ def compact_history(
     prior_summary: str = "",
     conversation_id: UUID | None = None,
     profile_id: UUID | None = None,
+    call_port: object | None = None,
+    run_id: UUID | None = None,
 ) -> str:
     if not enabled or not old_messages:
         return prior_summary or ""
@@ -116,23 +99,34 @@ def compact_history(
 
     blob = "\n".join(f"{m.role.value}: {m.content}" for m in old_messages)
     if prior_summary.strip():
-        prompt = DELTA_PROMPT.format(summary=prior_summary, conversation=blob)
+        tmpl = COMPACTION_DELTA_V1
+        prompt = tmpl.render(summary=prior_summary, conversation=blob)
     else:
-        prompt = COMPACTION_PROMPT.format(conversation=blob)
+        tmpl = COMPACTION_V1
+        prompt = tmpl.render(conversation=blob)
     try:
-        result = provider.complete(
-            CompletionRequest(
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "Tu produis des résumés structurés de mémoire de travail.",
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=params.temperature,
-                max_tokens=params.max_tokens,
-            )
+        req = CompletionRequest(
+            messages=[
+                {
+                    "role": "system",
+                    "content": "Tu produis des résumés structurés de mémoire de travail.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            temperature=params.temperature,
+            max_tokens=params.max_tokens,
         )
+        if call_port is not None:
+            result, _ = call_port.complete(  # type: ignore[attr-defined]
+                provider,
+                req,
+                phase="compaction",
+                kind="aux",
+                run_id=run_id,
+                prompt_meta=tmpl.meta(),
+            )
+        else:
+            result = provider.complete(req)
         text = (result.text or "").strip()
     except Exception:
         lines = [f"{m.role.value}: {m.content[:240]}" for m in old_messages[-8:]]

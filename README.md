@@ -127,11 +127,12 @@ GET  /artifacts/{id}/preview
 
 1. Session UI → `POST /api/tokens` (scopes conversation/projet/sources/plafond/effort/providers) → secret `dm_live_…` + empreinte serveur `fp_…` (secret non rejouable).
 2. Client sans cookie : `Authorization: Bearer dm_live_…` sur `/v1/turns` + SSE.
-3. Parties typées `text|image|audio` ; vision native si `pack.vision`, sinon OCR/texte ; audio → transcription (stub éditable).
-4. Résultat : `effective_model`, `references`, `files`, `counters`, modalités.
-5. Exemple : `python scripts/v1_turns_client.py --self-test` ou `DM_API_TOKEN=… python scripts/v1_turns_client.py "…"`.
+3. Parties typées `text|image|audio` (SPA et `/v1/turns` partagent le même staging) ; vision native si `pack.vision`, sinon OCR/texte ; Anthropic convertit `image_url` → blocs `image`.
+4. Audio : Whisper live si `OPENAI_API_KEY` + `DM_ASR_MODE=auto|live` ; sinon statut explicite `preview` / `unavailable` (jamais un stub présenté comme transcription réelle). Transcript éditable = nouvelle version (`manual`).
+5. Résultat : `effective_model`, `references`, `files`, `counters`, modalités, usage instrumenté.
+6. Exemple : `python scripts/v1_turns_client.py --self-test` ou `DM_API_TOKEN=… python scripts/v1_turns_client.py "…"`.
 
-Voix temps réel et génération d’images = hors scope (lots séparés) — marquées `unavailable` dans `/capabilities`.
+Voix temps réel et génération d’images = hors scope (lots séparés) — marquées `unavailable` dans `/capabilities`. TTS = `preview`.
 
 ## Layout (nouveautés 0.9)
 
@@ -159,7 +160,9 @@ Voix temps réel et génération d’images = hors scope (lots séparés) — ma
 | UI chat reload / new chat / stop | Real (embedded SPA keeps fil + modèle; frames SSE défaut `message`) |
 | Unified context → provider messages | Real: budget scaled to pack `context_tokens`; assembly hash + `provider_request_hash` + per-turn manifest; `DM_SIMPLE_CHAT=1` skips aux |
 | Generation ceiling | Real: Auto / 32768+ (profile → thread → turn); window/input/output/reserve/effort séparés ; états `COMPLETE` / `OUTPUT_LIMITED` / `REFUSED` / `CANCELLED` |
-| Judgment policy | Real in platform/contract prompts ; fixtures mock on normal chat path (evals qualité) |
+| Judgment policy | Real once via prompt catalog `system.main` 9.1 (+ fingerprint) ; contract stays thin ; fixtures qualité `tests/fixtures/prompt_quality_cases.json` |
+| Prompt catalog 9.1–9.9 | Real: version + empreinte par template (`app/prompt/catalog.py`) branché intake/mémoire/compaction/postprocess |
+| CallPort instrumentation | Real: phase/latence/TTFT/tokens/cache/coût près du port provider ; 8 tours contre-audit = 1 main, 0 aux |
 | Durable compaction | Real: versioned `conversation_compactions` (+ in-memory store for tests) |
 | Tool-call continuation dialects | Real for OpenAI-shaped / Anthropic / Gemini (assistant tool block before results) |
 | Embeddings (Gemini/OpenAI-compat) | Real when keys/base URL set; local hash fallback |
@@ -177,8 +180,8 @@ Voix temps réel et génération d’images = hors scope (lots séparés) — ma
 | Canvas pins next-turn | Real: persisted (`canvas_pins`) ; version injected after restart |
 | Application API tokens | Real: hash + fingerprint server-side ; revoke ; rate limit ; scopes |
 | `/v1/turns` over same harness | Real: create / state / cancel / SSE replay ; structured result |
-| Typed modalities (vision / OCR / audio) | Real path: native vision when pack.vision (mock-alpha pixel harness) ; OCR fallback ; audio transcript editable ; live vision/ASR providers still to qualify |
-| TTS `/v1/audio/speech` | Harness stub — not realtime voice |
+| Typed modalities (vision / OCR / audio) | Real: SPA+API same plan ; native vision (mock-alpha pixels + live keys) ; OCR fallback ; ASR Whisper when keyed else `preview`/`unavailable` ; transcript versionné |
+| TTS `/v1/audio/speech` | Preview/stub — not realtime voice |
 | Realtime voice / image generation | Out of scope Lot 5 (`unavailable` in capabilities) |
 | Object/vector durable PG | Partially: SQL + local volume for objects; vectors optional pgvector |
 | Connectors OAuth calendar/mail stubs | Still stubs (prior phases) |
