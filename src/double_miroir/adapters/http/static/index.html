@@ -249,9 +249,10 @@
           <div id="providers-list" class="cards" hidden></div>
           <div id="required-providers" class="cards" hidden></div>
 
-          <h2>Dossier local</h2>
+          <h2>Dossier local (serveur)</h2>
           <p class="hint" id="local-folder-status">
-            Connecteur fichier réel — racine autorisée, lecture seule par défaut.
+            Racine serveur autorisée, lecture seule. Le navigateur importe les fichiers
+            du poste via upload — une installation distante ne voit pas votre disque local.
           </p>
           <form id="local-folder-form" class="stack">
             <label>Racine (sous .dm-data/local-folders/…)
@@ -260,12 +261,15 @@
             <label class="row">
               <input name="read_only" type="checkbox" checked /> Lecture seule
             </label>
-            <button type="submit">Connecter le dossier</button>
+            <button type="submit">Connecter le dossier serveur</button>
           </form>
           <ul id="local-folder-list" class="list"></ul>
           <h2>Connecteurs distants</h2>
           <p class="hint" id="remote-connectors-status">Statut Notion / Drive…</p>
-          <button type="button" id="btn-remote-refresh" class="ghost">Rafraîchir statut</button>
+          <div class="row">
+            <button type="button" id="btn-remote-refresh" class="ghost">Rafraîchir statut</button>
+            <button type="button" id="btn-remote-fetch" class="ghost">Fetch (API / fixtures)</button>
+          </div>
 
           <h2>Mémoire</h2>
           <div class="row">

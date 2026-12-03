@@ -386,9 +386,11 @@ def test_local_folder_and_remote_status(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("GOOGLE_DRIVE_TOKEN", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     hub = RemoteConnectorHub()
-    statuses = hub.statuses()
-    assert all(not s["available"] for s in statuses)
-    result = hub.fetch(actor=actor, profile_id=actor)
-    assert result["ok"] is False
-    detail = (result.get("status") or {}).get("detail") or ""
-    assert "local" in detail.lower() or "dossier" in detail.lower() or "absent" in detail.lower()
+    statuses = {s["provider"]: s for s in hub.statuses()}
+    assert statuses["notion"]["mode"] == "fixtures"
+    assert statuses["notion"]["live_qualification"] == "open"
+    assert statuses["drive"]["auth_present"] is False
+    result = hub.fetch(actor=actor, profile_id=actor, provider="notion", limit=1)
+    assert result["ok"] is True
+    assert result["mode"] == "fixtures"
+    assert result["documents"]

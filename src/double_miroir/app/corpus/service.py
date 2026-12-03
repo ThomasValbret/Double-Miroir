@@ -974,17 +974,40 @@ class CorpusService:
         actor: UUID,
         profile_id: UUID,
         source_id: str,
+        match_prefix: bool = False,
     ) -> int:
+        """Revoke corpus entries by exact source_id (or binding prefix when match_prefix).
+
+        Local-folder / remote session revocation passes the binding/session id and
+        sets match_prefix so every `local:{id}:…` / `notion:…` child is invalidated.
+        """
         if actor != profile_id:
             raise IsolationError("Corpus revoke ACL")
         n = 0
         now = _utcnow()
+        prefix = f"{source_id}:" if match_prefix else None
+        # Also accept already-qualified prefixes such as local:{binding}:
+        alt_prefixes = (
+            f"local:{source_id}:",
+            f"notion:{source_id}:",
+            f"drive:{source_id}:",
+            f"url:{source_id}:",
+            f"remote-session:{source_id}:",
+        )
         for entry in list(self._entries.values()):
             if entry.profile_id != profile_id:
                 continue
-            if entry.source_id == source_id or (
+            sid = entry.source_id
+            hit = sid == source_id or (
                 entry.attachment_id and str(entry.attachment_id) == source_id
-            ):
+            )
+            if not hit and match_prefix:
+                hit = (
+                    (prefix is not None and sid.startswith(prefix))
+                    or any(sid.startswith(p) for p in alt_prefixes)
+                    or source_id in sid
+                )
+            if hit:
                 entry.revoked_at = now
                 self._entries[entry.id] = entry
                 if self.store is not None and hasattr(self.store, "upsert_entry"):

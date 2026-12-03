@@ -1,7 +1,13 @@
-"""Real local-folder connector — authorized root, read-only by default (Lot 3)."""
+"""Dossier local serveur — racine autorisée, RO, identité, révision, curseur (étape 11.1).
+
+Le navigateur importe les fichiers du poste (upload HTTP). Ce connecteur ne voit
+que le FS de la machine serveur sous les racines autorisées — jamais le disque
+d'un utilisateur distant.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -17,12 +23,27 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _file_identity(*, binding_id: UUID, rel_path: str) -> str:
+    """Stable identity for a file under a binding (independent of abs path)."""
+    return f"local:{binding_id}:{rel_path}"
+
+
+def _content_digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _revision(*, mtime_ns: int, digest: str, size: int) -> str:
+    return f"{mtime_ns}:{size}:{digest[:16]}"
+
+
 @dataclass
 class LocalFolderConfig:
     root: str
     read_only: bool = True
     max_files: int = 200
     max_file_bytes: int = 2_000_000
+    scan_batch_size: int = 48
+    origin_machine: str = "server"
     extensions: tuple[str, ...] = (
         ".txt",
         ".md",
@@ -44,6 +65,8 @@ class LocalFolderBinding:
     config: LocalFolderConfig
     status: str = "connected"
     connector_id: UUID | None = None
+    sync_cursor: str = "0"
+    last_sync_at: datetime | None = None
     created_at: datetime = field(default_factory=_utcnow)
     revoked_at: datetime | None = None
 
@@ -56,14 +79,43 @@ class LocalFolderBinding:
             "root": self.config.root,
             "read_only": self.config.read_only,
             "max_files": self.config.max_files,
+            "scan_batch_size": self.config.scan_batch_size,
+            "origin_machine": self.config.origin_machine,
+            "sync_cursor": self.sync_cursor,
+            "last_sync_at": self.last_sync_at.isoformat() if self.last_sync_at else None,
             "status": self.status,
             "created_at": self.created_at.isoformat(),
             "revoked_at": self.revoked_at.isoformat() if self.revoked_at else None,
+            "sees_remote_user_fs": False,
+        }
+
+
+@dataclass
+class LocalSyncReceipt:
+    binding_id: UUID
+    cursor_before: str
+    cursor_after: str
+    scanned: int
+    returned: int
+    truncated: bool
+    items: list[dict[str, Any]]
+    revoked: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "binding_id": str(self.binding_id),
+            "cursor_before": self.cursor_before,
+            "cursor_after": self.cursor_after,
+            "scanned": self.scanned,
+            "returned": self.returned,
+            "truncated": self.truncated,
+            "items": self.items,
+            "revoked": self.revoked,
         }
 
 
 class LocalFolderConnector:
-    """Filesystem connector constrained to an authorized absolute root."""
+    """Filesystem connector constrained to an authorized absolute root on the server."""
 
     def __init__(self, *, allowed_roots: list[str] | None = None) -> None:
         # Default allowlist: workspace data dir + explicit DM_LOCAL_FOLDER_ROOTS.
@@ -78,6 +130,8 @@ class LocalFolderConnector:
         for root in self.allowed_roots:
             Path(root).mkdir(parents=True, exist_ok=True)
         self._bindings: dict[UUID, LocalFolderBinding] = {}
+        # Stable identity → last known revision for change detection.
+        self._revisions: dict[str, str] = {}
 
     def connect(
         self,
@@ -88,6 +142,8 @@ class LocalFolderConnector:
         project_id: UUID | None = None,
         read_only: bool = True,
         max_files: int = 200,
+        scan_batch_size: int = 48,
+        origin_machine: str = "server",
     ) -> LocalFolderBinding:
         if actor != profile_id:
             raise IsolationError("Local folder ACL: actor must equal profile_id")
@@ -101,6 +157,8 @@ class LocalFolderConnector:
             root=str(resolved),
             read_only=not allow_write,
             max_files=max(1, min(int(max_files), 500)),
+            scan_batch_size=max(1, min(int(scan_batch_size), 200)),
+            origin_machine=(origin_machine or "server")[:64],
         )
         binding = LocalFolderBinding(
             id=uuid4(),
@@ -108,6 +166,7 @@ class LocalFolderConnector:
             project_id=project_id,
             config=cfg,
             status="connected",
+            sync_cursor="0",
         )
         self._bindings[binding.id] = binding
         return binding
@@ -123,12 +182,14 @@ class LocalFolderConnector:
             scopes=["filesystem.readonly"] if binding.config.read_only else ["filesystem.read"],
             status=ConnectorStatus.CONNECTED,
             oauth_handle="",
-            sync_cursor="0",
+            sync_cursor=binding.sync_cursor or "0",
             source_acl={
                 "profile_id": str(binding.profile_id),
                 "project_id": str(binding.project_id) if binding.project_id else None,
                 "root": binding.config.root,
                 "read_only": binding.config.read_only,
+                "origin_machine": binding.config.origin_machine,
+                "sees_remote_user_fs": False,
             },
         )
         binding.connector_id = connector.id
@@ -153,7 +214,13 @@ class LocalFolderConnector:
         binding = self.get(binding_id, actor=actor)
         binding.status = "revoked"
         binding.revoked_at = _utcnow()
+        binding.sync_cursor = "0"
         self._bindings[binding_id] = binding
+        # Drop revision cache for this binding.
+        prefix = f"local:{binding_id}:"
+        for key in list(self._revisions):
+            if key.startswith(prefix):
+                del self._revisions[key]
         return binding
 
     def list_files(
@@ -173,12 +240,16 @@ class LocalFolderConnector:
                 path.resolve().relative_to(root.resolve())
             except ValueError:
                 continue
+            rel = str(path.relative_to(root))
             st = path.stat()
+            identity = _file_identity(binding_id=binding.id, rel_path=rel)
             files.append(
                 {
-                    "path": str(path.relative_to(root)),
+                    "path": rel,
                     "abs_path": str(path),
+                    "file_id": identity,
                     "byte_size": st.st_size,
+                    "mtime_ns": getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)),
                     "readable": st.st_size <= binding.config.max_file_bytes,
                 }
             )
@@ -186,84 +257,131 @@ class LocalFolderConnector:
                 break
         return files
 
-    def read_files(
-        self, binding_id: UUID, *, actor: UUID
-    ) -> list[dict[str, Any]]:
-        """Read-only extract of text-ish files under the authorized root."""
+    def sync_bounded(
+        self,
+        binding_id: UUID,
+        *,
+        actor: UUID,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> LocalSyncReceipt:
+        """Bounded, resumable scan with stable file identity + content revision."""
         binding = self.get(binding_id, actor=actor)
         if binding.status != "connected":
             raise PolicyDeniedError("Local folder revoked")
-        if not binding.config.read_only and os.environ.get("DM_LOCAL_FOLDER_WRITE") != "1":
-            # Defensive: even misconfigured bindings stay read-bound for sync.
-            pass
-        root = Path(binding.config.root)
+        cursor_before = cursor if cursor is not None else (binding.sync_cursor or "0")
+        try:
+            start = max(0, int(cursor_before))
+        except ValueError:
+            start = 0
+        batch = limit if limit is not None else binding.config.scan_batch_size
+        batch = max(1, min(int(batch), binding.config.max_files))
+
+        metas = self.list_files(binding_id, actor=actor)
+        window = metas[start : start + batch]
         items: list[dict[str, Any]] = []
-        for meta in self.list_files(binding_id, actor=actor):
+        root = Path(binding.config.root)
+        for meta in window:
             path = root / meta["path"]
-            if not meta["readable"]:
-                items.append(
-                    {
-                        "path": meta["path"],
-                        "title": meta["path"],
-                        "text": "",
-                        "source_id": f"local:{binding.id}:{meta['path']}",
-                        "metadata": {
-                            "unreadable": True,
-                            "reason": "too_large",
-                            "byte_size": meta["byte_size"],
-                        },
-                    }
-                )
-                continue
+            identity = meta["file_id"]
             try:
-                raw = path.read_bytes()
+                raw = path.read_bytes() if meta["readable"] else b""
             except OSError as exc:
                 items.append(
                     {
                         "path": meta["path"],
                         "title": meta["path"],
                         "text": "",
-                        "source_id": f"local:{binding.id}:{meta['path']}",
-                        "metadata": {"unreadable": True, "reason": str(exc)},
+                        "source_id": identity,
+                        "file_id": identity,
+                        "revision": "",
+                        "metadata": {
+                            "unreadable": True,
+                            "reason": str(exc),
+                            "byte_size": meta["byte_size"],
+                            "origin_machine": binding.config.origin_machine,
+                        },
                     }
                 )
                 continue
-            # Binary PDF: keep a structural stub when not UTF-8 text.
-            text: str
-            try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                if path.suffix.lower() == ".pdf":
-                    text = self._pdf_text_or_stub(raw, meta["path"])
-                else:
-                    items.append(
-                        {
-                            "path": meta["path"],
-                            "title": meta["path"],
-                            "text": "",
-                            "source_id": f"local:{binding.id}:{meta['path']}",
-                            "metadata": {
-                                "unreadable": True,
-                                "reason": "binary",
-                                "byte_size": len(raw),
-                            },
-                        }
-                    )
-                    continue
+            if not meta["readable"]:
+                items.append(
+                    {
+                        "path": meta["path"],
+                        "title": meta["path"],
+                        "text": "",
+                        "source_id": identity,
+                        "file_id": identity,
+                        "revision": "",
+                        "metadata": {
+                            "unreadable": True,
+                            "reason": "too_large",
+                            "byte_size": meta["byte_size"],
+                            "origin_machine": binding.config.origin_machine,
+                        },
+                    }
+                )
+                continue
+            digest = _content_digest(raw)
+            revision = _revision(
+                mtime_ns=int(meta["mtime_ns"]),
+                digest=digest,
+                size=len(raw),
+            )
+            prev = self._revisions.get(identity)
+            changed = prev != revision
+            self._revisions[identity] = revision
+            text, unreadable_meta = self._decode_text(raw, path)
+            item_meta: dict[str, Any] = {
+                "byte_size": len(raw),
+                "read_only": binding.config.read_only,
+                "root": binding.config.root,
+                "origin_machine": binding.config.origin_machine,
+                "digest": digest,
+                "revision": revision,
+                "changed": changed or prev is None,
+                "sees_remote_user_fs": False,
+            }
+            if unreadable_meta:
+                item_meta.update(unreadable_meta)
             items.append(
                 {
                     "path": meta["path"],
                     "title": meta["path"],
                     "text": text,
-                    "source_id": f"local:{binding.id}:{meta['path']}",
-                    "metadata": {
-                        "byte_size": len(raw),
-                        "read_only": binding.config.read_only,
-                        "root": binding.config.root,
-                    },
+                    "source_id": identity,
+                    "file_id": identity,
+                    "revision": revision,
+                    "metadata": item_meta,
                 }
             )
-        return items
+
+        cursor_after = str(start + len(window))
+        truncated = start + len(window) < len(metas)
+        binding.sync_cursor = cursor_after
+        binding.last_sync_at = _utcnow()
+        self._bindings[binding_id] = binding
+        return LocalSyncReceipt(
+            binding_id=binding_id,
+            cursor_before=str(start),
+            cursor_after=cursor_after,
+            scanned=len(metas),
+            returned=len(items),
+            truncated=truncated,
+            items=items,
+        )
+
+    def read_files(
+        self, binding_id: UUID, *, actor: UUID
+    ) -> list[dict[str, Any]]:
+        """Full read under max_files (compat). Prefer sync_bounded for resume."""
+        receipt = self.sync_bounded(
+            binding_id,
+            actor=actor,
+            cursor="0",
+            limit=self.get(binding_id, actor=actor).config.max_files,
+        )
+        return receipt.items
 
     def status(self) -> dict[str, Any]:
         return {
@@ -272,6 +390,14 @@ class LocalFolderConnector:
             "allowed_roots": list(self.allowed_roots),
             "default_read_only": True,
             "bindings": len(self._bindings),
+            "origin": "server",
+            "sees_remote_user_fs": False,
+            "browser_import": "poste",
+            "detail": (
+                "Racines serveur autorisées uniquement. "
+                "Le navigateur importe les fichiers du poste via upload ; "
+                "une installation distante ne voit pas le FS utilisateur distant."
+            ),
         }
 
     def _authorize_root(self, root: str) -> Path:
@@ -287,6 +413,18 @@ class LocalFolderConnector:
         raise PolicyDeniedError(
             f"Root '{candidate}' is outside authorized roots: {self.allowed_roots}"
         )
+
+    def _decode_text(self, raw: bytes, path: Path) -> tuple[str, dict[str, Any] | None]:
+        try:
+            return raw.decode("utf-8"), None
+        except UnicodeDecodeError:
+            if path.suffix.lower() == ".pdf":
+                return self._pdf_text_or_stub(raw, str(path)), None
+            return "", {
+                "unreadable": True,
+                "reason": "binary",
+                "byte_size": len(raw),
+            }
 
     def _pdf_text_or_stub(self, raw: bytes, path: str) -> str:
         try:

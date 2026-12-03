@@ -218,13 +218,19 @@ def test_remote_adapters_clear_status_without_auth(monkeypatch):
     monkeypatch.delenv("GOOGLE_DRIVE_TOKEN", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     hub = RemoteConnectorHub()
-    assert hub.preferred_available() is None
-    statuses = hub.statuses()
-    assert all(not s["available"] for s in statuses)
+    # Sans clé : Notion reste disponible en mode fixtures (live ouvert) ; Drive non.
+    assert hub.preferred_available() == "notion"
+    statuses = {s["provider"]: s for s in hub.statuses()}
+    assert statuses["notion"]["available"] is True
+    assert statuses["notion"]["auth_present"] is False
+    assert statuses["notion"]["mode"] == "fixtures"
+    assert statuses["notion"]["live_qualification"] == "open"
+    assert statuses["drive"]["auth_present"] is False
     actor = uuid4()
-    result = hub.fetch(actor=actor, profile_id=actor)
-    assert result["ok"] is False
-    assert "local" in result["status"]["detail"].lower() or "dossier" in result["status"]["detail"].lower()
+    result = hub.fetch(actor=actor, profile_id=actor, provider="notion", limit=1)
+    assert result["ok"] is True
+    assert result["mode"] == "fixtures"
+    assert result["documents"]
 
 
 def test_project_sources_selection_and_composer_ids():

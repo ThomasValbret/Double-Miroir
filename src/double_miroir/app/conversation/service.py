@@ -120,6 +120,7 @@ class ConversationService:
         corpus: Any | None = None,
         local_folders: Any | None = None,
         remote_connectors: Any | None = None,
+        url_captures: Any | None = None,
         project_sources: Any | None = None,
         connectors: Any | None = None,
         artifacts: Any | None = None,
@@ -213,6 +214,11 @@ class ConversationService:
 
             remote_connectors = RemoteConnectorHub()
         self.remote_connectors = remote_connectors
+        if url_captures is None:
+            from double_miroir.app.connectors import ProjectUrlCaptureService
+
+            url_captures = ProjectUrlCaptureService()
+        self.url_captures = url_captures
         if project_sources is None:
             from double_miroir.app.projects import ProjectSourcesService
 
@@ -384,14 +390,25 @@ class ConversationService:
         instructions: str = "",
         memory_policy: str = "inherit",
         source_url: str = "",
+        capture_url: bool = True,
     ) -> Project:
-        return self.workspace.create_project(
+        project = self.workspace.create_project(
             owner_profile_id=owner_profile_id,
             name=name,
             instructions=instructions,
             memory_policy=memory_policy,
             source_url=source_url,
         )
+        if source_url and capture_url:
+            # First revision slot; body fetch is best-effort (unreachable still versioned).
+            self.capture_project_url(
+                project_id=project.id,
+                actor=owner_profile_id,
+                uri=source_url,
+                fetch=True,
+                ingest=True,
+            )
+        return project
 
     def update_project(
         self,
@@ -402,8 +419,10 @@ class ConversationService:
         instructions: str | None = None,
         memory_policy: str | None = None,
         source_url: str | None = None,
+        capture_url: bool = True,
     ) -> Project:
-        return self.workspace.update_project(
+        before = self.workspace.get_project(project_id, actor=actor)
+        project = self.workspace.update_project(
             project_id,
             actor=actor,
             name=name,
@@ -411,6 +430,67 @@ class ConversationService:
             memory_policy=memory_policy,
             source_url=source_url,
         )
+        if (
+            capture_url
+            and source_url is not None
+            and source_url
+            and source_url != (before.source_url or "")
+        ):
+            self.capture_project_url(
+                project_id=project.id,
+                actor=actor,
+                uri=source_url,
+                fetch=True,
+            )
+        return project
+
+    def capture_project_url(
+        self,
+        *,
+        project_id: UUID,
+        actor: UUID,
+        uri: str,
+        fetch: bool = True,
+        inline_text: str | None = None,
+        allow_provider_send: bool = False,
+        ingest: bool = True,
+    ) -> Any:
+        """Capture a revised URL source; prior captures remain addressable."""
+        self.workspace.get_project(project_id, actor=actor)
+        cap = self.url_captures.capture(
+            actor=actor,
+            profile_id=actor,
+            project_id=project_id,
+            uri=uri,
+            fetch=fetch,
+            inline_text=inline_text,
+            allow_provider_send=allow_provider_send,
+        )
+        self.project_sources.add(
+            actor=actor,
+            profile_id=actor,
+            project_id=project_id,
+            kind="url",
+            label=f"url-v{cap.revision}:{uri}",
+            ref_id=str(cap.id),
+            uri=cap.uri,
+            metadata={
+                "revision": cap.revision,
+                "digest": cap.digest,
+                "status": cap.status,
+                "captured_at": cap.captured_at.isoformat(),
+                "provenance": cap.provenance,
+            },
+        )
+        if ingest:
+            self.corpus.ingest_texts(
+                actor=actor,
+                profile_id=actor,
+                project_id=project_id,
+                items=[cap.as_corpus_item()],
+                source_kind="url",
+            )
+        return cap
 
     def create_conversation(
         self,
