@@ -2927,7 +2927,50 @@ class ConversationService:
         run = self.orchestrator.get(run_id)
         if run.profile_id != actor:
             raise IsolationError("Cross-profile run citations denied")
-        return self._collect_citation_refs(run_id)
+        refs = self._collect_citation_refs(run_id)
+        if refs:
+            return refs
+        # After restart the in-process evidence register is empty — re-read from
+        # the durable assistant message citation_refs (claim → passage → revision).
+        if run.assistant_message_id is None:
+            return []
+        msgs = self.workspace.list_messages(run.conversation_id, actor=actor)
+        for msg in msgs:
+            if msg.id == run.assistant_message_id:
+                durable = list(msg.citation_refs or [])
+                # Mark unavailable excerpts when the linked source was revoked.
+                return self._annotate_citation_availability(durable, actor=actor, project_id=run.project_id)
+        return []
+
+    def _annotate_citation_availability(
+        self,
+        refs: list[dict[str, Any]],
+        *,
+        actor: UUID,
+        project_id: UUID | None,
+    ) -> list[dict[str, Any]]:
+        ps = getattr(self, "project_sources", None)
+        out: list[dict[str, Any]] = []
+        for ref in refs:
+            item = dict(ref)
+            sid = str(item.get("source_id") or "")
+            if not sid or ps is None or not hasattr(ps, "resolve_for_admission"):
+                out.append(item)
+                continue
+            plan = ps.resolve_for_admission(
+                actor=actor, project_id=project_id, source_ids=[sid]
+            )
+            status = "ok"
+            if plan.get("rejected"):
+                status = str(plan["rejected"][0].get("status") or "unavailable")
+            elif not plan.get("admitted_source_ids"):
+                status = "unavailable"
+            item["availability"] = status
+            if status != "ok":
+                item["excerpt"] = item.get("excerpt") or ""
+                item["unavailable_reason"] = status
+            out.append(item)
+        return out
 
     def postprocess_for(self, run_id: UUID) -> dict[str, Any]:
         return dict(self._postprocess.get(run_id) or {})
@@ -3116,13 +3159,51 @@ class ConversationService:
         corpus = getattr(self, "corpus", None)
         if corpus is None:
             return []
+        # Public project-source id and legacy attachment/ref id → same admitted refs.
+        plan = {"resolved": [], "admitted_source_ids": list(map(str, raw_sources)), "rejected": []}
+        ps = getattr(self, "project_sources", None)
+        if ps is not None and hasattr(ps, "resolve_for_admission"):
+            try:
+                plan = ps.resolve_for_admission(
+                    actor=run.profile_id,
+                    project_id=run.project_id,
+                    source_ids=[str(s) for s in raw_sources],
+                )
+            except Exception:
+                plan = {
+                    "resolved": [],
+                    "admitted_source_ids": [str(s) for s in raw_sources],
+                    "rejected": [],
+                }
+        working["source_plan"] = plan
+        admitted_ids = list(plan.get("admitted_source_ids") or [])
+        if not admitted_ids:
+            working["sources_consulted"] = []
+            working["corpus_passages"] = []
+            return []
+        # Re-check revocation right before read (selection may have changed).
+        if ps is not None and hasattr(ps, "resolve_for_admission"):
+            try:
+                recheck = ps.resolve_for_admission(
+                    actor=run.profile_id,
+                    project_id=run.project_id,
+                    source_ids=admitted_ids + [str(s) for s in raw_sources],
+                )
+                admitted_ids = list(recheck.get("admitted_source_ids") or [])
+                working["source_plan"] = recheck
+            except Exception:
+                pass
+        if not admitted_ids:
+            working["sources_consulted"] = []
+            working["corpus_passages"] = []
+            return []
         query = str(working.get("raw_user_message") or run.goal or "")
         try:
             passages = corpus.passages_for_sources(
                 actor=run.profile_id,
                 profile_id=run.profile_id,
                 project_id=run.project_id,
-                source_ids=[str(s) for s in raw_sources],
+                source_ids=admitted_ids,
                 query=query,
                 budget_chars=8_000,
             )

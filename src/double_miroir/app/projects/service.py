@@ -142,6 +142,154 @@ class ProjectSourcesService:
             )
         ]
 
+    def resolve_for_admission(
+        self,
+        *,
+        actor: UUID,
+        project_id: UUID | None,
+        source_ids: list[str] | None,
+    ) -> dict[str, Any]:
+        """Map public project-source IDs and legacy attachment/ref IDs to corpus refs.
+
+        Same plan for SPA and ``/v1/turns``. Revoked / unknown / detached IDs are
+        kept in the plan with an explicit status and excluded from admission.
+        """
+        raw = [str(s) for s in (source_ids or []) if str(s).strip()]
+        if not raw:
+            return {
+                "resolved": [],
+                "admitted_source_ids": [],
+                "rejected": [],
+            }
+
+        by_public: dict[str, ProjectSource] = {}
+        by_ref: dict[str, ProjectSource] = {}
+        if project_id is not None:
+            # Include revoked so a public/ref id cannot be re-admitted after retrait.
+            for src in self._list_including_revoked(actor=actor, project_id=project_id):
+                by_public[str(src.id)] = src
+                if src.ref_id:
+                    # Prefer an active link when several share a ref.
+                    prev = by_ref.get(str(src.ref_id))
+                    if prev is None or (prev.revoked_at is not None and src.revoked_at is None):
+                        by_ref[str(src.ref_id)] = src
+
+        resolved: list[dict[str, Any]] = []
+        admitted: list[str] = []
+        rejected: list[dict[str, Any]] = []
+        seen_admit: set[str] = set()
+
+        for raw_id in raw:
+            src = by_public.get(raw_id) or by_ref.get(raw_id)
+            if src is None:
+                # Direct UUID lookup (API may pass public id without project filter).
+                try:
+                    src = self._lookup(UUID(raw_id), actor=actor)
+                except (ValueError, NotFoundError, IsolationError):
+                    src = None
+
+            if src is None:
+                # Legacy attachment id not linked as project_source — still admit
+                # as corpus source_id when it looks like a UUID (compat).
+                try:
+                    UUID(raw_id)
+                except ValueError:
+                    item = {
+                        "input_id": raw_id,
+                        "public_id": None,
+                        "ref_id": None,
+                        "kind": None,
+                        "revision": None,
+                        "status": "unknown",
+                    }
+                    resolved.append(item)
+                    rejected.append(item)
+                    continue
+                item = {
+                    "input_id": raw_id,
+                    "public_id": None,
+                    "ref_id": raw_id,
+                    "kind": "attachment",
+                    "revision": None,
+                    "status": "ok",
+                }
+                resolved.append(item)
+                if raw_id not in seen_admit:
+                    admitted.append(raw_id)
+                    seen_admit.add(raw_id)
+                continue
+
+            if project_id is not None and src.project_id != project_id:
+                item = {
+                    "input_id": raw_id,
+                    "public_id": str(src.id),
+                    "ref_id": src.ref_id,
+                    "kind": src.kind,
+                    "revision": (src.metadata or {}).get("digest"),
+                    "status": "detached",
+                }
+                resolved.append(item)
+                rejected.append(item)
+                continue
+
+            if src.revoked_at is not None:
+                item = {
+                    "input_id": raw_id,
+                    "public_id": str(src.id),
+                    "ref_id": src.ref_id,
+                    "kind": src.kind,
+                    "revision": (src.metadata or {}).get("digest"),
+                    "status": "revoked",
+                }
+                resolved.append(item)
+                rejected.append(item)
+                continue
+
+            ref = src.ref_id or str(src.id)
+            item = {
+                "input_id": raw_id,
+                "public_id": str(src.id),
+                "ref_id": ref,
+                "kind": src.kind,
+                "revision": (src.metadata or {}).get("digest"),
+                "label": src.label,
+                "status": "ok",
+            }
+            resolved.append(item)
+            if ref not in seen_admit:
+                admitted.append(ref)
+                seen_admit.add(ref)
+
+        return {
+            "resolved": resolved,
+            "admitted_source_ids": admitted,
+            "rejected": rejected,
+        }
+
+    def _list_including_revoked(
+        self, *, actor: UUID, project_id: UUID
+    ) -> list[ProjectSource]:
+        if self.store is not None and hasattr(self.store, "list_for_project"):
+            try:
+                return self.store.list_for_project(
+                    profile_id=actor,
+                    project_id=project_id,
+                    selected_only=False,
+                    include_revoked=True,
+                )
+            except TypeError:
+                pass
+        out = [
+            s
+            for s in self._items.values()
+            if s.project_id == project_id and s.profile_id == actor
+        ]
+        out.sort(key=lambda s: s.created_at)
+        return out
+
+    def _lookup(self, source_id: UUID, *, actor: UUID) -> ProjectSource:
+        return self._require(source_id, actor=actor)
+
     def _require(self, source_id: UUID, *, actor: UUID) -> ProjectSource:
         src = self._items.get(source_id)
         if src is None and self.store is not None and hasattr(self.store, "get"):

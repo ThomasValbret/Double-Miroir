@@ -1,8 +1,9 @@
 """Compose ConversationService for `dm serve` / `dm seed-admin`.
 
-When DATABASE_URL is set, auth, workspace chat tables, runs and the event
-journal share the same PostgreSQL database (text chat does not need pgvector).
-Otherwise process-local stores are used (tests / demos).
+When DATABASE_URL is set, auth, workspace chat tables, runs, the event
+journal, project sources and the corpus index share the same PostgreSQL
+database (text chat does not need pgvector).
+Otherwise process-local volatile stores are used (tests / demos).
 """
 
 from __future__ import annotations
@@ -23,7 +24,16 @@ def compose_service(
         kwargs: dict[str, Any] = {}
         if gateway is not None:
             kwargs["gateway"] = gateway
-        return ConversationService(**kwargs)
+        svc = ConversationService(**kwargs)
+        # Explicit volatility: no DATABASE_URL ⇒ process-local stores only.
+        svc.persistence = {
+            "mode": "volatile",
+            "database": False,
+            "project_sources": "memory",
+            "corpus": "memory",
+            "note": "Sans DATABASE_URL les sources et l'index corpus sont volatils.",
+        }
+        return svc
 
     from double_miroir.adapters.persistence.chat_store import PostgresChatStore
     from double_miroir.adapters.persistence.compaction_store import PostgresCompactionStore
@@ -42,18 +52,25 @@ def compose_service(
     from double_miroir.adapters.persistence.artifact_store import PostgresArtifactStore
     from double_miroir.adapters.persistence.attachment_store import PostgresAttachmentStore
     from double_miroir.adapters.persistence.connection_store import PostgresConnectionStore
+    from double_miroir.adapters.persistence.corpus_store import PostgresCorpusStore
     from double_miroir.adapters.persistence.object_store import LocalObjectStore
+    from double_miroir.adapters.persistence.project_source_store import (
+        PostgresProjectSourceStore,
+    )
     from double_miroir.app.api_tokens import ApiTokenService
     from double_miroir.app.artifacts.manager import ArtifactManager
     from double_miroir.app.attachments import AttachmentService
     from double_miroir.app.connections.materialize import sync_connection_to_gateway
     from double_miroir.app.corpus import CorpusService
+    from double_miroir.app.projects import ProjectSourcesService
 
     pg = Postgres(dsn)
     store = PostgresChatStore(pg)
     memory_store = PostgresMemoryStore(pg)
     compaction_store = PostgresCompactionStore(pg)
     attachment_store = PostgresAttachmentStore(pg)
+    project_source_store = PostgresProjectSourceStore(pg)
+    corpus_store = PostgresCorpusStore(pg)
     data_root = Path(os.environ.get("DM_DATA_ROOT") or ".dm-data")
     object_store = LocalObjectStore(root=data_root / "objects")
     attachments = AttachmentService(
@@ -63,7 +80,8 @@ def compose_service(
     )
     artifact_store = PostgresArtifactStore(pg)
     artifacts = ArtifactManager(store=object_store, artifact_store=artifact_store)
-    corpus = CorpusService(attachments=attachments)
+    corpus = CorpusService(attachments=attachments, store=corpus_store)
+    project_sources = ProjectSourcesService(store=project_source_store)
     auth = AuthService(chat_store=store)
     api_tokens = ApiTokenService(store=PostgresApiTokenStore(pg))
     workspace = WorkspaceStore(chat_store=store)
@@ -82,11 +100,19 @@ def compose_service(
         "compaction_store": compaction_store,
         "attachments": attachments,
         "corpus": corpus,
+        "project_sources": project_sources,
         "artifacts": artifacts,
     }
     if gateway is not None:
         kwargs["gateway"] = gateway
     svc = ConversationService(**kwargs)
+    svc.persistence = {
+        "mode": "postgres",
+        "database": True,
+        "project_sources": "postgres",
+        "corpus": "postgres",
+        "data_root": str(data_root),
+    }
     # Re-materialize durable connections into the gateway (A≠B aliases).
     for conn in connections.list(include_disabled=False):
         sync_connection_to_gateway(svc.gateway, connections, conn)
