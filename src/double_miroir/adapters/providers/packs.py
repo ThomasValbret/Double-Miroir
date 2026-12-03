@@ -3,6 +3,10 @@
 Selecting a provider in UI/config binds this pack automatically on the single
 ReAct harness path (prompt adaptation + tool dialect + capabilities) — no
 manual pack step. No provider is mandatory at startup (Lot 2).
+
+``max_output_tokens`` is calibrated per documented / probed model capacity
+(Partie II §9.4): models that accept 32768+ advertise it; smaller models keep
+their real limit.
 """
 
 from __future__ import annotations
@@ -29,7 +33,58 @@ REQUIRED_ENV: dict[str, tuple[str, ...]] = {
 }
 
 
+def calibrate_max_output(*, provider: str, model: str) -> int:
+    """Documented / conservative output ceiling for the model family."""
+    p = (provider or "").strip().lower()
+    m = (model or "").strip().lower()
+
+    if p in {"openai", "azure-openai", "azure_openai"}:
+        if any(tok in m for tok in ("o1", "o3", "o4", "gpt-5", "gpt-4.1")):
+            return 32_768
+        if "gpt-4o" in m or "gpt-4-turbo" in m:
+            return 16_384
+        if "gpt-3.5" in m:
+            return 4_096
+        return 16_384
+
+    if p == "anthropic":
+        if any(tok in m for tok in ("claude-sonnet-4", "claude-opus-4", "claude-4", "claude-3-7")):
+            return 32_768
+        if "haiku" in m:
+            return 8_192
+        if "claude-3-5" in m or "claude-3-opus" in m:
+            return 8_192
+        return 16_384
+
+    if p in {"gemini", "google"}:
+        if any(tok in m for tok in ("gemini-2.5", "gemini-3", "pro", "flash")):
+            return 32_768
+        return 8_192
+
+    if p == "mistral":
+        if "large" in m or "pixtral" in m:
+            return 32_768
+        if "small" in m or "ministral" in m:
+            return 8_192
+        return 16_384
+
+    if p == "ollama":
+        # Local models vary; keep a real local ceiling, not a cloud fantasy.
+        return 8_192
+
+    # Generic OpenAI-compatible — conservative default; probe may raise later.
+    if any(tok in m for tok in ("32768", "32k", "65k", "65536", "100k")):
+        return 32_768
+    return 16_384
+
+
+def _openai_reasoning_capable(model: str) -> bool:
+    m = (model or "").strip().lower()
+    return any(tok in m for tok in ("o1", "o3", "o4", "gpt-5", "gpt-4.1", "reasoning"))
+
+
 def openai_pack(*, model: str) -> CompatibilityPack:
+    reasoning = _openai_reasoning_capable(model)
     return CompatibilityPack(
         provider="openai",
         model=model,
@@ -39,10 +94,16 @@ def openai_pack(*, model: str) -> CompatibilityPack:
             structured_json=True,
             vision=True,
             context_tokens=128_000,
-            max_output_tokens=16_384,
+            max_output_tokens=calibrate_max_output(provider="openai", model=model),
             cache_prefix=False,
             cited_search=False,
             code_exec=False,
+            supports_temperature=not reasoning,
+            supports_stream_options=True,
+            supports_reasoning_effort=reasoning,
+            supports_thinking=False,
+            supports_parallel_tool_calls=True,
+            max_tokens_field="max_completion_tokens" if reasoning else "max_tokens",
         ),
         prompt_adaptation=(
             f"PROVIDER ADAPTATION openai/{model}\n"
@@ -63,6 +124,17 @@ def openai_pack(*, model: str) -> CompatibilityPack:
 
 
 def anthropic_pack(*, model: str) -> CompatibilityPack:
+    thinking = any(
+        tok in (model or "").lower()
+        for tok in (
+            "claude-3-7",
+            "claude-4",
+            "claude-sonnet-4",
+            "claude-opus-4",
+            "claude-haiku-4",
+            "thinking",
+        )
+    )
     return CompatibilityPack(
         provider="anthropic",
         model=model,
@@ -72,10 +144,16 @@ def anthropic_pack(*, model: str) -> CompatibilityPack:
             structured_json=True,
             vision=True,
             context_tokens=200_000,
-            max_output_tokens=16_384,
+            max_output_tokens=calibrate_max_output(provider="anthropic", model=model),
             cache_prefix=True,
             cited_search=False,
             code_exec=False,
+            supports_temperature=not thinking,
+            supports_stream_options=False,
+            supports_reasoning_effort=False,
+            supports_thinking=thinking,
+            supports_parallel_tool_calls=False,
+            max_tokens_field="max_tokens",
         ),
         prompt_adaptation=(
             f"PROVIDER ADAPTATION anthropic/{model}\n"
@@ -105,10 +183,16 @@ def mistral_pack(*, model: str) -> CompatibilityPack:
             structured_json=True,
             vision=False,
             context_tokens=128_000,
-            max_output_tokens=16_384,
+            max_output_tokens=calibrate_max_output(provider="mistral", model=model),
             cache_prefix=False,
             cited_search=False,
             code_exec=False,
+            supports_temperature=True,
+            supports_stream_options=False,
+            supports_reasoning_effort=False,
+            supports_thinking=False,
+            supports_parallel_tool_calls=True,
+            max_tokens_field="max_tokens",
         ),
         prompt_adaptation=(
             f"PROVIDER ADAPTATION mistral/{model}\n"
@@ -138,10 +222,17 @@ def openai_compatible_pack(*, model: str, provider: str = "openai-compatible") -
             structured_json=True,
             vision=False,
             context_tokens=128_000,
-            max_output_tokens=16_384,
+            max_output_tokens=calibrate_max_output(provider=provider, model=model),
             cache_prefix=False,
             cited_search=False,
             code_exec=False,
+            supports_temperature=True,
+            # Many local / third-party endpoints reject stream_options.
+            supports_stream_options=False,
+            supports_reasoning_effort=_openai_reasoning_capable(model),
+            supports_thinking=False,
+            supports_parallel_tool_calls=True,
+            max_tokens_field="max_tokens",
         ),
         prompt_adaptation=(
             f"PROVIDER ADAPTATION {provider}/{model}\n"
@@ -177,9 +268,16 @@ def ollama_pack(*, model: str) -> CompatibilityPack:
             structured_json=True,
             vision=False,
             context_tokens=32_768,
+            max_output_tokens=calibrate_max_output(provider="ollama", model=model),
             cache_prefix=False,
             cited_search=False,
             code_exec=False,
+            supports_temperature=True,
+            supports_stream_options=False,
+            supports_reasoning_effort=False,
+            supports_thinking=False,
+            supports_parallel_tool_calls=False,
+            max_tokens_field="max_tokens",
         ),
         prompt_adaptation=(
             f"PROVIDER ADAPTATION ollama/{model}\n"
@@ -197,6 +295,50 @@ def ollama_pack(*, model: str) -> CompatibilityPack:
         tool_dialect="ollama-tools",
         supported_tools=CHAT_SUPPORTED_TOOLS,
         error_rate=0.04,
+        available=True,
+        resume_strategy="portable_checkpoint",
+    )
+
+
+def gemini_pack(*, model: str) -> CompatibilityPack:
+    thinking = any(
+        tok in (model or "").lower()
+        for tok in ("gemini-2.5", "gemini-3", "thinking")
+    )
+    return CompatibilityPack(
+        provider="gemini",
+        model=model,
+        capabilities=ProviderCapabilities(
+            streaming=True,
+            tools=True,
+            structured_json=True,
+            vision=True,
+            context_tokens=1_000_000,
+            max_output_tokens=calibrate_max_output(provider="gemini", model=model),
+            cache_prefix=False,
+            cited_search=False,
+            code_exec=False,
+            supports_temperature=True,
+            supports_stream_options=False,
+            supports_reasoning_effort=False,
+            supports_thinking=thinking,
+            supports_parallel_tool_calls=False,
+            max_tokens_field="maxOutputTokens",
+        ),
+        prompt_adaptation=(
+            f"PROVIDER ADAPTATION gemini/{model}\n"
+            "- Dialect: Google Gemini generateContent with functionDeclarations.\n"
+            "- systemInstruction / contents / thoughtSignature when required.\n"
+            "- Never surface thought parts as user-visible text.\n"
+            "- Prefer tools for verifiable or document-bound facts."
+        ),
+        cost_per_1k_tokens_usd=0.0015,
+        quality_score=0.86,
+        risk_score=0.35,
+        data_residency="us",
+        tool_dialect="gemini-tools",
+        supported_tools=CHAT_SUPPORTED_TOOLS,
+        error_rate=0.02,
         available=True,
         resume_strategy="portable_checkpoint",
     )

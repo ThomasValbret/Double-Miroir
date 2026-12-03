@@ -31,6 +31,13 @@ from double_miroir.adapters.providers.request_body import (
     flatten_openai_messages,
     prepare_request_body,
 )
+from double_miroir.adapters.providers.wire_options import (
+    filter_request_options,
+    max_tokens_wire_key,
+    should_send_parallel_tool_calls,
+    should_send_stream_options,
+    should_send_temperature,
+)
 from double_miroir.app.tools.execution_allowlist import CHAT_SUPPORTED_TOOLS
 
 
@@ -152,10 +159,13 @@ class OpenAICompatibleProvider:
         response_format: dict[str, Any] | None = None,
         options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        opts = dict(options or {})
+        caps = self._pack.capabilities
+        opts = filter_request_options(self._pack, options)
+        has_thinking = bool(opts.get("reasoning_effort") or opts.get("thinking"))
         temp = self.default_temperature if temperature is None else temperature
         if temperature is None and "temperature_hint" in opts:
             temp = float(opts["temperature_hint"])
+        send_temp = should_send_temperature(caps, has_thinking=has_thinking)
         # Same measurable representation as budget (sans stream_options / secrets).
         prepared = prepare_request_body(
             dialect=self._pack.tool_dialect,
@@ -164,7 +174,7 @@ class OpenAICompatibleProvider:
             messages=messages,
             tools=tools,
             max_tokens=max_tokens,
-            temperature=temp,
+            temperature=temp if send_temp else None,
             tool_choice=tool_choice,
             options=opts,
             stream=stream,
@@ -175,22 +185,23 @@ class OpenAICompatibleProvider:
             "model": self._pack.model,
             "messages": prepared.messages_wire,
             "stream": stream,
-            "temperature": temp,
         }
+        if send_temp and temp is not None:
+            body["temperature"] = temp
         if max_tokens is not None:
-            body["max_tokens"] = max_tokens
+            body[max_tokens_wire_key(caps)] = max_tokens
         if tools:
             body["tools"] = tools
             body["tool_choice"] = tool_choice or "auto"
-            body["parallel_tool_calls"] = True
+            if should_send_parallel_tool_calls(caps):
+                body["parallel_tool_calls"] = True
         if response_format:
             body["response_format"] = response_format
         # Lot 4: OpenAI reasoning_effort (Responses / o-series / Chat Completions).
         if opts.get("reasoning_effort"):
             body["reasoning_effort"] = opts["reasoning_effort"]
-        # Lot 3: ask for usage on streaming endpoints that support it.
-        # stream_options is transport-only — excluded from prepared hash measure.
-        if stream:
+        # stream_options only when the pack/endpoint advertises support.
+        if stream and should_send_stream_options(caps):
             body["stream_options"] = {"include_usage": True}
         return body
 

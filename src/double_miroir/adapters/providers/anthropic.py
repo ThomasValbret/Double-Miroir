@@ -22,6 +22,10 @@ from double_miroir.adapters.providers.errors import (
     map_http_error,
 )
 from double_miroir.adapters.providers.finish import normalize_finish_reason
+from double_miroir.adapters.providers.wire_options import (
+    filter_request_options,
+    should_send_temperature,
+)
 
 
 def _openai_image_to_anthropic(item: dict[str, Any]) -> dict[str, Any] | None:
@@ -198,7 +202,7 @@ class AnthropicProvider:
         tools: list[dict[str, Any]] | None,
         options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        opts = dict(options or {})
+        opts = filter_request_options(self._pack, options)
         use_cache = bool(
             opts.get("cache_prefix", self._pack.capabilities.cache_prefix)
         )
@@ -213,14 +217,20 @@ class AnthropicProvider:
         }
         if system:
             body["system"] = system
+        thinking = opts.get("thinking")
+        has_thinking = isinstance(thinking, dict)
         temp = temperature
         if temp is None and "temperature_hint" in opts:
             temp = float(opts["temperature_hint"])
-        if temp is not None:
+        if (
+            temp is not None
+            and should_send_temperature(
+                self._pack.capabilities, has_thinking=has_thinking
+            )
+        ):
             body["temperature"] = temp
         # Lot 4: extended thinking / adaptive effort when the pack supports it.
-        thinking = opts.get("thinking")
-        if isinstance(thinking, dict):
+        if has_thinking:
             body["thinking"] = thinking
             # Thinking models require temperature unset or 1 — drop conflicting hints.
             body.pop("temperature", None)

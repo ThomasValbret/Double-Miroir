@@ -6,14 +6,13 @@ Called from ConversationService while advancing the existing ReAct machine
 
 from __future__ import annotations
 
-import json
-import re
 from dataclasses import dataclass
 from typing import Any, Sequence
 
 from double_miroir.adapters.providers.base import CompletionRequest, Provider
 from double_miroir.app.conversation.inference import ChatInferenceConfig, InferenceParams
 from double_miroir.app.prompt.catalog import CLASSIFY_V1, REWRITE_V1
+from double_miroir.app.prompt.structured import parse_structured_json
 from double_miroir.app.tools.execution_allowlist import CODE_ANNOUNCED_TOOLS
 from double_miroir.domain.entities import Message
 
@@ -89,17 +88,48 @@ def _history_blob(history: Sequence[Message], *, limit: int = 6) -> str:
 
 
 def _extract_json(text: str) -> dict:
-    text = text.strip()
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", text, flags=re.DOTALL)
-        if match:
-            try:
-                return json.loads(match.group(0))
-            except json.JSONDecodeError:
-                return {}
-        return {}
+    parsed = parse_structured_json(text, kind="object")
+    return parsed.data if parsed.ok else {}
+
+
+def _negation_markers(message: str) -> bool:
+    lower = message.lower()
+    return any(
+        k in lower
+        for k in (
+            "sans le lancer",
+            "sans l'exécuter",
+            "sans executer",
+            "sans exécuter",
+            "without running",
+            "do not run",
+            "ne lance pas",
+            "n'exécute pas",
+        )
+    )
+
+
+def _sanitize_intent_from_message(message: str, intent: IntentRoute) -> IntentRoute:
+    """Host-side bound: negations / « explique sans lancer » override model JSON."""
+    if not _negation_markers(message):
+        return intent
+    return IntentRoute(
+        recherche_web=intent.recherche_web,
+        code=False,
+        memoire=intent.memoire,
+        fichiers=intent.fichiers,
+        conversationnelle=not (intent.recherche_web or intent.memoire or intent.fichiers),
+        urgence_outils=(
+            "aucune"
+            if not (intent.recherche_web or intent.memoire or intent.fichiers)
+            else intent.urgence_outils
+        ),
+        goal="answer",
+        freshness_needed=intent.freshness_needed,
+        corpus_mode=intent.corpus_mode,
+        effect="negated",
+        reason=intent.reason or "negated_execution",
+    )
 
 
 def _heuristic_intent(message: str) -> IntentRoute:
@@ -135,19 +165,7 @@ def _heuristic_intent(message: str) -> IntentRoute:
         )
     )
     # Explanation without execution must not set code/execute effect.
-    negated_exec = any(
-        k in lower
-        for k in (
-            "sans le lancer",
-            "sans l'exécuter",
-            "sans executer",
-            "sans exécuter",
-            "without running",
-            "do not run",
-            "ne lance pas",
-            "n'exécute pas",
-        )
-    )
+    negated_exec = _negation_markers(message)
     explain_only = negated_exec or any(k in lower for k in ("explique", "explain"))
     explicit_exec = (not negated_exec) and any(
         k in lower for k in ("exécute", "execute", "lance le", "run the", "run ")
@@ -218,9 +236,14 @@ def classify_intent(
             )
         else:
             result = provider.complete(req)
-        data = _extract_json(result.text)
-        if not data:
-            return _heuristic_intent(message)
+        parsed = parse_structured_json(result.text, kind="object")
+        if not parsed.ok:
+            # Invalid JSON → bounded heuristic fallback; no tool/memory write.
+            fallback = _heuristic_intent(message)
+            data = fallback.to_dict()
+            data["reason"] = f"invalid_json_fallback:{parsed.reason}"
+            return IntentRoute(**data)
+        data = parsed.data
         urgence = str(data.get("urgence_outils") or "aucune")
         if urgence not in {"haute", "moyenne", "aucune"}:
             urgence = "aucune"
@@ -233,7 +256,7 @@ def classify_intent(
         effect = str(data.get("effect") or "absent")
         if effect not in {"explicit", "negated", "ambiguous", "absent"}:
             effect = "absent"
-        return IntentRoute(
+        intent = IntentRoute(
             recherche_web=bool(data.get("recherche_web")),
             code=bool(data.get("code")),
             memoire=bool(data.get("memoire")),
@@ -246,6 +269,7 @@ def classify_intent(
             effect=effect,
             reason=str(data.get("reason") or "")[:240],
         )
+        return _sanitize_intent_from_message(message, intent)
     except Exception:
         return _heuristic_intent(message)
 
@@ -284,10 +308,13 @@ def rewrite_query(
         else:
             result = provider.complete(req)
         text = (result.text or "").strip()
-        data = _extract_json(text)
-        if data and data.get("query"):
-            return str(data["query"]).strip() or message
-        # Plain-text fallback when model ignores JSON object.
+        parsed = parse_structured_json(text, kind="object")
+        if parsed.ok and isinstance(parsed.data, dict) and parsed.data.get("query"):
+            return str(parsed.data["query"]).strip() or message
+        # Invalid / non-object JSON → keep original message (no invented rewrite).
+        if not parsed.ok:
+            return message
+        # Plain-text fallback when model ignores JSON object shape.
         return text.splitlines()[0].strip() if text else message
     except Exception:
         return message
