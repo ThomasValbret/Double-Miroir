@@ -8,6 +8,7 @@ import os
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from uuid import UUID
 
 from starlette.applications import Starlette
@@ -39,6 +40,17 @@ def _bearer(request: Request) -> str | None:
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
     return request.cookies.get("dm_session")
+
+
+def content_disposition_attachment(filename: str) -> str:
+    """RFC 6266/5987 Content-Disposition for Unicode filenames."""
+    raw = (filename or "download").replace("\r", "").replace("\n", "").strip() or "download"
+    ascii_name = (
+        raw.encode("ascii", "ignore").decode("ascii").replace('"', "").replace("\\", "")
+        or "download"
+    )
+    utf8 = quote(raw, safe="")
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8}"
 
 
 def create_app(service: ConversationService | None = None) -> Starlette:
@@ -646,6 +658,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 profile_id=sess.profile_id,
                 project_id=project_id,
                 title=body.get("title", ""),
+                temporary=bool(body.get("temporary", False)),
             )
         except (KeyError, ValueError, DomainError) as exc:
             status = 403 if isinstance(exc, IsolationError) else 400
@@ -1108,10 +1121,12 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             blob,
             media_type=record.content_type,
             headers={
-                "Content-Disposition": f'attachment; filename="{record.filename}"',
+                "Content-Disposition": content_disposition_attachment(record.filename),
                 "X-Content-Hash": record.content_hash,
                 "X-Content-Type": record.content_type,
                 "X-Byte-Size": str(record.byte_size),
+                "X-Attachment-Version": str(getattr(record, "segment_version", "") or ""),
+                "X-Run-Id": str((record.provenance or {}).get("run_id") or ""),
             },
         )
 
@@ -2008,6 +2023,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 idempotency_key=body.get("idempotency_key")
                 or request.headers.get("Idempotency-Key"),
                 api_token=actor.api_token,
+                temporary=bool(body.get("temporary", False)),
             )
         except (KeyError, ValueError, DomainError) as exc:
             status = 403 if isinstance(exc, IsolationError) else 400

@@ -12,6 +12,10 @@ from uuid import UUID, uuid4
 from double_miroir.app.tools.policy import ToolPolicy
 from double_miroir.app.tools.receipts import ReceiptLedger
 from double_miroir.app.tools.registry import ToolRegistry
+from double_miroir.app.tools.schema_validate import (
+    SchemaValidationError,
+    validate_against_schema,
+)
 from double_miroir.domain.entities import ToolInvocation
 from double_miroir.domain.errors import PolicyDeniedError
 from double_miroir.domain.permissions import assert_untrusted_payload
@@ -118,6 +122,22 @@ class ToolInvoker:
                 if "not_in_announced_allowlist" in str(exc)
                 else "policy_denied",
                 "announced": sorted(allowed_tools) if allowed_tools is not None else None,
+            }
+            completed = self.ledger.complete(key, response=refused, failed=True)
+            invocation.output = refused
+            invocation.receipt_id = completed.id
+            self._invocations.append(invocation)
+            return invocation
+
+        try:
+            validate_against_schema(payload, definition.input_schema)
+        except SchemaValidationError as exc:
+            refused = {
+                "ok": False,
+                "untrusted": True,
+                "refused": True,
+                "error": str(exc),
+                "reason": "schema_invalid",
             }
             completed = self.ledger.complete(key, response=refused, failed=True)
             invocation.output = refused

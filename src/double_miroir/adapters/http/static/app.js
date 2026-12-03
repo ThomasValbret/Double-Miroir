@@ -196,6 +196,7 @@
       const st = String(run?.state || "").toUpperCase();
       if (!run || TERMINAL_RUN_STATES.includes(st)) {
         // Already terminal: reload committed answer + motif, no new inference.
+        // Error/cancel/limit ≠ COMPLETE on re-read.
         state.activeRunId = null;
         state.lastEventSeq = 0;
         persistWorkspace();
@@ -210,24 +211,30 @@
         } catch {}
         return;
       }
-      // UI resume ≠ inference resume: re-open SSE after last known seq.
+      // UI resume ≠ inference resume: re-open SSE on the same run.
       state.activeRunId = runId;
       const existing = [...document.querySelectorAll(".msg.assistant")].find(
         (el) => el.dataset.runId === String(runId)
       );
       const storedCursor = Number(localStorage.getItem(`dm_run_cursor_${runId}`) || 0) || 0;
-      const cursor =
-        Number(existing?.dataset.lastSeq || 0) ||
-        storedCursor ||
-        state.lastEventSeq ||
-        0;
+      const hasPrefix =
+        Boolean(existing?.dataset.streamedText) ||
+        Boolean(existing?.querySelector(".msg-body")?.textContent?.trim());
+      // Prefer restoring prefix+cursor when the bubble already holds text;
+      // otherwise replay journal fragments from seq 0 (still one inference).
+      const cursor = hasPrefix
+        ? Number(existing?.dataset.lastSeq || 0) ||
+          storedCursor ||
+          state.lastEventSeq ||
+          0
+        : 0;
       state.lastEventSeq = cursor;
       await followRunStream(
         {
           run,
           stream_url: `/runs/${runId}/events`,
         },
-        { cursor }
+        { cursor, resume: true }
       );
     } catch {
       state.activeRunId = null;
@@ -1116,13 +1123,31 @@
     const conversationId = state.conversationId;
     assistant.dataset.conversationId = conversationId || "";
 
-    let streamed = "";
+    // Seed prefix so resume with ?cursor=N keeps prefix+suffix (not suffix alone).
+    let streamed =
+      assistant.dataset.streamedText ||
+      "";
+    if (!streamed && opts.resume) {
+      const prior = assistant.querySelector(".msg-body");
+      if (prior && prior.dataset.rawText) streamed = prior.dataset.rawText;
+    }
     let lastEventId = Number(opts.cursor || 0) || 0;
     let completed = false;
     if (state.activeEs) {
       try { state.activeEs.close(); } catch {}
     }
     const cursor = lastEventId > 0 ? lastEventId : 0;
+    if (streamed) {
+      const body = assistant.querySelector(".msg-body") || (() => {
+        const d = document.createElement("div");
+        d.className = "msg-body";
+        assistant.prepend(d);
+        return d;
+      })();
+      body.dataset.rawText = streamed;
+      body.innerHTML = renderMarkdown(streamed);
+      assistant.dataset.streamedText = streamed;
+    }
     const es = new EventSource(
       posted.stream_url + `?cursor=${cursor}`,
       { withCredentials: true }
@@ -1132,7 +1157,12 @@
       try {
         const data = JSON.parse(ev.data);
         if (data.run_id && runKey && data.run_id !== runKey) return;
+        // No cross-thread writes from late SSE frames.
         if (state.conversationId && conversationId && state.conversationId !== conversationId) {
+          return;
+        }
+        if (assistant.dataset.conversationId && state.conversationId &&
+            assistant.dataset.conversationId !== state.conversationId) {
           return;
         }
         if (typeof data.seq === "number") {
@@ -1142,12 +1172,14 @@
         }
         if (data.event_type === "message.token") {
           streamed += data.payload?.text || "";
+          assistant.dataset.streamedText = streamed;
           const body = assistant.querySelector(".msg-body") || (() => {
             const d = document.createElement("div");
             d.className = "msg-body";
             assistant.prepend(d);
             return d;
           })();
+          body.dataset.rawText = streamed;
           body.innerHTML = renderMarkdown(streamed);
           log.scrollTop = log.scrollHeight;
         }

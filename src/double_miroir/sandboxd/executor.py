@@ -5,8 +5,12 @@ from __future__ import annotations
 import os
 import resource
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -34,6 +38,33 @@ class SandboxExecutor:
     ) -> None:
         self.limits = limits or DEFAULT_LIMITS
         self.capabilities = capabilities or detect_isolation()
+        self._active: dict[str, subprocess.Popen[bytes]] = {}
+        self._active_lock = threading.Lock()
+
+    def cancel_run(self, run_key: str) -> bool:
+        """Kill the active process group for ``run_key`` if still running."""
+        with self._active_lock:
+            proc = self._active.get(str(run_key))
+        if proc is None or proc.poll() is not None:
+            return False
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                return False
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        return True
 
     def execute_python(
         self,
@@ -44,6 +75,8 @@ class SandboxExecutor:
         argv: list[str] | None = None,
         env: dict[str, str] | None = None,
         cleanup: bool | None = None,
+        run_key: str | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Execute a Python source snippet in an ephemeral or provided workspace."""
         if self.capabilities.backend == IsolationBackend.MICROVM:
@@ -58,6 +91,8 @@ class SandboxExecutor:
             argv=argv or [],
             env=env or {},
             cleanup=cleanup,
+            run_key=run_key,
+            cancel_check=cancel_check,
         )
 
     def execute_command(
@@ -68,6 +103,8 @@ class SandboxExecutor:
         workdir_files: dict[str, bytes] | None = None,
         env: dict[str, str] | None = None,
         cleanup: bool | None = None,
+        run_key: str | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Run an argv list inside an ephemeral (or provided) workspace."""
         if not command:
@@ -82,6 +119,8 @@ class SandboxExecutor:
             workdir_files=workdir_files if workdir_files is not None else {},
             env=env or {},
             cleanup=cleanup,
+            run_key=run_key,
+            cancel_check=cancel_check,
         )
 
     def _prepare_workspace(
@@ -174,6 +213,8 @@ class SandboxExecutor:
         argv: list[str],
         env: dict[str, str],
         cleanup: bool | None = None,
+        run_key: str | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         files = {**workdir_files}
         # Keep a stable entry name for the runner (stripped from workspace listings).
@@ -185,6 +226,8 @@ class SandboxExecutor:
             workdir_files=files,
             env=env,
             cleanup=cleanup,
+            run_key=run_key,
+            cancel_check=cancel_check,
         )
         # Best-effort cleanup of the ephemeral entry when the workspace is kept.
         if workdir is not None and cleanup is False:
@@ -202,30 +245,87 @@ class SandboxExecutor:
         workdir_files: dict[str, bytes],
         env: dict[str, str],
         cleanup: bool | None = None,
+        run_key: str | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         root, owned = self._prepare_workspace(workdir, workdir_files, cleanup=cleanup)
         # Refuse to expose a Docker socket even if the host has one.
         docker_sock = Path("/var/run/docker.sock")
+        key = str(run_key or uuid4())
+        proc: subprocess.Popen[bytes] | None = None
         try:
-            completed = subprocess.run(
+            proc = subprocess.Popen(
                 command,
                 cwd=root,
                 env=self._sanitized_env(env),
-                capture_output=True,
-                timeout=self.limits.wall_seconds,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 preexec_fn=self._child_preexec,
-                check=False,
+                start_new_session=True,
             )
-            stdout, stdout_trunc = self._truncate(completed.stdout)
-            stderr, stderr_trunc = self._truncate(completed.stderr)
+            with self._active_lock:
+                self._active[key] = proc
+            deadline = time.monotonic() + float(self.limits.wall_seconds)
+            cancelled = False
+            while True:
+                if cancel_check and cancel_check():
+                    cancelled = True
+                    self.cancel_run(key)
+                    break
+                if proc.poll() is not None:
+                    break
+                if time.monotonic() >= deadline:
+                    self.cancel_run(key)
+                    stdout_b, stderr_b = proc.communicate(timeout=2.0)
+                    stdout, stdout_trunc = self._truncate(stdout_b or b"")
+                    stderr, stderr_trunc = self._truncate(stderr_b or b"")
+                    return {
+                        "ok": False,
+                        "exit_code": None,
+                        "stdout": stdout,
+                        "stderr": stderr or "wall-clock timeout",
+                        "stdout_truncated": stdout_trunc,
+                        "stderr_truncated": stderr_trunc,
+                        "timed_out": True,
+                        "cancelled": False,
+                        "workdir": str(root),
+                        "isolation": self.capabilities.as_public(),
+                        "limits": self.limits.model_dump(),
+                        "network_enabled": self.limits.network_enabled,
+                        "docker_socket_mounted": False,
+                        "untrusted": True,
+                    }
+                time.sleep(0.05)
+            stdout_b, stderr_b = proc.communicate(timeout=2.0)
+            stdout, stdout_trunc = self._truncate(stdout_b or b"")
+            stderr, stderr_trunc = self._truncate(stderr_b or b"")
+            if cancelled:
+                return {
+                    "ok": False,
+                    "exit_code": proc.returncode,
+                    "stdout": stdout,
+                    "stderr": stderr or "cancelled",
+                    "stdout_truncated": stdout_trunc,
+                    "stderr_truncated": stderr_trunc,
+                    "timed_out": False,
+                    "cancelled": True,
+                    "workdir": str(root),
+                    "isolation": self.capabilities.as_public(),
+                    "limits": self.limits.model_dump(),
+                    "network_enabled": self.limits.network_enabled,
+                    "docker_socket_present_on_host": docker_sock.exists(),
+                    "docker_socket_mounted": False,
+                    "untrusted": True,
+                }
             result: dict[str, Any] = {
-                "ok": completed.returncode == 0,
-                "exit_code": completed.returncode,
+                "ok": proc.returncode == 0,
+                "exit_code": proc.returncode,
                 "stdout": stdout,
                 "stderr": stderr,
                 "stdout_truncated": stdout_trunc,
                 "stderr_truncated": stderr_trunc,
                 "timed_out": False,
+                "cancelled": False,
                 "workdir": str(root),
                 "isolation": self.capabilities.as_public(),
                 "limits": self.limits.model_dump(),
@@ -235,24 +335,8 @@ class SandboxExecutor:
                 "untrusted": True,
             }
             return result
-        except subprocess.TimeoutExpired as exc:
-            stdout, stdout_trunc = self._truncate(exc.stdout or b"")
-            stderr, stderr_trunc = self._truncate(exc.stderr or b"")
-            return {
-                "ok": False,
-                "exit_code": None,
-                "stdout": stdout,
-                "stderr": stderr or "wall-clock timeout",
-                "stdout_truncated": stdout_trunc,
-                "stderr_truncated": stderr_trunc,
-                "timed_out": True,
-                "workdir": str(root),
-                "isolation": self.capabilities.as_public(),
-                "limits": self.limits.model_dump(),
-                "network_enabled": self.limits.network_enabled,
-                "docker_socket_mounted": False,
-                "untrusted": True,
-            }
         finally:
+            with self._active_lock:
+                self._active.pop(key, None)
             if owned:
                 shutil.rmtree(root, ignore_errors=True)

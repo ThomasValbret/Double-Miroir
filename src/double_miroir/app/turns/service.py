@@ -38,6 +38,7 @@ class TurnService:
         max_output_tokens: int | str | None = None,
         idempotency_key: str | None = None,
         api_token: Any | None = None,
+        temporary: bool = False,
     ) -> dict[str, Any]:
         if api_token is not None:
             self.svc.api_tokens.assert_scope(
@@ -83,12 +84,15 @@ class TurnService:
                 profile_id=actor,
                 project_id=project_id,
                 title=title or "API turn",
+                temporary=bool(temporary),
             )
             conversation_id = conv.id
         else:
             conv = self.svc.workspace.get_conversation(conversation_id, actor=actor)
             if project_id and conv.project_id and conv.project_id != project_id:
                 raise DomainError("conversation does not belong to project_id")
+            if temporary and not getattr(conv, "temporary", False):
+                raise DomainError("temporary contract requires a temporary conversation")
 
         # Shared ConversationService admission (verbatim text + typed parts).
         # Start executor only after vision_* is stashed — otherwise SYNTHESIZE can
@@ -130,6 +134,7 @@ class TurnService:
             "state": run.state.value if hasattr(run.state, "value") else str(run.state),
             "stream_url": f"/v1/turns/{run.id}/events",
             "status_url": f"/v1/turns/{run.id}",
+            "temporary": bool(getattr(conv, "temporary", False)),
             "modalities": {
                 "vision": plan.vision_mode,
                 "audio": plan.audio_mode,
