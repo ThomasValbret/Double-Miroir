@@ -15,8 +15,13 @@ CODE_ANNOUNCED_TOOLS: tuple[str, ...] = (
 )
 
 # Pack-level supported set: chat tools + confined execution surface.
+# research.deep is announced for documentary turns; auto-run stays search.cited
+# for simple web needs (see IntentRoute.tool_names / announced_tool_names).
 CHAT_SUPPORTED_TOOLS: tuple[str, ...] = (
     "search.cited",
+    "research.deep",
+    "research.status",
+    "research.evidence",
     "files.read",
     "memory.recall",
 ) + CODE_ANNOUNCED_TOOLS

@@ -43,10 +43,16 @@ class IntentRoute:
         ) or self.urgence_outils in {"haute", "moyenne"}
 
     def tool_names(self) -> list[str]:
-        """Auto-run tools for the ReAct SELECT→ACT loop (subset of announced)."""
+        """Auto-run tools for the ReAct SELECT→ACT loop (subset of announced).
+
+        Simple web needs keep ``search.cited`` only. ``research.deep`` is
+        auto-run only on explicit documentary / exhaustive signals so every
+        « cherche » does not trigger a public crawl.
+        """
         names: list[str] = []
         if self.recherche_web:
-            names.append("research.deep")
+            if self._wants_deep_research_autorun():
+                names.append("research.deep")
             names.append("search.cited")
         if self.code:
             names.append("code.exec")
@@ -56,9 +62,34 @@ class IntentRoute:
             names.append("memory.recall")
         return names
 
+    def _wants_deep_research_autorun(self) -> bool:
+        if self.corpus_mode == "exhaustive":
+            return True
+        reason = (self.reason or "").lower()
+        return any(
+            k in reason
+            for k in (
+                "deep research",
+                "recherche approfondie",
+                "enquête",
+                "documentaire",
+                "web_public",
+                "crawl",
+            )
+        )
+
     def announced_tool_names(self) -> list[str]:
         """Tools the model may be offered this turn (policy allowlist)."""
         names = list(self.tool_names())
+        if self.recherche_web:
+            for extra in (
+                "research.deep",
+                "research.status",
+                "research.evidence",
+                "search.cited",
+            ):
+                if extra not in names:
+                    names.append(extra)
         if self.code:
             for extra in CODE_ANNOUNCED_TOOLS:
                 if extra not in names:
