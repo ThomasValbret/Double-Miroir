@@ -20,3 +20,7 @@ _loop = "127.0.0.1,localhost,::1"
 if "NO_PROXY" not in os.environ and "no_proxy" not in os.environ:
     os.environ["NO_PROXY"] = _loop
     os.environ["no_proxy"] = _loop
+
+# Keep ASR/TTS deterministic in the suite — live samples opt in via monkeypatch/env.
+os.environ.setdefault("DM_ASR_MODE", "preview")
+os.environ.setdefault("DM_TTS_MODE", "preview")

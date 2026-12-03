@@ -224,7 +224,8 @@ def test_audio_transcript_editable(monkeypatch):
     assert r.json()["modalities"]["audio"] == "manual"
 
 
-def test_tts_endpoint_harness_not_realtime():
+def test_tts_endpoint_harness_not_realtime(monkeypatch):
+    monkeypatch.setenv("DM_TTS_MODE", "preview")
     client, _svc, session = _client()
     headers = {"Authorization": f"Bearer {session}"}
     r = client.post(
@@ -235,6 +236,7 @@ def test_tts_endpoint_harness_not_realtime():
     assert r.status_code == 201
     body = r.json()
     assert body.get("realtime") is False
+    assert body.get("playable") is False
     assert body.get("stub") is True or body.get("untrusted") is True
 
 

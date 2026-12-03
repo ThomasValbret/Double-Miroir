@@ -7,14 +7,14 @@ from uuid import UUID
 
 from double_miroir.app.multimodal.images import StubImageProvider
 from double_miroir.app.multimodal.transcription import StubTranscriptionProvider
-from double_miroir.app.multimodal.tts import StubTTSProvider
+from double_miroir.app.multimodal.tts import StubTTSProvider, resolve_tts
 from double_miroir.app.multimodal.voice import VoiceConversationService
 from double_miroir.domain.entities import MediaArtifact
 from double_miroir.domain.errors import IsolationError, NotFoundError
 
 
 class MultimodalService:
-    """Stores media artefacts with profile ACL; exposes stub image/audio/voice."""
+    """Stores media artefacts with profile ACL; TTS resolves real/playable when keyed."""
 
     def __init__(
         self,
@@ -26,7 +26,7 @@ class MultimodalService:
     ) -> None:
         self.images = images or StubImageProvider()
         self.asr = asr or StubTranscriptionProvider()
-        self.tts = tts or StubTTSProvider()
+        self.tts = tts if tts is not None else resolve_tts()
         self.voice = voice or VoiceConversationService(asr=self.asr, tts=self.tts)
         self._media: dict[UUID, MediaArtifact] = {}
 

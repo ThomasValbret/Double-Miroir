@@ -295,9 +295,10 @@ class AttachmentPipeline:
 
     def _parse_image(self, filename: str, content: bytes) -> ParseResult:
         width = height = None
-        engine = None
+        engine = "unavailable"
         text = ""
-        # Optional Pillow + pytesseract.
+        status = "unavailable"
+        # Optional Pillow + pytesseract — exact status, never silent stub-as-ok.
         try:
             from PIL import Image  # type: ignore
 
@@ -306,24 +307,38 @@ class AttachmentPipeline:
             try:
                 import pytesseract  # type: ignore
 
-                text = pytesseract.image_to_string(img) or ""
+                text = (pytesseract.image_to_string(img) or "").strip()
                 engine = "pytesseract"
-            except Exception:
+                status = "ok" if text else "empty"
+            except Exception as exc:
                 engine = "pillow-no-tesseract"
+                status = "unavailable"
+                # Keep message for operators; do not invent glyphs.
+                _ = str(exc)
         except Exception:
-            engine = None
+            engine = "unavailable"
+            status = "unavailable"
 
-        zones = []
+        zones: list[dict[str, Any]] = []
         if width and height:
             # Quadrant zones for layout provenance even without OCR text.
             hw, hh = width // 2, height // 2
             zones = [
-                {"zone_id": "tl", "bbox": [0, 0, hw, hh]},
-                {"zone_id": "tr", "bbox": [hw, 0, width, hh]},
-                {"zone_id": "bl", "bbox": [0, hh, hw, height]},
-                {"zone_id": "br", "bbox": [hw, hh, width, height]},
+                {"zone_id": "tl", "bbox": [0, 0, hw, hh], "chars": 0},
+                {"zone_id": "tr", "bbox": [hw, 0, width, hh], "chars": 0},
+                {"zone_id": "bl", "bbox": [0, hh, hw, height], "chars": 0},
+                {"zone_id": "br", "bbox": [hw, hh, width, height], "chars": 0},
             ]
-        stub = not bool(text)
+            if text and status == "ok":
+                # Single full-frame zone when engine returned text (no layout map).
+                zones = [
+                    {
+                        "zone_id": "full",
+                        "bbox": [0, 0, width, height],
+                        "chars": len(text),
+                        "text": text[:2_000],
+                    }
+                ]
         return ParseResult(
             ok=True,
             format=FileFormat.IMAGE.value,
@@ -335,12 +350,21 @@ class AttachmentPipeline:
                 "width": width,
                 "height": height,
                 "zones": zones,
-                "stub": stub,
+                "stub": status != "ok",
             },
             ocr={
-                "status": "ok" if text else "stub",
-                "engine": engine or "unavailable",
+                "status": status,
+                "engine": engine,
                 "zones": zones,
+                "message": (
+                    None
+                    if status == "ok"
+                    else (
+                        "Install pillow+pytesseract (+ tesseract binary) for image OCR"
+                        if status == "unavailable"
+                        else "OCR engine returned no text"
+                    )
+                ),
             },
             references=[{"kind": "image_zone", "zone_id": z["zone_id"]} for z in zones],
         )

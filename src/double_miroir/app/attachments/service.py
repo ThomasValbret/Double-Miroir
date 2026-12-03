@@ -228,6 +228,7 @@ class AttachmentService:
                     "origin": origin,
                     "stub": bool(asr.get("stub")),
                     "preview": bool(asr.get("preview") or status == "preview"),
+                    "segments": list(asr.get("segments") or []),
                 },
             }
         self._items[att_id] = record

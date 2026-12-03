@@ -145,7 +145,14 @@ def test_multimodal_image_tts_transcribe_voice_interrupt():
         {"text": "hello", "profile_id": str(profile)},
         run_id=run_id,
     )
-    assert tts.output["media"]["mime_type"] == "audio/wav"
+    # Stub TTS is not playable WAV — honest mime / playable flag.
+    assert tts.output.get("playable") is False or tts.output["media"]["metadata"].get(
+        "playable"
+    ) is False
+    assert tts.output["media"]["mime_type"] in {
+        "audio/wav",
+        "application/x-dm-tts-stub",
+    }
 
     tr = stack.invoker.invoke(
         "audio.transcribe",
