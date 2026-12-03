@@ -47,6 +47,11 @@ from double_miroir.app.conversation.debate import DebateTurn, moderate_debate
 from double_miroir.app.conversation.inference import ChatInferenceConfig, config_from_env
 from double_miroir.app.conversation.intake import IntentRoute, run_intake
 from double_miroir.app.conversation.memory_async import commit_extracted, extract_memories
+from double_miroir.app.memory.policy import (
+    ResolvedMemoryPolicy,
+    filter_memories_for_policy,
+    resolve_memory_policy,
+)
 from double_miroir.app.conversation.postprocess import generate_title_and_suggestions
 from double_miroir.app.conversation.system_prompt import (
     build_system_skeleton,
@@ -248,6 +253,7 @@ class ConversationService:
             return
 
         memory = self.memory
+        service = self
 
         def _handler(payload: dict[str, Any]) -> dict[str, Any]:
             profile_raw = payload.get("profile_id")
@@ -257,13 +263,44 @@ class ConversationService:
             project_id = (
                 UUID(str(payload["project_id"])) if payload.get("project_id") else None
             )
+            run_id_raw = payload.get("run_id")
+            policy: ResolvedMemoryPolicy | None = None
+            if run_id_raw:
+                try:
+                    working = service.orchestrator.working_memory(UUID(str(run_id_raw)))
+                    locked = working.get("locked_inference") or {}
+                    mp = locked.get("memory_policy") or {}
+                    if mp:
+                        policy = ResolvedMemoryPolicy(
+                            mode=str(mp.get("mode") or "inherit"),
+                            allow_read=bool(mp.get("allow_read", True)),
+                            allow_write=bool(mp.get("allow_write", True)),
+                            include_profile=bool(mp.get("include_profile", True)),
+                            include_project=bool(mp.get("include_project", True)),
+                            force_project_writes=bool(mp.get("force_project_writes", False)),
+                            project_id=(
+                                UUID(str(mp["project_id"]))
+                                if mp.get("project_id")
+                                else project_id
+                            ),
+                            temporary=bool(mp.get("temporary", False)),
+                            durable_persist=bool(mp.get("durable_persist", True)),
+                        )
+                except Exception:
+                    policy = None
+            if policy is not None and not policy.allow_read:
+                return {"ok": True, "untrusted": True, "hits": [], "memory_policy": "off"}
             rows = memory.search(
                 actor=profile_id,
                 profile_id=profile_id,
-                project_id=project_id,
+                project_id=project_id or (policy.project_id if policy else None),
                 query=str(payload.get("query") or ""),
                 limit=int(payload.get("limit") or 8),
+                include_profile=policy.include_profile if policy else True,
+                include_project=policy.include_project if policy else True,
             )
+            if policy is not None:
+                rows = filter_memories_for_policy(rows, policy)
             return {
                 "ok": True,
                 "untrusted": True,
@@ -817,11 +854,18 @@ class ConversationService:
             strict_ceilings=True,
         )
         working["generation_budget"] = gen_budget.as_dict()
+        mem_policy = resolve_memory_policy(
+            project=project,
+            project_id=conv.project_id,
+            temporary=bool(getattr(conv, "temporary", False)),
+        )
+        working["memory_policy"] = mem_policy.as_dict()
         working["locked_inference"] = {
             "enable_rewrite": self.inference.enable_rewrite,
             "enable_intake_aux": self.inference.enable_intake_aux,
             "enable_compaction": self.inference.enable_compaction,
-            "enable_async_memory": self.inference.enable_async_memory,
+            "enable_async_memory": self.inference.enable_async_memory
+            and mem_policy.allow_write,
             "enable_async_postprocess": self.inference.enable_async_postprocess,
             "aux_provider": self.inference.aux_provider,
             "main_temperature": self.inference.main.temperature,
@@ -842,6 +886,7 @@ class ConversationService:
             "effort_resolved": resolved_effort.resolved,
             "effort_wire": dict(resolved_effort.wire),
             "effort_display": dict(resolved_effort.display),
+            "memory_policy": mem_policy.as_dict(),
         }
         if debate_providers:
             working["debate_providers"] = list(debate_providers)
@@ -1204,17 +1249,51 @@ class ConversationService:
         summary = ""
         compaction_version: int | None = None
         compaction_fingerprint = ""
+        compaction_delta_ids: list[str] = []
         if enable_compaction and old:
-            # Critical path: durable store → process cache → (optional) aux LLM.
+            # Critical path: durable checkpoint → validate fingerprint → delta suffix.
+            current_fp = _history_fingerprint(old)
             durable = None
+            prefix_ok = False
             try:
                 durable = self.compaction_store.latest(run.conversation_id)
             except Exception:
                 durable = None
-            if durable and durable.summary:
-                summary = durable.summary
-                compaction_version = int(durable.version)
-                compaction_fingerprint = durable.fingerprint
+            covered_ids = set(durable.message_ids) if durable else set()
+            if durable and durable.summary and durable.fingerprint:
+                # Checkpoint valid only if it matches a prefix of current old msgs.
+                if durable.fingerprint == current_fp:
+                    prefix_ok = True
+                    summary = durable.summary
+                    compaction_version = int(durable.version)
+                    compaction_fingerprint = durable.fingerprint
+                elif covered_ids:
+                    old_ids = [str(m.id) for m in old]
+                    # Prefix match: covered ids equal the leading segment.
+                    if old_ids[: len(covered_ids)] == list(covered_ids) or set(
+                        old_ids
+                    ) >= covered_ids:
+                        # Recompute fingerprint of covered prefix.
+                        covered_msgs = [m for m in old if str(m.id) in covered_ids]
+                        if (
+                            covered_msgs
+                            and _history_fingerprint(covered_msgs) == durable.fingerprint
+                        ):
+                            prefix_ok = True
+                            summary = durable.summary
+                            compaction_version = int(durable.version)
+                            compaction_fingerprint = durable.fingerprint
+                            # Only the uncovered suffix needs a delta refresh.
+                            compaction_delta_ids = [
+                                str(m.id) for m in old if str(m.id) not in covered_ids
+                            ]
+                if not prefix_ok:
+                    # Branch mismatch (edit / regen / forget) → discard checkpoint.
+                    summary = ""
+                    compaction_version = None
+                    compaction_fingerprint = ""
+                    durable = None
+            if prefix_ok:
                 self._compaction_by_conv[run.conversation_id] = summary
             if not summary:
                 summary = cached_summary_for(
@@ -1234,13 +1313,12 @@ class ConversationService:
                 )
                 working["aux_calls"] = int(working.get("aux_calls") or 0) + 1
                 if summary:
-                    fp = _history_fingerprint(old)
                     try:
                         row = self.compaction_store.append(
                             conversation_id=run.conversation_id,
                             profile_id=run.profile_id,
                             summary=summary,
-                            fingerprint=fp,
+                            fingerprint=current_fp,
                             message_ids=[str(m.id) for m in old],
                         )
                         compaction_version = int(row.version)
@@ -1248,22 +1326,51 @@ class ConversationService:
                     except Exception:
                         pass
                     self._compaction_by_conv[run.conversation_id] = summary
-            working["compaction_pending_old_ids"] = [str(m.id) for m in old]
+            working["compaction_pending_old_ids"] = (
+                compaction_delta_ids
+                if compaction_delta_ids
+                else [str(m.id) for m in old]
+            )
+            working["compaction_prefix_ok"] = bool(prefix_ok)
         working["compaction_summary"] = summary
         working["compaction_version"] = compaction_version
         working["compaction_fingerprint"] = compaction_fingerprint
 
         memory_query = str(working.get("rewritten_query") or run.goal)
-        memory_rows = self.memory.search(
-            actor=run.profile_id,
-            profile_id=run.profile_id,
+        mem_pol_raw = (locked.get("memory_policy") or working.get("memory_policy") or {})
+        mem_policy = resolve_memory_policy(
+            project=project,
             project_id=run.project_id,
-            conversation_id=run.conversation_id,
-            query=memory_query,
-            limit=12,
-            hybrid=True,
-            embedding_provider=self.inference.aux_provider or None,
+            memory_policy=str(mem_pol_raw.get("mode") or "") or None,
+            temporary=bool(mem_pol_raw.get("temporary", False)),
         )
+        if mem_policy.allow_read:
+            memory_rows = self.memory.search(
+                actor=run.profile_id,
+                profile_id=run.profile_id,
+                project_id=run.project_id,
+                conversation_id=run.conversation_id,
+                query=memory_query,
+                limit=12,
+                hybrid=True,
+                embedding_provider=self.inference.aux_provider or None,
+                include_profile=mem_policy.include_profile,
+                include_project=mem_policy.include_project,
+            )
+            memory_rows = filter_memories_for_policy(memory_rows, mem_policy)
+        else:
+            memory_rows = []
+        working["memory_recalled"] = [
+            {
+                "id": str(m.id),
+                "subject_key": m.subject_key,
+                "scope": m.scope.value,
+                "origin": m.preference_origin.value,
+                "status": m.status.value,
+                "version": m.version,
+            }
+            for m in memory_rows
+        ]
         # Memory enters context once via ContextBuilder MEMORY bucket — not also
         # duplicated into the system skeleton header.
         system = build_system_skeleton(
@@ -2174,9 +2281,16 @@ class ConversationService:
             aux_calls += 1
 
         locked = working.get("locked_inference") or {}
-        if locked.get("enable_async_memory", self.inference.enable_async_memory):
+        mem_pol_raw = locked.get("memory_policy") or working.get("memory_policy") or {}
+        mem_policy = resolve_memory_policy(
+            project_id=run.project_id,
+            memory_policy=str(mem_pol_raw.get("mode") or "") or None,
+            temporary=bool(mem_pol_raw.get("temporary", False)),
+        )
+        if locked.get("enable_async_memory", self.inference.enable_async_memory) and mem_policy.allow_write:
             user_text = str(working.get("raw_user_message") or run.goal)
-            extract_exchange = f"USER: {user_text}\nASSISTANT: {text[:500]}"
+            # Extractor sees only the user message (no isolated-value fallback).
+            extract_exchange = user_text
             items = extract_memories(
                 aux, exchange=extract_exchange, params=self.inference.memory_extract
             )
@@ -2198,6 +2312,7 @@ class ConversationService:
                 run_id=run_id,
                 user_message=user_text,
                 user_message_id=uid,
+                policy=mem_policy,
             )
             result["memory_writes"] = [
                 {
@@ -2206,9 +2321,24 @@ class ConversationService:
                     "content": w.item.content[:120],
                     "subject_key": w.item.subject_key,
                     "blocked": bool(getattr(w, "blocked", False)),
+                    "scope": w.item.scope.value,
+                    "project_id": str(w.item.project_id) if w.item.project_id else None,
                 }
                 for w in writes
             ]
+            result["memory_proposals"] = [
+                {
+                    "quote": getattr(p, "quote", ""),
+                    "accepted": bool(getattr(p, "accepted", False)),
+                    "reason": getattr(p, "reason", ""),
+                    "subject_key": getattr(p, "subject_key", ""),
+                }
+                for p in self.memory.list_proposals()[-len(items) :]
+            ]
+            result["memory_policy"] = mem_policy.as_dict()
+        elif not mem_policy.allow_write:
+            result["memory_writes"] = []
+            result["memory_policy"] = mem_policy.as_dict()
 
         if self.inference.enable_compaction and self.inference.compaction_after_commit:
             pending_ids = {

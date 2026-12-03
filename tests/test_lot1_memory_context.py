@@ -42,10 +42,29 @@ class _FakeMemoryStore:
             out.append(item)
         return out
 
-    def lexical_search(self, *, profile_id: UUID, query: str, limit: int = 32):  # type: ignore[no-untyped-def]
+    def lexical_search(  # type: ignore[no-untyped-def]
+        self,
+        *,
+        profile_id: UUID,
+        query: str,
+        limit: int = 32,
+        project_id=None,
+        statuses=None,
+        include_profile_rows: bool = True,
+        include_project_rows: bool = True,
+    ):
         q = (query or "").lower()
         hits = []
         for item in self.list_for_profile(profile_id=profile_id):
+            if item.project_id is None and not include_profile_rows:
+                continue
+            if item.project_id is not None:
+                if not include_project_rows:
+                    continue
+                if project_id is not None and item.project_id != project_id:
+                    continue
+            if statuses and item.status.value not in statuses:
+                continue
             if q and q not in f"{item.content} {item.subject_key}".lower():
                 continue
             hits.append(item.id)
