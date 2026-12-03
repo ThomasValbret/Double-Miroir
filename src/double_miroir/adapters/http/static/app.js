@@ -1894,7 +1894,9 @@
       const data = await api("/connectors/local-folder/status");
       if (status) {
         const roots = (data.local_folder?.allowed_roots || []).join(", ");
-        status.textContent = `Racines autorisées : ${roots || "(aucune)"} · lecture seule par défaut`;
+        const detail = data.local_folder?.detail || "";
+        status.textContent =
+          `Serveur · racines : ${roots || "(aucune)"} · RO · navigateur = import poste. ${detail}`.trim();
       }
       const listed = await api("/connectors/local-folder");
       if (ul) {
@@ -1932,11 +1934,34 @@
     if (!el) return;
     try {
       const data = await api("/connectors/remote/status");
-      el.textContent = data.detail || JSON.stringify(data.adapters || []);
+      const modes = (data.adapters || [])
+        .map((a) => `${a.provider}:${a.mode || "?"}/${a.live_qualification || "?"}`)
+        .join(" · ");
+      el.textContent = `${data.detail || ""} ${modes}`.trim();
     } catch (ex) {
       el.textContent = String(ex.message || ex);
     }
   }
+
+  $("#btn-remote-fetch")?.addEventListener("click", async () => {
+    if (!state.projectId) {
+      alert("Sélectionnez un projet avant le fetch distant");
+      return;
+    }
+    try {
+      const data = await api("/connectors/remote/fetch", {
+        method: "POST",
+        json: { project_id: state.projectId, limit: 10 },
+      });
+      await refreshRemoteStatus();
+      await refreshProjectSources();
+      const n = (data.documents || []).length;
+      const mode = data.mode || (data.ok ? "ok" : "indisponible");
+      alert(`Fetch distant (${mode}) : ${n} doc(s), ingested=${data.ingested ?? 0}`);
+    } catch (ex) {
+      alert(String(ex.message || ex));
+    }
+  });
 
   $("#local-folder-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();

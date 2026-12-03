@@ -1392,7 +1392,15 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 except json.JSONDecodeError:
                     body = {}
             binding = svc.local_folders.get(binding_id, actor=sess.profile_id)
-            items = svc.local_folders.read_files(binding_id, actor=sess.profile_id)
+            cursor = body.get("cursor")
+            limit = body.get("limit")
+            receipt = svc.local_folders.sync_bounded(
+                binding_id,
+                actor=sess.profile_id,
+                cursor=str(cursor) if cursor is not None else None,
+                limit=int(limit) if limit is not None else None,
+            )
+            items = receipt.items
             count = svc.corpus.ingest_texts(
                 actor=sess.profile_id,
                 profile_id=sess.profile_id,
@@ -1416,6 +1424,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                             "origin": "local-folder",
                             "binding_id": str(binding.id),
                             "path": item.get("path"),
+                            "file_id": item.get("file_id"),
+                            "revision": item.get("revision"),
                         },
                     )
         except (ValueError, DomainError) as exc:
@@ -1429,6 +1439,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 "unreadables": sum(
                     1 for i in items if (i.get("metadata") or {}).get("unreadable")
                 ),
+                "sync": receipt.to_dict(),
+                "sees_remote_user_fs": False,
             }
         )
 
@@ -1437,15 +1449,18 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         try:
             sess = _require_session(request, svc)
             binding = svc.local_folders.revoke(binding_id, actor=sess.profile_id)
-            svc.corpus.revoke_source(
+            revoked = svc.corpus.revoke_source(
                 actor=sess.profile_id,
                 profile_id=sess.profile_id,
                 source_id=str(binding_id),
+                match_prefix=True,
             )
         except DomainError as exc:
             status = 403 if isinstance(exc, IsolationError) else 404
             return _json_error(exc, status)
-        return JSONResponse(binding.to_dict())
+        payload = binding.to_dict()
+        payload["corpus_entries_revoked"] = revoked
+        return JSONResponse(payload)
 
     async def remote_connectors_status(request: Request) -> Response:
         try:
@@ -1453,14 +1468,19 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         except DomainError as exc:
             return _json_error(exc, 401)
         preferred = svc.remote_connectors.preferred_available()
+        adapters = svc.remote_connectors.statuses()
+        live_open = any(a.get("live_qualification") == "open" for a in adapters)
+        auth_any = any(a.get("auth_present") for a in adapters)
         return JSONResponse(
             {
                 "preferred": preferred,
-                "adapters": svc.remote_connectors.statuses(),
-                "local_usable_alone": preferred is None,
+                "adapters": adapters,
+                "local_usable_alone": not auth_any,
+                "live_qualification_open": live_open,
                 "detail": (
-                    "Aucun auth distant — dossier local utilisable seul."
-                    if preferred is None
+                    "Auth distant absent — protocole fixtures Notion disponible ; "
+                    "qualification live ouverte. Dossier local utilisable seul."
+                    if not auth_any
                     else f"Adaptateur distant prêt : {preferred}"
                 ),
             }
@@ -1477,6 +1497,11 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 actor=sess.profile_id,
                 profile_id=sess.profile_id,
                 provider=body.get("provider"),
+                page_ids=body.get("page_ids") or body.get("file_ids"),
+                start_cursor=(
+                    str(body["cursor"]) if body.get("cursor") is not None else None
+                ),
+                limit=int(body.get("limit") or 20),
             )
             if result.get("ok") and project_id is not None:
                 items = [
@@ -1485,14 +1510,101 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                         "title": d.get("title") or d.get("id"),
                         "text": d.get("text") or "",
                         "source_id": f"{d.get('provider')}:{d.get('id')}",
-                        "metadata": d.get("metadata") or {},
+                        "metadata": {
+                            **(d.get("metadata") or {}),
+                            "revision": d.get("revision")
+                            or (d.get("metadata") or {}).get("revision"),
+                        },
                     }
                     for d in result.get("documents") or []
                 ]
-                svc.corpus.ingest_texts(
+                ingested = svc.corpus.ingest_texts(
                     actor=sess.profile_id,
                     profile_id=sess.profile_id,
                     project_id=project_id,
+                    items=items,
+                    source_kind="remote",
+                )
+                result["ingested"] = ingested
+                if not any(
+                    s.ref_id == f"remote:{result.get('provider')}"
+                    for s in svc.project_sources.list_for_project(
+                        actor=sess.profile_id, project_id=project_id
+                    )
+                ):
+                    svc.project_sources.add(
+                        actor=sess.profile_id,
+                        profile_id=sess.profile_id,
+                        project_id=project_id,
+                        kind="remote",
+                        label=f"remote:{result.get('provider')}",
+                        ref_id=f"remote:{result.get('provider')}",
+                        uri=f"{result.get('provider')}://sync",
+                        metadata={"mode": result.get("mode")},
+                    )
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse(result)
+
+    async def remote_session_open(request: Request) -> Response:
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            project_id = UUID(body["project_id"]) if body.get("project_id") else None
+            if project_id is not None:
+                svc.workspace.get_project(project_id, actor=sess.profile_id)
+            session = svc.remote_connectors.open_session(
+                actor=sess.profile_id,
+                profile_id=sess.profile_id,
+                provider=body.get("provider"),
+                project_id=project_id,
+                page_ids=body.get("page_ids") or body.get("file_ids"),
+            )
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse({"session": session.to_dict()}, status_code=201)
+
+    async def remote_session_sync(request: Request) -> Response:
+        session_id = UUID(request.path_params["session_id"])
+        try:
+            sess = _require_session(request, svc)
+            body: dict[str, Any] = {}
+            if request.headers.get("content-type", "").startswith("application/json"):
+                try:
+                    body = await request.json()
+                except json.JSONDecodeError:
+                    body = {}
+            result = svc.remote_connectors.sync_session(
+                session_id,
+                actor=sess.profile_id,
+                limit=int(body.get("limit") or 10),
+            )
+            session = svc.remote_connectors.get_session(
+                session_id, actor=sess.profile_id
+            )
+            if result.get("ok") and session.project_id is not None:
+                items = [
+                    {
+                        "path": d.get("uri") or d.get("id"),
+                        "title": d.get("title") or d.get("id"),
+                        "text": d.get("text") or "",
+                        "source_id": (
+                            f"remote-session:{session_id}:{d.get('provider')}:{d.get('id')}"
+                        ),
+                        "metadata": {
+                            **(d.get("metadata") or {}),
+                            "session_id": str(session_id),
+                            "revision": d.get("revision"),
+                        },
+                    }
+                    for d in result.get("documents") or []
+                ]
+                result["ingested"] = svc.corpus.ingest_texts(
+                    actor=sess.profile_id,
+                    profile_id=sess.profile_id,
+                    project_id=session.project_id,
                     items=items,
                     source_kind="remote",
                 )
@@ -1500,6 +1612,102 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             status = 403 if isinstance(exc, IsolationError) else 400
             return _json_error(exc, status)
         return JSONResponse(result)
+
+    async def remote_session_revoke(request: Request) -> Response:
+        session_id = UUID(request.path_params["session_id"])
+        try:
+            sess = _require_session(request, svc)
+            session = svc.remote_connectors.revoke_session(
+                session_id, actor=sess.profile_id
+            )
+            revoked = svc.corpus.revoke_source(
+                actor=sess.profile_id,
+                profile_id=sess.profile_id,
+                source_id=str(session_id),
+                match_prefix=True,
+            )
+        except DomainError as exc:
+            status = 403 if isinstance(exc, IsolationError) else 404
+            return _json_error(exc, status)
+        payload = session.to_dict()
+        payload["corpus_entries_revoked"] = revoked
+        return JSONResponse(payload)
+
+    async def project_url_capture(request: Request) -> Response:
+        project_id = UUID(request.path_params["project_id"])
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            svc.workspace.get_project(project_id, actor=sess.profile_id)
+            uri = str(body.get("uri") or body.get("source_url") or "").strip()
+            if not uri:
+                project = svc.workspace.get_project(project_id, actor=sess.profile_id)
+                uri = project.source_url or ""
+            cap = svc.capture_project_url(
+                project_id=project_id,
+                actor=sess.profile_id,
+                uri=uri,
+                fetch=bool(body.get("fetch", True)),
+                inline_text=body.get("inline_text"),
+                allow_provider_send=bool(body.get("allow_provider_send", False)),
+                ingest=bool(body.get("ingest", True)),
+            )
+            if body.get("also_set_project_url", True):
+                svc.workspace.update_project(
+                    project_id,
+                    actor=sess.profile_id,
+                    source_url=uri,
+                )
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse({"capture": cap.to_dict()}, status_code=201)
+
+    async def project_url_list(request: Request) -> Response:
+        project_id = UUID(request.path_params["project_id"])
+        try:
+            sess = _require_session(request, svc)
+            svc.workspace.get_project(project_id, actor=sess.profile_id)
+            rows = svc.url_captures.list_for_project(
+                actor=sess.profile_id, project_id=project_id
+            )
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 404
+            return _json_error(exc, status)
+        return JSONResponse({"captures": [c.to_dict() for c in rows]})
+
+    async def corpus_phases_run(request: Request) -> Response:
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            project_id = UUID(body["project_id"]) if body.get("project_id") else None
+            if project_id is not None:
+                svc.workspace.get_project(project_id, actor=sess.profile_id)
+            from double_miroir.app.corpus.phases import CorpusPhaseRunner
+
+            runner = CorpusPhaseRunner(svc.corpus, llm=None)
+            plan = runner.run(
+                actor=sess.profile_id,
+                profile_id=sess.profile_id,
+                project_id=project_id,
+                question=str(body.get("question") or body.get("query") or ""),
+                claims=body.get("claims"),
+                mode=str(body.get("mode") or "targeted"),
+                budget_chars=int(body.get("budget_chars") or 8_000),
+                resume_cursor=(
+                    str(body["resume_cursor"])
+                    if body.get("resume_cursor") is not None
+                    else None
+                ),
+                batch_size=(
+                    int(body["batch_size"]) if body.get("batch_size") is not None else None
+                ),
+                force_llm_phases=bool(body.get("force_llm_phases", False)),
+            )
+        except (KeyError, ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse(plan.to_dict())
 
     async def list_memories(request: Request) -> Response:
         try:
@@ -2181,6 +2389,16 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/projects/{project_id}", update_project, methods=["PATCH"]),
         Route("/projects/{project_id}/sources", list_project_sources, methods=["GET"]),
         Route("/projects/{project_id}/sources", add_project_source, methods=["POST"]),
+        Route(
+            "/projects/{project_id}/url/captures",
+            project_url_list,
+            methods=["GET"],
+        ),
+        Route(
+            "/projects/{project_id}/url/capture",
+            project_url_capture,
+            methods=["POST"],
+        ),
         Route("/project-sources/{source_id}", patch_project_source, methods=["PATCH"]),
         Route("/conversations", create_conversation, methods=["POST"]),
         Route("/conversations", list_conversations, methods=["GET"]),
@@ -2252,6 +2470,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/isolation", isolation_status, methods=["GET"]),
         Route("/corpus/ingest", corpus_ingest, methods=["POST"]),
         Route("/corpus/query", corpus_query, methods=["POST"]),
+        Route("/corpus/phases", corpus_phases_run, methods=["POST"]),
         Route("/corpus/stats", corpus_stats, methods=["GET"]),
         Route("/connectors/local-folder/status", local_folder_status, methods=["GET"]),
         Route("/connectors/local-folder", local_folder_connect, methods=["POST"]),
@@ -2268,6 +2487,17 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         ),
         Route("/connectors/remote/status", remote_connectors_status, methods=["GET"]),
         Route("/connectors/remote/fetch", remote_connectors_fetch, methods=["POST"]),
+        Route("/connectors/remote/sessions", remote_session_open, methods=["POST"]),
+        Route(
+            "/connectors/remote/sessions/{session_id}/sync",
+            remote_session_sync,
+            methods=["POST"],
+        ),
+        Route(
+            "/connectors/remote/sessions/{session_id}/revoke",
+            remote_session_revoke,
+            methods=["POST"],
+        ),
         Route("/memories", list_memories, methods=["GET"]),
         Route("/memories", write_memory, methods=["POST"]),
         Route("/memories/correct", correct_memory, methods=["POST"]),
