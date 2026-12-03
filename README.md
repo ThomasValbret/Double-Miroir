@@ -125,11 +125,14 @@ GET  /artifacts/{id}/preview
 | Durable chat path (accounts → messages, runs, journal) | Real under `DATABASE_URL`; in-memory stores remain for tests/demos |
 | Run executor vs SSE | Real: POST starts one executor (lease); SSE is journal reader only; `run.completed` / cancel / idempotency keys |
 | UI chat reload / new chat / stop | Real (embedded SPA keeps fil + modèle; frames SSE défaut `message`) |
-| Unified context → provider messages | Real: budget scaled to pack `context_tokens`; assembly hash + `provider_request_hash`; `DM_SIMPLE_CHAT=1` skips aux |
+| Unified context → provider messages | Real: budget scaled to pack `context_tokens`; assembly hash + `provider_request_hash` + per-turn manifest; `DM_SIMPLE_CHAT=1` skips aux |
+| Generation ceiling | Real: Auto / 32768+ (profile → thread → turn); window/input/output/reserve/effort séparés ; états `COMPLETE` / `OUTPUT_LIMITED` / `REFUSED` / `CANCELLED` |
+| Judgment policy | Real in platform/contract prompts ; fixtures mock on normal chat path (evals qualité) |
+| Durable compaction | Real: versioned `conversation_compactions` (+ in-memory store for tests) |
 | Tool-call continuation dialects | Real for OpenAI-shaped / Anthropic / Gemini (assistant tool block before results) |
 | Embeddings (Gemini/OpenAI-compat) | Real when keys/base URL set; local hash fallback |
 | Classifiers via provider | Real via gateway (mocks without keys) |
-| Hybrid memory retrieval | Real (in-memory vectors + cosine) |
+| Hybrid memory retrieval | Real (SQL/lexical first, vectors if gain; claim types assertion/exemple/hypothèse/correction/négation/rapporté ; scopes profil/projet/fil/temp) |
 | Attachment text/json/zip safe | Real |
 | PDF text / image OCR | Real if `pypdf` / tesseract installed; else structural stub with pages/zones |
 | Object/vector durable PG | Partially: SQL ready; runtime still in-memory + optional pgvector |

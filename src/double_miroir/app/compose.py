@@ -26,6 +26,7 @@ def compose_service(
         return ConversationService(**kwargs)
 
     from double_miroir.adapters.persistence.chat_store import PostgresChatStore
+    from double_miroir.adapters.persistence.compaction_store import PostgresCompactionStore
     from double_miroir.adapters.persistence.memory_store import PostgresMemoryStore
     from double_miroir.adapters.persistence.postgres import Postgres
     from double_miroir.adapters.persistence.workspace import WorkspaceStore
@@ -41,6 +42,7 @@ def compose_service(
     pg = Postgres(dsn)
     store = PostgresChatStore(pg)
     memory_store = PostgresMemoryStore(pg)
+    compaction_store = PostgresCompactionStore(pg)
     auth = AuthService(chat_store=store)
     workspace = WorkspaceStore(chat_store=store)
     journal = EventJournal(store=PostgresJournalStore(store))
@@ -54,6 +56,7 @@ def compose_service(
         "chat_store": store,
         "memory": MemoryService(store=memory_store),
         "connections": connections,
+        "compaction_store": compaction_store,
     }
     if gateway is not None:
         kwargs["gateway"] = gateway

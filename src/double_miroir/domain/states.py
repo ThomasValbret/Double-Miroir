@@ -32,6 +32,9 @@ class RunState(StrEnum):
     CANCELLED = "CANCELLED"
     FAILED = "FAILED"
     BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
+    # Lot 1: distinct terminals for output limit vs provider refusal.
+    OUTPUT_LIMITED = "OUTPUT_LIMITED"
+    REFUSED = "REFUSED"
     WAITING_FOR_INPUT = "WAITING_FOR_INPUT"
 
 
@@ -42,6 +45,8 @@ TERMINAL_STATES: frozenset[RunState] = frozenset(
         RunState.CANCELLED,
         RunState.FAILED,
         RunState.BUDGET_EXCEEDED,
+        RunState.OUTPUT_LIMITED,
+        RunState.REFUSED,
     }
 )
 
@@ -62,6 +67,8 @@ _ESCAPE = frozenset(
         RunState.CANCELLED,
         RunState.FAILED,
         RunState.BUDGET_EXCEEDED,
+        RunState.OUTPUT_LIMITED,
+        RunState.REFUSED,
         RunState.WAITING_FOR_INPUT,
     }
 )
@@ -82,11 +89,26 @@ _HAPPY_PATH: Mapping[RunState, frozenset[RunState]] = {
     RunState.APPROVAL_REQUIRED: frozenset(
         {RunState.AUTHORIZE, RunState.CANCELLED, RunState.WAITING_FOR_INPUT}
     ),
-    RunState.SYNTHESIZE: frozenset({RunState.FINAL_VERIFY}),
-    RunState.FINAL_VERIFY: frozenset(
-        {RunState.COMMIT_MEMORY, RunState.REPAIR, RunState.SYNTHESIZE}
+    RunState.SYNTHESIZE: frozenset(
+        {
+            RunState.FINAL_VERIFY,
+            RunState.OUTPUT_LIMITED,
+            RunState.REFUSED,
+            RunState.CANCELLED,
+        }
     ),
-    RunState.COMMIT_MEMORY: frozenset({RunState.COMPLETE}),
+    RunState.FINAL_VERIFY: frozenset(
+        {
+            RunState.COMMIT_MEMORY,
+            RunState.REPAIR,
+            RunState.SYNTHESIZE,
+            RunState.OUTPUT_LIMITED,
+            RunState.REFUSED,
+        }
+    ),
+    RunState.COMMIT_MEMORY: frozenset(
+        {RunState.COMPLETE, RunState.OUTPUT_LIMITED, RunState.REFUSED}
+    ),
     RunState.WAITING_FOR_INPUT: frozenset(
         {
             RunState.CLARIFY,

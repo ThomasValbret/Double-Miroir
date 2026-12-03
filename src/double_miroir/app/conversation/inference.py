@@ -34,9 +34,12 @@ class ChatInferenceConfig:
     compaction: InferenceParams = field(
         default_factory=lambda: InferenceParams(temperature=0.2, max_tokens=1200)
     )
+    # Lot 1: Auto ceiling (32768+) — resolved against the provider window at
+    # send time; no more hardcoded 4096 / context//4.
     main: InferenceParams = field(
-        default_factory=lambda: InferenceParams(temperature=0.7, max_tokens=4096)
+        default_factory=lambda: InferenceParams(temperature=0.7, max_tokens=32_768)
     )
+    generation_ceiling: str = "auto"  # profile-level default ("auto" or int)
     memory_extract: InferenceParams = field(
         default_factory=lambda: InferenceParams(temperature=0.0, max_tokens=500)
     )

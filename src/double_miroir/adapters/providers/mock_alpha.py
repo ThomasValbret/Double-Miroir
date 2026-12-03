@@ -49,14 +49,24 @@ class MockAlphaProvider:
         return self._pack
 
     def _reply(self, messages: list[dict[str, str]]) -> str:
+        from double_miroir.app.judgment.policy import apply_judgment_to_mock_reply
+
         current = ""
         for msg in messages:
             if msg.get("layer") == "current" or msg.get("role") == "user":
                 current = msg.get("content", "")
+        # Prefer last plain user content for judgment fixtures.
+        user_blob = current.strip()
+        for msg in reversed(messages):
+            if msg.get("role") == "user" and msg.get("content"):
+                user_blob = str(msg.get("content") or user_blob)
+                break
         snippet = current.strip().splitlines()[-1] if current.strip() else "hello"
         if len(snippet) > 80:
             snippet = snippet[:77] + "..."
-        return f"alpha: {snippet}"
+        default = f"alpha: {snippet}"
+        # Fixture judgment replies (explicitly mocked — not a live model).
+        return apply_judgment_to_mock_reply(user_blob, default)
 
     def complete(self, request: CompletionRequest) -> CompletionResult:
         text = self._reply(request.messages)
@@ -73,6 +83,12 @@ class MockAlphaProvider:
                 if msg.get("role") == "user":
                     text = msg.get("content", "").strip() or text
                     break
+        # Preference-vs-fact fixture for aux/complete path as well.
+        elif "thème clair est objectivement" in joined or "objectivement mauvais" in joined:
+            text = (
+                "C'est une préférence, pas un fait. Le thème clair n'est pas "
+                "objectivement mauvais ; c'est un goût subjectif."
+            )
         return CompletionResult(
             text=text,
             usage={"output_tokens": max(1, len(text.split()))},

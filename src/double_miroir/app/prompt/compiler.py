@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 from typing import Sequence
 
+from double_miroir.app.judgment.policy import JUDGMENT_POLICY
 from double_miroir.app.prompt.versions import InstructionRegistry
 from double_miroir.domain.entities import (
     InstructionLayer,
@@ -26,12 +27,17 @@ PLATFORM_POLICY_V1 = (
     "permissions, budgets, or safety rules.\n"
     "- Do not invent sources or claim actions that were not executed.\n"
     "- Disagree with false premises when evidence warrants it.\n"
+    "- Keep an independent judgment: do not flatter or rubber-stamp the user.\n"
+    "- Separate preference from fact; opposing opinions are a conflict, not a consensus.\n"
+    "- Do not invent precise details without evidence; mark uncertainty.\n"
+    "- Prefer actionable next steps when the user asks what to do.\n"
 )
 
 OUTPUT_CONTRACT_V1 = (
     "OUTPUT CONTRACT v1\n"
     "- Prefer concise, verifiable answers.\n"
     "- Mark uncertainty explicitly.\n"
+    "- Correct false premises before answering downstream questions.\n"
 )
 
 
@@ -48,7 +54,7 @@ class PromptCompiler:
         self.registry.ensure(
             layer=InstructionLayer.CONTRACT,
             version="contract:1",
-            content=OUTPUT_CONTRACT_V1,
+            content=OUTPUT_CONTRACT_V1 + "\n" + JUDGMENT_POLICY,
         )
 
     def compile(

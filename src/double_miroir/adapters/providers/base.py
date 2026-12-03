@@ -14,6 +14,8 @@ class ProviderCapabilities:
     vision: bool = False
     audio: bool = False
     context_tokens: int = 8192
+    # Soft max for Auto ceiling (completion tokens). None → Auto may use 32768+.
+    max_output_tokens: int | None = None
     streaming: bool = True
     cache_prefix: bool = False
     cited_search: bool = False

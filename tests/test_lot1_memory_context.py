@@ -236,8 +236,8 @@ def test_small_window_caps_main_max_tokens():
             enable_async_postprocess=False,
         ),
     )
-    # Default main.max_tokens is 4096 — must be capped for 2048 window.
-    assert svc.inference.main.max_tokens == 4096
+    # Lot 1: Auto/32768 default — still capped by the 2048 window (no //4).
+    assert svc.inference.main.max_tokens == 32_768
     profile, _ = svc.bootstrap_profile(email="win@ex.com", display_name="W")
     conv = svc.create_conversation(profile_id=profile.id)
     run, _ = svc.send_message(
@@ -249,8 +249,12 @@ def test_small_window_caps_main_max_tokens():
     )
     locked = svc.orchestrator.working_memory(run.id)["locked_inference"]
     assert locked["context_tokens"] == 2048
-    assert locked["main_max_tokens"] <= 512  # min(4096, 2048//4, 2048-256)
-    assert locked["main_max_tokens"] < svc.inference.main.max_tokens
+    # Room = window - input - reserve → well below Auto 32768, and ≠ window//4.
+    assert locked["main_max_tokens"] < 32_768
+    assert locked["main_max_tokens"] <= 2048 - 256
+    assert locked["ceiling_source"] == "auto"
+    assert locked.get("window") == 2048
+    assert "reserve" in locked
     list(svc.stream_run(run.id))
     assert svc.get_run(run.id).state is RunState.COMPLETE
 

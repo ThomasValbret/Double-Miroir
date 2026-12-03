@@ -28,6 +28,8 @@ class Profile(BaseModel):
     display_name: str
     instructions: str = ""
     instructions_version: str = "profile:1"
+    # Lot 1: persistent generation ceiling ("auto" or int ≥ 1).
+    generation_ceiling: str = "auto"
     created_at: datetime = Field(default_factory=_utcnow)
 
 
@@ -46,6 +48,8 @@ class Conversation(BaseModel):
     profile_id: UUID
     title: str = ""
     temporary: bool = False
+    # Lot 1: thread surcharge for generation ceiling (empty = inherit profile).
+    generation_ceiling: str = ""
     created_at: datetime = Field(default_factory=_utcnow)
 
 
@@ -222,6 +226,26 @@ class MemoryKind(StrEnum):
     PROCEDURAL = "procedural"
 
 
+class MemoryClaimType(StrEnum):
+    """Epistemic type of a memory row (Lot 1 correctable memory)."""
+
+    ASSERTION = "assertion"
+    EXAMPLE = "example"
+    HYPOTHESIS = "hypothesis"
+    CORRECTION = "correction"
+    NEGATION = "negation"
+    REPORTED = "reported"
+
+
+class MemoryScope(StrEnum):
+    """Visibility / lifetime scope for a memory row."""
+
+    PROFILE = "profile"
+    PROJECT = "project"
+    THREAD = "thread"
+    TEMP = "temp"
+
+
 class PreferenceOrigin(StrEnum):
     """Explicit preferences must stay distinct from inferred ones."""
 
@@ -245,11 +269,17 @@ class MemoryItem(BaseModel):
     id: UUID = Field(default_factory=uuid4)
     profile_id: UUID
     project_id: UUID | None = None
+    conversation_id: UUID | None = None  # thread-scoped rows
     kind: MemoryKind
     content: str
     # Kept for compatibility; PreferenceOrigin is authoritative for prefs.
     explicit: bool = False
     preference_origin: PreferenceOrigin = PreferenceOrigin.NONE
+    claim_type: MemoryClaimType = MemoryClaimType.ASSERTION
+    scope: MemoryScope = MemoryScope.PROFILE
+    # Origin of the claim + the passage that justified it.
+    origin: str = ""  # explicit|inferred|reported|user|system|…
+    passage: str = ""  # exact excerpt / citation
     confidence: float = 1.0
     expires_at: datetime | None = None
     version: int = 1
@@ -261,6 +291,19 @@ class MemoryItem(BaseModel):
     created_at: datetime = Field(default_factory=_utcnow)
     forgotten_at: datetime | None = None
     purged: bool = False
+
+
+class CompactionVersion(BaseModel):
+    """Durable, versioned conversation compaction snapshot."""
+
+    id: UUID = Field(default_factory=uuid4)
+    conversation_id: UUID
+    profile_id: UUID
+    version: int = 1
+    summary: str = ""
+    fingerprint: str = ""
+    message_ids: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=_utcnow)
 
 
 class ConnectorKind(StrEnum):

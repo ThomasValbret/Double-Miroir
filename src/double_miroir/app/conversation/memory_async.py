@@ -19,14 +19,15 @@ from double_miroir.app.memory.service import (
     subject_from_extracted,
     stable_subject_key,
 )
-from double_miroir.domain.entities import MemoryKind, PreferenceOrigin
+from double_miroir.domain.entities import MemoryClaimType, MemoryKind, PreferenceOrigin
 
 EXTRACT_PROMPT = """Extrais de l'échange suivant uniquement les informations durables :
 préférences, goûts, contraintes permanentes, projets, relations,
 identités, décisions définitives. Ignore les faits ponctuels,
 les opinions ponctuelles et les politesses. Sortie JSON :
-[{{"type": str, "entité": str, "attribut": str, "valeur": str,
-  "portée": "profile|project", "citation": str, "confiance": "haute|moyenne"}}].
+[{{"type": str, "claim": "assertion|exemple|hypothèse|correction|négation|rapporté",
+  "entité": str, "attribut": str, "valeur": str,
+  "portée": "profile|project|thread|temp", "citation": str, "confiance": "haute|moyenne"}}].
 « citation » doit être un extrait exact du message UTILISATEUR.
 Liste vide si rien de durable.
 
@@ -45,6 +46,7 @@ class MemoryExtractItem:
     portee: str = "profile"
     citation: str = ""
     user_message_id: str = ""
+    claim: str = "assertion"
 
 
 def _parse_items(text: str) -> list[MemoryExtractItem]:
@@ -80,6 +82,9 @@ def _parse_items(text: str) -> list[MemoryExtractItem]:
         contenu = valeur if ":" in valeur or "=" in valeur else (
             f"{attribut}: {valeur}" if attribut else valeur
         )
+        claim = str(
+            row.get("claim") or row.get("claim_type") or typ or "assertion"
+        ).strip()
         out.append(
             MemoryExtractItem(
                 type=typ,
@@ -90,6 +95,7 @@ def _parse_items(text: str) -> list[MemoryExtractItem]:
                 portee=str(row.get("portée") or row.get("portee") or "profile"),
                 citation=str(row.get("citation") or "").strip(),
                 user_message_id=str(row.get("user_message_id") or "").strip(),
+                claim=claim,
             )
         )
     return out
@@ -179,9 +185,12 @@ def commit_extracted(
             kind=MemoryKind.SEMANTIC,
             content=f"[{item.type}] {item.contenu}",
             preference_origin=PreferenceOrigin.INFERRED,
+            claim_type=item.claim or item.type or MemoryClaimType.ASSERTION,
             confidence=confidence,
             subject_key=subject,
             scope=item.portee or "profile",
+            origin="inferred",
+            passage=citation[:240],
             source_message_id=user_message_id,
             source_span=citation[:240],
             provenance={
@@ -190,6 +199,7 @@ def commit_extracted(
                 "confiance": item.confiance,
                 "entity": item.entite,
                 "attribute": item.attribut,
+                "claim": item.claim,
             },
         )
         if write.blocked:

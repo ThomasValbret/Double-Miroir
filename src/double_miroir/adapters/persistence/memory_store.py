@@ -9,8 +9,10 @@ from uuid import UUID
 
 from double_miroir.adapters.persistence.postgres import Postgres
 from double_miroir.domain.entities import (
+    MemoryClaimType,
     MemoryItem,
     MemoryKind,
+    MemoryScope,
     MemoryStatus,
     PreferenceOrigin,
 )
@@ -38,11 +40,13 @@ class PostgresMemoryStore:
             INSERT INTO memory_items (
               id, profile_id, project_id, kind, content, explicit, preference_origin,
               confidence, expires_at, version, parent_id, status, contradiction_of,
-              subject_key, provenance, created_at, forgotten_at, purged
+              subject_key, provenance, created_at, forgotten_at, purged,
+              claim_type, scope, origin, passage, conversation_id
             ) VALUES (
               %s, %s, %s, %s, %s, %s, %s,
               %s, %s, %s, %s, %s, %s,
-              %s, %s::jsonb, %s, %s, %s
+              %s, %s::jsonb, %s, %s, %s,
+              %s, %s, %s, %s, %s
             )
             ON CONFLICT (id) DO UPDATE SET
               content = EXCLUDED.content,
@@ -57,7 +61,12 @@ class PostgresMemoryStore:
               subject_key = EXCLUDED.subject_key,
               provenance = EXCLUDED.provenance,
               forgotten_at = EXCLUDED.forgotten_at,
-              purged = EXCLUDED.purged
+              purged = EXCLUDED.purged,
+              claim_type = EXCLUDED.claim_type,
+              scope = EXCLUDED.scope,
+              origin = EXCLUDED.origin,
+              passage = EXCLUDED.passage,
+              conversation_id = EXCLUDED.conversation_id
             """,
             (
                 str(item.id),
@@ -78,6 +87,11 @@ class PostgresMemoryStore:
                 item.created_at,
                 item.forgotten_at,
                 bool(item.purged),
+                item.claim_type.value,
+                item.scope.value,
+                item.origin or "",
+                item.passage or "",
+                str(item.conversation_id) if item.conversation_id else None,
             ),
         )
 
@@ -86,7 +100,9 @@ class PostgresMemoryStore:
             """
             SELECT id, profile_id, project_id, kind, content, explicit, preference_origin,
                    confidence, expires_at, version, parent_id, status, contradiction_of,
-                   subject_key, provenance, created_at, forgotten_at, purged
+                   subject_key, provenance, created_at, forgotten_at, purged,
+                   COALESCE(claim_type, 'assertion'), COALESCE(scope, 'profile'),
+                   COALESCE(origin, ''), COALESCE(passage, ''), conversation_id
             FROM memory_items WHERE id = %s
             """,
             (str(memory_id),),
@@ -102,13 +118,18 @@ class PostgresMemoryStore:
         project_id: UUID | None = None,
         include_purged: bool = False,
     ) -> list[MemoryItem]:
-        if project_id is None:
-            rows = self.pg.fetchall(
-                """
+        select_cols = """
                 SELECT id, profile_id, project_id, kind, content, explicit, preference_origin,
                        confidence, expires_at, version, parent_id, status, contradiction_of,
-                       subject_key, provenance, created_at, forgotten_at, purged
+                       subject_key, provenance, created_at, forgotten_at, purged,
+                       COALESCE(claim_type, 'assertion'), COALESCE(scope, 'profile'),
+                       COALESCE(origin, ''), COALESCE(passage, ''), conversation_id
                 FROM memory_items
+        """
+        if project_id is None:
+            rows = self.pg.fetchall(
+                select_cols
+                + """
                 WHERE profile_id = %s
                 ORDER BY created_at DESC
                 """,
@@ -116,11 +137,8 @@ class PostgresMemoryStore:
             )
         else:
             rows = self.pg.fetchall(
-                """
-                SELECT id, profile_id, project_id, kind, content, explicit, preference_origin,
-                       confidence, expires_at, version, parent_id, status, contradiction_of,
-                       subject_key, provenance, created_at, forgotten_at, purged
-                FROM memory_items
+                select_cols
+                + """
                 WHERE profile_id = %s AND (project_id IS NULL OR project_id = %s)
                 ORDER BY created_at DESC
                 """,
@@ -237,14 +255,37 @@ class PostgresMemoryStore:
                 prov = json.loads(prov)
             except json.JSONDecodeError:
                 prov = {}
+        claim = MemoryClaimType.ASSERTION
+        scope = MemoryScope.PROFILE
+        origin = ""
+        passage = ""
+        conversation_id = None
+        if len(row) > 18:
+            try:
+                claim = MemoryClaimType(str(row[18] or "assertion"))
+            except ValueError:
+                claim = MemoryClaimType.ASSERTION
+            try:
+                scope = MemoryScope(str(row[19] or "profile"))
+            except ValueError:
+                scope = MemoryScope.PROFILE
+            origin = str(row[20] or "")
+            passage = str(row[21] or "")
+            if len(row) > 22 and row[22]:
+                conversation_id = UUID(str(row[22]))
         return MemoryItem(
             id=UUID(str(row[0])),
             profile_id=UUID(str(row[1])),
             project_id=UUID(str(row[2])) if row[2] else None,
+            conversation_id=conversation_id,
             kind=MemoryKind(str(row[3])),
             content=str(row[4] or ""),
             explicit=bool(row[5]),
             preference_origin=PreferenceOrigin(str(row[6] or "none")),
+            claim_type=claim,
+            scope=scope,
+            origin=origin,
+            passage=passage,
             confidence=float(row[7] or 1.0),
             expires_at=row[8],
             version=int(row[9] or 1),

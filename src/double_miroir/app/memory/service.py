@@ -21,8 +21,10 @@ from typing import Any, Sequence
 from uuid import UUID
 
 from double_miroir.domain.entities import (
+    MemoryClaimType,
     MemoryItem,
     MemoryKind,
+    MemoryScope,
     MemoryStatus,
     PreferenceOrigin,
 )
@@ -120,13 +122,17 @@ class MemoryService:
         kind: MemoryKind,
         content: str,
         project_id: UUID | None = None,
+        conversation_id: UUID | None = None,
         preference_origin: PreferenceOrigin = PreferenceOrigin.NONE,
+        claim_type: MemoryClaimType | str = MemoryClaimType.ASSERTION,
         confidence: float = 1.0,
         expires_at: datetime | None = None,
         subject_key: str = "",
         provenance: dict[str, Any] | None = None,
         allow_procedural_auto: bool = False,
-        scope: str = "",
+        scope: str | MemoryScope = "",
+        origin: str = "",
+        passage: str = "",
         source_message_id: UUID | None = None,
         source_span: str = "",
     ) -> MemoryWriteResult:
@@ -139,10 +145,26 @@ class MemoryService:
                     "Procedural memory cannot be created automatically from a single success"
                 )
 
+        scope_enum = self._coerce_scope(scope, project_id=project_id, conversation_id=conversation_id)
+        claim_enum = self._coerce_claim(claim_type)
+        if claim_enum is MemoryClaimType.CORRECTION:
+            # Corrections are explicit by nature.
+            if preference_origin is PreferenceOrigin.NONE:
+                preference_origin = PreferenceOrigin.EXPLICIT
+
         subject = subject_key.strip() or self._default_subject(
-            kind, content, preference_origin=preference_origin, scope=scope or "profile"
+            kind,
+            content,
+            preference_origin=preference_origin,
+            scope=scope_enum.value,
         )
         explicit = preference_origin == PreferenceOrigin.EXPLICIT
+        origin_text = (origin or "").strip() or (
+            preference_origin.value
+            if preference_origin != PreferenceOrigin.NONE
+            else "none"
+        )
+        passage_text = (passage or source_span or "").strip()
 
         # Durable forget: block auto/inferred re-import of the same subject.
         if self._is_blocked(profile_id, project_id, subject) and not explicit:
@@ -150,11 +172,16 @@ class MemoryService:
                 item=MemoryItem(
                     profile_id=profile_id,
                     project_id=project_id,
+                    conversation_id=conversation_id,
                     kind=kind,
                     content=content,
                     subject_key=subject,
                     status=MemoryStatus.FORGOTTEN,
                     preference_origin=preference_origin,
+                    claim_type=claim_enum,
+                    scope=scope_enum,
+                    origin=origin_text,
+                    passage=passage_text,
                     provenance={"blocked_by_forget": True},
                 ),
                 blocked=True,
@@ -169,26 +196,38 @@ class MemoryService:
         )
 
         prov = dict(provenance or {})
-        if scope:
-            prov.setdefault("scope", scope)
+        prov.setdefault("scope", scope_enum.value)
+        prov.setdefault("claim_type", claim_enum.value)
         if source_message_id is not None:
             prov.setdefault("source_message_id", str(source_message_id))
         if source_span:
             prov.setdefault("source_span", source_span)
+        if conversation_id is not None:
+            prov.setdefault("conversation_id", str(conversation_id))
         prov.setdefault("written_at", _utcnow().isoformat())
-        prov.setdefault(
-            "origin",
-            preference_origin.value if preference_origin != PreferenceOrigin.NONE else "none",
-        )
+        prov.setdefault("origin", origin_text)
+        if passage_text:
+            prov.setdefault("passage", passage_text)
+
+        # Temp scope: short TTL if caller did not set one.
+        if scope_enum is MemoryScope.TEMP and expires_at is None:
+            from datetime import timedelta
+
+            expires_at = _utcnow() + timedelta(hours=24)
 
         if active is None:
             item = MemoryItem(
                 profile_id=profile_id,
                 project_id=project_id,
+                conversation_id=conversation_id,
                 kind=kind,
                 content=content,
                 explicit=explicit,
                 preference_origin=preference_origin,
+                claim_type=claim_enum,
+                scope=scope_enum,
+                origin=origin_text,
+                passage=passage_text,
                 confidence=confidence,
                 expires_at=expires_at,
                 subject_key=subject,
@@ -203,18 +242,44 @@ class MemoryService:
             return MemoryWriteResult(item=active)
 
         # Explicit preference correction: one active value + supersede prior.
-        if preference_origin == PreferenceOrigin.EXPLICIT:
+        if preference_origin == PreferenceOrigin.EXPLICIT or claim_enum is MemoryClaimType.CORRECTION:
             return self._apply_correction(
                 actor=actor,
                 profile_id=profile_id,
                 project_id=project_id,
+                conversation_id=conversation_id,
                 kind=kind,
                 content=content,
                 preference_origin=preference_origin,
+                claim_type=claim_enum,
+                scope=scope_enum,
+                origin=origin_text,
+                passage=passage_text,
                 confidence=confidence,
                 expires_at=expires_at,
                 subject=subject,
                 provenance=prov,
+                prior=active,
+            )
+
+        # Negation of an active assertion → supersede with negation claim.
+        if claim_enum is MemoryClaimType.NEGATION and active is not None:
+            return self._apply_correction(
+                actor=actor,
+                profile_id=profile_id,
+                project_id=project_id,
+                conversation_id=conversation_id,
+                kind=kind,
+                content=content,
+                preference_origin=preference_origin,
+                claim_type=claim_enum,
+                scope=scope_enum,
+                origin=origin_text,
+                passage=passage_text,
+                confidence=confidence,
+                expires_at=expires_at,
+                subject=subject,
+                provenance={**prov, "negation_of": str(active.id)},
                 prior=active,
             )
 
@@ -231,10 +296,15 @@ class MemoryService:
         item = MemoryItem(
             profile_id=profile_id,
             project_id=project_id,
+            conversation_id=conversation_id,
             kind=kind,
             content=content,
             explicit=explicit,
             preference_origin=preference_origin,
+            claim_type=claim_enum,
+            scope=scope_enum,
+            origin=origin_text,
+            passage=passage_text,
             confidence=confidence,
             expires_at=expires_at,
             version=active.version + 1,
@@ -247,6 +317,52 @@ class MemoryService:
         self._put(item)
         self._index_item(item)
         return MemoryWriteResult(item=item, contradicted=active, pending_resolution=True)
+
+    @staticmethod
+    def _coerce_scope(
+        scope: str | MemoryScope,
+        *,
+        project_id: UUID | None,
+        conversation_id: UUID | None,
+    ) -> MemoryScope:
+        if isinstance(scope, MemoryScope):
+            return scope
+        text = (scope or "").strip().lower()
+        if text in {s.value for s in MemoryScope}:
+            return MemoryScope(text)
+        if conversation_id is not None:
+            return MemoryScope.THREAD
+        if project_id is not None:
+            return MemoryScope.PROJECT
+        return MemoryScope.PROFILE
+
+    @staticmethod
+    def _coerce_claim(claim: MemoryClaimType | str) -> MemoryClaimType:
+        if isinstance(claim, MemoryClaimType):
+            return claim
+        text = (claim or "assertion").strip().lower()
+        aliases = {
+            "fait": MemoryClaimType.ASSERTION,
+            "fact": MemoryClaimType.ASSERTION,
+            "pref": MemoryClaimType.ASSERTION,
+            "préférence": MemoryClaimType.ASSERTION,
+            "preference": MemoryClaimType.ASSERTION,
+            "exemple": MemoryClaimType.EXAMPLE,
+            "hypothese": MemoryClaimType.HYPOTHESIS,
+            "hypothèse": MemoryClaimType.HYPOTHESIS,
+            "correction": MemoryClaimType.CORRECTION,
+            "negation": MemoryClaimType.NEGATION,
+            "négation": MemoryClaimType.NEGATION,
+            "rapporte": MemoryClaimType.REPORTED,
+            "rapporté": MemoryClaimType.REPORTED,
+            "reported": MemoryClaimType.REPORTED,
+        }
+        if text in aliases:
+            return aliases[text]
+        try:
+            return MemoryClaimType(text)
+        except ValueError:
+            return MemoryClaimType.ASSERTION
 
     def correct(
         self,
@@ -279,6 +395,7 @@ class MemoryService:
         if prior is not None:
             prov["supersedes"] = str(prior.id)
             prov["previous_content"] = prior.content
+        scope_enum = self._coerce_scope(scope, project_id=project_id, conversation_id=None)
         return self._apply_correction(
             actor=actor,
             profile_id=profile_id,
@@ -286,6 +403,10 @@ class MemoryService:
             kind=kind,
             content=content,
             preference_origin=PreferenceOrigin.EXPLICIT,
+            claim_type=MemoryClaimType.CORRECTION,
+            scope=scope_enum,
+            origin=PreferenceOrigin.EXPLICIT.value,
+            passage=source_span or "",
             confidence=confidence,
             expires_at=None,
             subject=subject,
@@ -297,7 +418,7 @@ class MemoryService:
                     else {}
                 ),
                 **({"source_span": source_span} if source_span else {}),
-                "scope": scope or prov.get("scope") or "profile",
+                "scope": scope_enum.value,
                 "written_at": _utcnow().isoformat(),
                 "origin": PreferenceOrigin.EXPLICIT.value,
             },
@@ -318,6 +439,11 @@ class MemoryService:
         subject: str,
         provenance: dict[str, Any],
         prior: MemoryItem | None,
+        conversation_id: UUID | None = None,
+        claim_type: MemoryClaimType = MemoryClaimType.CORRECTION,
+        scope: MemoryScope = MemoryScope.PROFILE,
+        origin: str = "",
+        passage: str = "",
     ) -> MemoryWriteResult:
         del actor  # ACL already enforced by caller
         if prior is not None and prior.content.strip() == content.strip():
@@ -338,10 +464,15 @@ class MemoryService:
         item = MemoryItem(
             profile_id=profile_id,
             project_id=project_id,
+            conversation_id=conversation_id or (prior.conversation_id if prior else None),
             kind=kind,
             content=content,
             explicit=True,
             preference_origin=preference_origin,
+            claim_type=claim_type if claim_type != MemoryClaimType.ASSERTION else MemoryClaimType.CORRECTION,
+            scope=scope,
+            origin=origin or PreferenceOrigin.EXPLICIT.value,
+            passage=passage,
             confidence=confidence,
             expires_at=expires_at,
             version=version,
@@ -391,6 +522,7 @@ class MemoryService:
         actor: UUID,
         profile_id: UUID,
         project_id: UUID | None = None,
+        conversation_id: UUID | None = None,
         query: str = "",
         kinds: Sequence[MemoryKind] | None = None,
         include_inferred: bool = True,
@@ -401,8 +533,8 @@ class MemoryService:
     ) -> list[MemoryItem]:
         """Hybrid retrieval (lexical + embeddings) with mandatory ACL filters.
 
-        Lexical search is autonomous (no embeddings required). Hybrid search
-        uses the existing vector index — it never re-upserts the whole corpus.
+        Lexical / SQL search runs first. Vectors only add hits when they gain
+        something the lexical pass missed. Never re-upserts the corpus.
         """
         if actor != profile_id:
             raise IsolationError("Memory search ACL: actor must equal profile_id")
@@ -421,6 +553,15 @@ class MemoryService:
                 if project_id is None or item.project_id != project_id:
                     continue
             elif project_id is not None and item.kind == MemoryKind.PROJECT:
+                continue
+
+            # Scope gates: thread rows only in their conversation; temp always
+            # checked via expires_at below.
+            scope = getattr(item, "scope", MemoryScope.PROFILE) or MemoryScope.PROFILE
+            if scope is MemoryScope.THREAD:
+                if conversation_id is None or item.conversation_id != conversation_id:
+                    continue
+            if scope is MemoryScope.PROJECT and project_id is None:
                 continue
 
             if not include_history:
@@ -458,10 +599,10 @@ class MemoryService:
             candidates.sort(key=lambda m: m.created_at, reverse=True)
             return candidates[: max(0, limit)]
 
-        # Lexical hits — autonomous, no embedding side effects. Require relevance.
+        # SQL / lexical first (Lot 1). Vectors only when they add unseen hits.
         lexical = [m for m in candidates if self._is_relevant(q, m)]
-        if not hybrid or self._embeddings is None:
-            lexical.sort(key=lambda m: m.created_at, reverse=True)
+        lexical.sort(key=lambda m: m.created_at, reverse=True)
+        if not hybrid or self._embeddings is None or len(lexical) >= limit:
             return lexical[: max(0, limit)]
 
         # Vector hits from the write-time index only (no re-encode of candidates).
@@ -481,6 +622,7 @@ class MemoryService:
         for m in lexical:
             ranked.append((1.0, m))
             seen.add(m.id)
+        gained = 0
         for hit in vector_hits:
             try:
                 mid = UUID(str(hit["id"]))
@@ -497,6 +639,9 @@ class MemoryService:
                 continue
             ranked.append((score, mem))
             seen.add(mid)
+            gained += 1
+        if gained == 0:
+            return lexical[: max(0, limit)]
         ranked.sort(key=lambda x: x[0], reverse=True)
         return [m for _, m in ranked[: max(0, limit)]]
 

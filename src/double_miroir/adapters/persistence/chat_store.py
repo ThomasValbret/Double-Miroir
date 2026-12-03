@@ -111,25 +111,31 @@ class PostgresChatStore:
                 UPDATE profiles SET
                   display_name = %s,
                   instructions = COALESCE(%s, instructions),
-                  instructions_version = COALESCE(%s, instructions_version)
+                  instructions_version = COALESCE(%s, instructions_version),
+                  generation_ceiling = COALESCE(%s, generation_ceiling)
                 WHERE id = %s
                 """,
                 (
                     profile.display_name,
                     profile.instructions,
                     profile.instructions_version,
+                    getattr(profile, "generation_ceiling", "auto") or "auto",
                     str(profile_id),
                 ),
             )
             return profile.model_copy(update={"id": profile_id})
         self.pg.execute(
             """
-            INSERT INTO profiles (id, account_id, display_name, instructions, instructions_version)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO profiles (
+              id, account_id, display_name, instructions, instructions_version,
+              generation_ceiling
+            )
+            VALUES (%s, %s, %s, %s, %s, %s)
             ON CONFLICT (id) DO UPDATE SET
               display_name = EXCLUDED.display_name,
               instructions = EXCLUDED.instructions,
-              instructions_version = EXCLUDED.instructions_version
+              instructions_version = EXCLUDED.instructions_version,
+              generation_ceiling = EXCLUDED.generation_ceiling
             """,
             (
                 str(profile.id),
@@ -137,6 +143,7 @@ class PostgresChatStore:
                 profile.display_name,
                 profile.instructions,
                 profile.instructions_version,
+                getattr(profile, "generation_ceiling", "auto") or "auto",
             ),
         )
         return profile
@@ -146,7 +153,8 @@ class PostgresChatStore:
             """
             SELECT id, account_id, display_name,
                    COALESCE(instructions, ''), COALESCE(instructions_version, 'profile:1'),
-                   created_at
+                   created_at,
+                   COALESCE(generation_ceiling, 'auto')
             FROM profiles WHERE id = %s
             """,
             (str(profile_id),),
@@ -161,6 +169,7 @@ class PostgresChatStore:
             instructions=str(row[3]),
             instructions_version=str(row[4]),
             created_at=row[5],
+            generation_ceiling=str(row[6] if len(row) > 6 else "auto") or "auto",
         )
 
     def get_profile_for_account(self, account_id: UUID) -> Profile | None:
@@ -168,7 +177,8 @@ class PostgresChatStore:
             """
             SELECT id, account_id, display_name,
                    COALESCE(instructions, ''), COALESCE(instructions_version, 'profile:1'),
-                   created_at
+                   created_at,
+                   COALESCE(generation_ceiling, 'auto')
             FROM profiles WHERE account_id = %s LIMIT 1
             """,
             (str(account_id),),
@@ -183,6 +193,7 @@ class PostgresChatStore:
             instructions=str(row[3]),
             instructions_version=str(row[4]),
             created_at=row[5],
+            generation_ceiling=str(row[6] if len(row) > 6 else "auto") or "auto",
         )
 
     def update_profile_instructions(self, profile_id: UUID, instructions: str, version: str) -> None:
@@ -339,11 +350,13 @@ class PostgresChatStore:
         self.pg.execute(
             """
             INSERT INTO conversations (
-              id, project_id, profile_id, title, temporary, created_at
-            ) VALUES (%s, %s, %s, %s, %s, %s)
+              id, project_id, profile_id, title, temporary, created_at,
+              generation_ceiling
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (id) DO UPDATE SET
               title = EXCLUDED.title,
-              temporary = EXCLUDED.temporary
+              temporary = EXCLUDED.temporary,
+              generation_ceiling = EXCLUDED.generation_ceiling
             """,
             (
                 str(conv.id),
@@ -352,13 +365,15 @@ class PostgresChatStore:
                 conv.title,
                 conv.temporary,
                 conv.created_at,
+                getattr(conv, "generation_ceiling", "") or "",
             ),
         )
 
     def get_conversation(self, conversation_id: UUID) -> Conversation | None:
         rows = self.pg.fetchall(
             """
-            SELECT id, project_id, profile_id, title, temporary, created_at
+            SELECT id, project_id, profile_id, title, temporary, created_at,
+                   COALESCE(generation_ceiling, '')
             FROM conversations WHERE id = %s
             """,
             (str(conversation_id),),
@@ -373,12 +388,14 @@ class PostgresChatStore:
             title=str(r[3] or ""),
             temporary=bool(r[4]),
             created_at=r[5],
+            generation_ceiling=str(r[6] if len(r) > 6 else "") or "",
         )
 
     def list_conversations_for(self, profile_id: UUID) -> list[Conversation]:
         rows = self.pg.fetchall(
             """
-            SELECT id, project_id, profile_id, title, temporary, created_at
+            SELECT id, project_id, profile_id, title, temporary, created_at,
+                   COALESCE(generation_ceiling, '')
             FROM conversations
             WHERE profile_id = %s
             ORDER BY created_at DESC
@@ -393,6 +410,7 @@ class PostgresChatStore:
                 title=str(r[3] or ""),
                 temporary=bool(r[4]),
                 created_at=r[5],
+                generation_ceiling=str(r[6] if len(r) > 6 else "") or "",
             )
             for r in rows
         ]

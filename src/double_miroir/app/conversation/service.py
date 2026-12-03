@@ -21,7 +21,9 @@ from double_miroir.adapters.providers.tool_dialect import (
     continuation_after_tools,
     prepare_tools_for_pack,
 )
+from double_miroir.adapters.persistence.compaction_store import InMemoryCompactionStore
 from double_miroir.app.context.builder import ContextBuilder, token_budget_for_context_window
+from double_miroir.app.context.manifest import build_context_manifest
 from double_miroir.app.cache.local import SUMMARY_CACHE
 from double_miroir.app.conversation.compaction import (
     cached_summary_for,
@@ -29,6 +31,13 @@ from double_miroir.app.conversation.compaction import (
     local_title_from_exchange,
     split_history,
     store_summary,
+    _history_fingerprint,
+)
+from double_miroir.app.generation import (
+    CompletionOutcome,
+    outcome_from_finish,
+    resolve_generation_budget,
+    terminal_state_for_outcome,
 )
 from double_miroir.app.usage import apply_usage_to_budget, normalize_usage
 from double_miroir.app.effort import resolve_effort
@@ -62,7 +71,13 @@ from double_miroir.domain.receipts import EffectClass
 from double_miroir.domain.states import RunState, TERMINAL_STATES, allowed_transitions
 
 
-_POST_STREAM = (RunState.FINAL_VERIFY, RunState.COMMIT_MEMORY, RunState.COMPLETE)
+_POST_STREAM = (
+    RunState.FINAL_VERIFY,
+    RunState.COMMIT_MEMORY,
+    RunState.COMPLETE,
+    RunState.OUTPUT_LIMITED,
+    RunState.REFUSED,
+)
 
 
 class ConversationService:
@@ -85,6 +100,7 @@ class ConversationService:
         auth: Any | None = None,
         chat_store: Any | None = None,
         connections: Any | None = None,
+        compaction_store: Any | None = None,
     ) -> None:
         self.chat_store = chat_store
         self.workspace = workspace or WorkspaceStore(chat_store=chat_store)
@@ -126,6 +142,7 @@ class ConversationService:
 
             auth = AuthService(chat_store=chat_store)
         self.auth = auth
+        self.compaction_store = compaction_store or InMemoryCompactionStore()
         self._commands = chat_store if chat_store is not None else InMemoryCommandStore()
         self._ensure_memory_recall_tool()
         self._packages: dict[UUID, PromptPackage] = {}
@@ -305,6 +322,7 @@ class ConversationService:
         parent_run_id: UUID | None = None,
         start_executor: bool = False,
         attachment_ids: list[UUID] | None = None,
+        max_output_tokens: int | str | None = None,
     ) -> tuple[Run, Message]:
         """Validate admission, persist user message + run, optionally start executor."""
         conv = self.workspace.get_conversation(conversation_id, actor=actor)
@@ -564,13 +582,25 @@ class ConversationService:
             "context_tokens": pack.capabilities.context_tokens,
         }
         # Lock inference knobs for the lifetime of this run.
-        # Cap output to the model window (fixture 2048 must not get max_tokens=4096).
+        # Lot 1: Auto/32768+ ceiling — no more 4096 or context_tokens//4.
         ctx_tokens = int(pack.capabilities.context_tokens or 8192)
-        capped_out = min(
-            int(self.inference.main.max_tokens),
-            max(64, ctx_tokens // 4),
-            max(64, ctx_tokens - 256),
+        profile_ceiling = getattr(profile, "generation_ceiling", None) or getattr(
+            self.inference, "generation_ceiling", "auto"
         )
+        thread_ceiling = getattr(conv, "generation_ceiling", None) or ""
+        # Rough input estimate from history + current (refined at contextualize).
+        rough_input = max(1, (len(content) + sum(len(m.content) for m in history[-6:])) // 4)
+        provider_max_out = getattr(pack.capabilities, "max_output_tokens", None)
+        gen_budget = resolve_generation_budget(
+            context_tokens=ctx_tokens,
+            input_tokens=rough_input,
+            effort=effort_norm,
+            profile_ceiling=profile_ceiling,
+            thread_ceiling=thread_ceiling or None,
+            turn_ceiling=max_output_tokens,
+            provider_max_output=provider_max_out,
+        )
+        working["generation_budget"] = gen_budget.as_dict()
         working["locked_inference"] = {
             "enable_rewrite": self.inference.enable_rewrite,
             "enable_intake_aux": self.inference.enable_intake_aux,
@@ -579,9 +609,15 @@ class ConversationService:
             "enable_async_postprocess": self.inference.enable_async_postprocess,
             "aux_provider": self.inference.aux_provider,
             "main_temperature": self.inference.main.temperature,
-            "main_max_tokens": capped_out,
+            "main_max_tokens": gen_budget.output_tokens,
             "recent_turns_keep": self.inference.recent_turns_keep,
             "context_tokens": ctx_tokens,
+            "window": gen_budget.window,
+            "input_tokens": gen_budget.input_tokens,
+            "output_tokens": gen_budget.output_tokens,
+            "reserve": gen_budget.reserve,
+            "ceiling_source": gen_budget.ceiling_source,
+            "ceiling_raw": gen_budget.ceiling_raw,
             "effort": effort_norm,
             "effort_resolved": resolved_effort.resolved,
             "effort_wire": dict(resolved_effort.wire),
@@ -818,6 +854,18 @@ class ConversationService:
                     return
             self._token_stream_done.add(run_id)
 
+        working = self.orchestrator.working_memory(run_id)
+        outcome = outcome_from_finish(
+            str(working.get("finish_reason") or "stop"),
+            cancel_requested=bool(self.orchestrator.get(run_id).cancel_requested),
+        )
+        # Distinct terminals for limit / refuse; cancel already handled above.
+        terminal_override = None
+        if outcome is CompletionOutcome.LIMIT:
+            terminal_override = RunState.OUTPUT_LIMITED
+        elif outcome is CompletionOutcome.REFUSE:
+            terminal_override = RunState.REFUSED
+
         for target in _POST_STREAM:
             run = self.orchestrator.get(run_id)
             if run.state in TERMINAL_STATES:
@@ -825,10 +873,14 @@ class ConversationService:
             if run.cancel_requested:
                 yield from self._cancel_now(run_id)
                 return
-            if target not in allowed_transitions(run.state):
+            # Swap COMPLETE for limit/refuse when the provider said so.
+            step = target
+            if target is RunState.COMPLETE and terminal_override is not None:
+                step = terminal_override
+            if step not in allowed_transitions(run.state):
                 continue
-            self.orchestrator.advance(run_id, target)
-            yield self._latest_transition_event(run_id, target)
+            self.orchestrator.advance(run_id, step, reason=f"outcome:{outcome.value}")
+            yield self._latest_transition_event(run_id, step)
             if target is RunState.COMMIT_MEMORY:
                 # Local title immediately; heavy aux after finalize (Lot 3).
                 yield self._queue_local_title(run_id)
@@ -927,12 +979,24 @@ class ConversationService:
             getattr(self.inference, "compaction_after_commit", True)
         )
         summary = ""
+        compaction_version: int | None = None
+        compaction_fingerprint = ""
         if enable_compaction and old:
-            # Critical path: reuse cached / prior summary — no aux LLM here when
-            # compaction_after_commit (Lot 3).
-            summary = cached_summary_for(
-                conversation_id=run.conversation_id, old_messages=old
-            ) or self._compaction_by_conv.get(run.conversation_id, "")
+            # Critical path: durable store → process cache → (optional) aux LLM.
+            durable = None
+            try:
+                durable = self.compaction_store.latest(run.conversation_id)
+            except Exception:
+                durable = None
+            if durable and durable.summary:
+                summary = durable.summary
+                compaction_version = int(durable.version)
+                compaction_fingerprint = durable.fingerprint
+                self._compaction_by_conv[run.conversation_id] = summary
+            if not summary:
+                summary = cached_summary_for(
+                    conversation_id=run.conversation_id, old_messages=old
+                ) or self._compaction_by_conv.get(run.conversation_id, "")
             if not after_commit and not summary:
                 aux = self.gateway.resolve_aux(
                     locked.get("aux_provider") or self.inference.aux_provider
@@ -946,14 +1010,32 @@ class ConversationService:
                     profile_id=run.profile_id,
                 )
                 working["aux_calls"] = int(working.get("aux_calls") or 0) + 1
+                if summary:
+                    fp = _history_fingerprint(old)
+                    try:
+                        row = self.compaction_store.append(
+                            conversation_id=run.conversation_id,
+                            profile_id=run.profile_id,
+                            summary=summary,
+                            fingerprint=fp,
+                            message_ids=[str(m.id) for m in old],
+                        )
+                        compaction_version = int(row.version)
+                        compaction_fingerprint = row.fingerprint
+                    except Exception:
+                        pass
+                    self._compaction_by_conv[run.conversation_id] = summary
             working["compaction_pending_old_ids"] = [str(m.id) for m in old]
         working["compaction_summary"] = summary
+        working["compaction_version"] = compaction_version
+        working["compaction_fingerprint"] = compaction_fingerprint
 
         memory_query = str(working.get("rewritten_query") or run.goal)
         memory_rows = self.memory.search(
             actor=run.profile_id,
             profile_id=run.profile_id,
             project_id=run.project_id,
+            conversation_id=run.conversation_id,
             query=memory_query,
             limit=12,
             hybrid=True,
@@ -1087,6 +1169,55 @@ class ConversationService:
             provider_messages
         )
 
+        # Refine generation budget with assembled input size (window/input/output/reserve).
+        input_est = max(
+            1,
+            sum(len(str(m.get("content") or "")) for m in provider_messages) // 4,
+        )
+        pack_max = None
+        try:
+            active = working.get("active_pack") or {}
+            # Prefer locked provider pack capabilities when available.
+            pack_max = getattr(
+                self._provider_for_run(run_id).pack.capabilities,
+                "max_output_tokens",
+                None,
+            )
+            del active
+        except Exception:
+            pack_max = None
+        src = str(locked.get("ceiling_source") or "auto")
+        raw = locked.get("ceiling_raw")
+        gen_budget = resolve_generation_budget(
+            context_tokens=pack_ctx,
+            input_tokens=input_est,
+            effort=str(locked.get("effort") or working.get("effort") or "auto"),
+            profile_ceiling=raw if src == "profile" else None,
+            thread_ceiling=raw if src == "thread" else None,
+            turn_ceiling=raw if src == "turn" else None,
+            reserve=int(locked.get("reserve") or 256),
+            provider_max_output=pack_max,
+        )
+        locked["input_tokens"] = gen_budget.input_tokens
+        locked["output_tokens"] = gen_budget.output_tokens
+        locked["main_max_tokens"] = gen_budget.output_tokens
+        locked["window"] = gen_budget.window
+        locked["reserve"] = gen_budget.reserve
+        working["generation_budget"] = gen_budget.as_dict()
+        working["locked_inference"] = locked
+
+        manifest = build_context_manifest(
+            assembly=assembly,
+            generation=gen_budget.as_dict(),
+            compaction_summary=summary,
+            compaction_version=compaction_version,
+            compaction_fingerprint=compaction_fingerprint,
+            memory_ids=[m.id for m in memory_rows],
+            transcript_snapshot=snap,
+            provider_request_hash=str(working["provider_request_hash"]),
+        )
+        working["context_manifest"] = manifest
+
         event = self.orchestrator.journal.append(
             run_id,
             "run.context_assembled",
@@ -1095,6 +1226,12 @@ class ConversationService:
                 "assembly_hash": assembly.assembly_hash,
                 "provider_request_hash": working["provider_request_hash"],
                 "compaction_chars": len(summary),
+                "compaction_version": compaction_version,
+                "manifest": {
+                    "blocks": len(manifest.get("blocks") or []),
+                    "memory_ids": manifest.get("memory_ids"),
+                    "generation": manifest.get("generation"),
+                },
                 "memory_hits": len(memory_rows),
                 "tools": intent.tool_names(),
                 "history_blocks": sum(
@@ -1522,6 +1659,23 @@ class ConversationService:
             )
 
         self._stream_buffers[run_id] = "".join(parts)
+        run = self.orchestrator.get(run_id)
+        outcome = outcome_from_finish(
+            finish_reason,
+            cancel_requested=bool(run.cancel_requested),
+        )
+        working["finish_reason"] = finish_reason
+        working["completion_outcome"] = outcome.value
+        self.orchestrator.journal.append(
+            run_id,
+            "run.completion_outcome",
+            state=RunState.SYNTHESIZE,
+            payload={
+                "finish_reason": finish_reason,
+                "outcome": outcome.value,
+                "terminal_state": terminal_state_for_outcome(outcome).value,
+            },
+        )
 
     def _queue_local_title(self, run_id: UUID) -> RunEvent:
         """Commit-time local title — no aux model on the critical path."""
@@ -1631,6 +1785,13 @@ class ConversationService:
                 old = [m for m in history if m.id in pending_ids]
                 if old:
                     prior = self._compaction_by_conv.get(run.conversation_id, "")
+                    if not prior:
+                        try:
+                            durable = self.compaction_store.latest(run.conversation_id)
+                            if durable and durable.summary:
+                                prior = durable.summary
+                        except Exception:
+                            prior = ""
                     summary = compact_history(
                         aux,
                         old_messages=old,
@@ -1644,6 +1805,19 @@ class ConversationService:
                     if summary:
                         self._compaction_by_conv[run.conversation_id] = summary
                         result["compaction_refreshed"] = True
+                        try:
+                            row = self.compaction_store.append(
+                                conversation_id=run.conversation_id,
+                                profile_id=run.profile_id,
+                                summary=summary,
+                                fingerprint=_history_fingerprint(old),
+                                message_ids=[str(m.id) for m in old],
+                            )
+                            result["compaction_version"] = int(row.version)
+                            working["compaction_version"] = int(row.version)
+                            working["compaction_fingerprint"] = row.fingerprint
+                        except Exception:
+                            pass
 
         working["aux_calls"] = aux_calls
         self._postprocess[run_id] = result
@@ -1658,6 +1832,7 @@ class ConversationService:
                 "memory_writes": len(result.get("memory_writes") or []),
                 "aux_calls": aux_calls,
                 "compaction_refreshed": bool(result.get("compaction_refreshed")),
+                "compaction_version": result.get("compaction_version"),
             },
         )
 
@@ -1963,6 +2138,8 @@ class ConversationService:
             RunState.CANCELLED,
             RunState.FAILED,
             RunState.BUDGET_EXCEEDED,
+            RunState.OUTPUT_LIMITED,
+            RunState.REFUSED,
         } or bool(text and run.state is not RunState.COMPLETE)
         if run.state is RunState.COMPLETE:
             partial = False
@@ -2060,9 +2237,17 @@ class ConversationService:
     def _ensure_terminal_event(self, run_id: UUID) -> RunEvent | None:
         run = self.orchestrator.get(run_id)
         events = self.orchestrator.journal.list_events(run_id)
-        terminal_types = {"run.completed", "run.failed", "run.cancelled", "run.budget_exceeded"}
+        terminal_types = {
+            "run.completed",
+            "run.failed",
+            "run.cancelled",
+            "run.budget_exceeded",
+            "run.output_limited",
+            "run.refused",
+        }
         if any(e.event_type in terminal_types for e in events):
             return None
+        working = self.orchestrator.working_memory(run_id)
         if run.state is RunState.COMPLETE:
             event_type = "run.completed"
         elif run.state is RunState.CANCELLED:
@@ -2071,6 +2256,10 @@ class ConversationService:
             event_type = "run.budget_exceeded"
         elif run.state is RunState.FAILED:
             event_type = "run.failed"
+        elif run.state is RunState.OUTPUT_LIMITED:
+            event_type = "run.output_limited"
+        elif run.state is RunState.REFUSED:
+            event_type = "run.refused"
         else:
             return None
         return self.orchestrator.journal.append(
@@ -2081,7 +2270,10 @@ class ConversationService:
                 "assistant_message_id": (
                     str(run.assistant_message_id) if run.assistant_message_id else None
                 ),
-                "partial": bool(self._stream_buffers.get(run_id)) and run.state is not RunState.COMPLETE,
+                "partial": bool(self._stream_buffers.get(run_id))
+                and run.state is not RunState.COMPLETE,
+                "completion_outcome": working.get("completion_outcome"),
+                "finish_reason": working.get("finish_reason"),
             },
         )
 
