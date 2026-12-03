@@ -222,6 +222,8 @@ class ConversationService:
         self._executor_owners: dict[UUID, str] = {}
         self._executor_threads: dict[UUID, threading.Thread] = {}
         self._advance_locks: dict[UUID, threading.Lock] = {}
+        self._idem_lock_guard = threading.Lock()
+        self._idem_locks: dict[str, threading.Lock] = {}
         self._executor_id = f"exec-{uuid4().hex[:10]}"
         # After a canvas edit, the next turn injects the chosen version + diff.
         # Kept as a process mirror; durable pins live on ArtifactManager.store.
@@ -517,6 +519,14 @@ class ConversationService:
             "effort_norm": effort_norm,
         }
 
+    def _idempotency_lock(self, key: str) -> threading.Lock:
+        with self._idem_lock_guard:
+            lock = self._idem_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._idem_locks[key] = lock
+            return lock
+
     @staticmethod
     def _command_fingerprint(
         *,
@@ -526,25 +536,187 @@ class ConversationService:
         effort: str,
         connection_id: UUID | None,
         connection_revision: int | None,
-        attachment_ids: list[UUID] | None,
+        attachment_ids: list[UUID] | None = None,
+        attachment_digests: list[str] | None = None,
+        source_revisions: list[str] | None = None,
         max_output_tokens: int | str | None,
         route: str = "send",
+        conversation_id: UUID | None = None,
+        project_id: UUID | None = None,
+        endpoint: str = "",
     ) -> str:
-        att = ",".join(str(a) for a in (attachment_ids or []))
+        """Canonical command hash for idempotence (SPA, edit, regen, /v1/turns)."""
+        att = ",".join(attachment_digests or [str(a) for a in (attachment_ids or [])])
+        sources = ",".join(source_revisions or [])
         raw = "|".join(
             [
                 route,
+                str(conversation_id or ""),
+                str(project_id or ""),
                 content,
                 provider,
                 model,
+                (endpoint or "").rstrip("/"),
                 effort,
                 str(connection_id or ""),
                 str(connection_revision if connection_revision is not None else ""),
                 att,
+                sources,
                 str(max_output_tokens if max_output_tokens is not None else ""),
             ]
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _attachment_command_digests(
+        self, *, actor: UUID, attachment_ids: list[UUID] | None
+    ) -> list[str]:
+        """Type + content hash per pièce — identity of the command, not opaque UUIDs alone."""
+        digests: list[str] = []
+        for aid in attachment_ids or []:
+            try:
+                item = self.attachments.get(aid, actor=actor)
+                digests.append(f"{item.format}:{item.content_hash}")
+            except Exception:
+                digests.append(f"missing:{aid}")
+        return digests
+
+    def _resolve_source_revisions(
+        self,
+        *,
+        actor: UUID,
+        project_id: UUID | None,
+        source_ids: list[UUID | str] | None,
+    ) -> tuple[list[str], list[str]]:
+        """Return (admitted ref ids, fingerprint tokens ref@revision)."""
+        raw = [str(s) for s in (source_ids or []) if str(s).strip()]
+        if not raw:
+            return [], []
+        ps = self.project_sources
+        if ps is not None and hasattr(ps, "resolve_for_admission"):
+            plan = ps.resolve_for_admission(
+                actor=actor, project_id=project_id, source_ids=raw
+            )
+            admitted = [str(s) for s in (plan.get("admitted_source_ids") or [])]
+            tokens: list[str] = []
+            for item in plan.get("resolved") or []:
+                if item.get("status") != "ok":
+                    continue
+                ref = str(item.get("ref_id") or item.get("input_id") or "")
+                rev = str(item.get("revision") or "")
+                tokens.append(f"{ref}@{rev}")
+            return admitted, tokens
+        return raw, [f"{s}@" for s in raw]
+
+    def resolve_turn_admission(
+        self,
+        *,
+        actor: UUID,
+        conversation_id: UUID,
+        content: str,
+        provider: str = "mock-alpha",
+        model: str = "",
+        effort: str = "auto",
+        connection_id: UUID | None = None,
+        attachment_ids: list[UUID] | None = None,
+        source_ids: list[UUID | str] | None = None,
+        max_output_tokens: int | str | None = None,
+        route: str = "send",
+    ) -> dict[str, Any]:
+        """Shared admission for send / edit / regenerate / historique / ``/v1/turns``.
+
+        Resolves actor thread, transport, memory policy, sources/revisions,
+        attachment digests, model/effort/ceiling. Does **not** write messages
+        or runs — provider refusal leaves no residual bubble.
+        User text stays verbatim; pièces / liens are typed separately.
+        """
+        conv = self.workspace.get_conversation(conversation_id, actor=actor)
+        if not content or not str(content).strip():
+            raise DomainError("content required")
+        # Verbatim user text — never concatenate composer/attachment notes here.
+        user_text = str(content)
+        admitted = self._admit_transport(
+            actor=actor,
+            provider=provider,
+            model=model,
+            connection_id=connection_id,
+            effort=effort,
+        )
+        conn = admitted["conn"]
+        pack = admitted["pack"]
+        att_ids = list(attachment_ids or [])
+        att_digests = self._attachment_command_digests(actor=actor, attachment_ids=att_ids)
+
+        effective_sources: list[str] | None
+        if source_ids is not None:
+            effective_sources = [str(s) for s in source_ids]
+        elif conv.project_id is not None:
+            try:
+                effective_sources = list(
+                    self.project_sources.selected_ref_ids(
+                        actor=actor, project_id=conv.project_id
+                    )
+                )
+            except Exception:
+                effective_sources = []
+        else:
+            effective_sources = []
+
+        admitted_sources, source_tokens = self._resolve_source_revisions(
+            actor=actor,
+            project_id=conv.project_id,
+            source_ids=effective_sources,
+        )
+        endpoint = (conn.base_url if conn else "") or getattr(
+            admitted["prov"], "base_url", ""
+        ) or ""
+        content_hash = self._command_fingerprint(
+            content=user_text,
+            provider=pack.provider,
+            model=pack.model,
+            effort=admitted["effort_norm"],
+            connection_id=conn.id if conn else None,
+            connection_revision=int(conn.revision) if conn else None,
+            attachment_digests=att_digests,
+            source_revisions=source_tokens,
+            max_output_tokens=max_output_tokens,
+            route=route,
+            conversation_id=conversation_id,
+            project_id=conv.project_id,
+            endpoint=endpoint,
+        )
+        profile = self.workspace.get_profile(conv.profile_id)
+        project = (
+            self.workspace.get_project(conv.project_id, actor=actor)
+            if conv.project_id
+            else None
+        )
+        mem_policy = resolve_memory_policy(
+            project=project,
+            project_id=conv.project_id,
+            temporary=bool(getattr(conv, "temporary", False)),
+        )
+        return {
+            "conv": conv,
+            "profile": profile,
+            "project": project,
+            "user_text": user_text,
+            "admitted": admitted,
+            "conn": conn,
+            "prov": admitted["prov"],
+            "pack": pack,
+            "bind_key": admitted["bind_key"],
+            "effort_norm": admitted["effort_norm"],
+            "kind": admitted["kind"],
+            "endpoint": endpoint,
+            "attachment_ids": att_ids,
+            "attachment_digests": att_digests,
+            "source_ids": admitted_sources,
+            "source_revisions": source_tokens,
+            "content_hash": content_hash,
+            "memory_policy": mem_policy,
+            "route": route,
+            "max_output_tokens": max_output_tokens,
+        }
 
     def send_message(
         self,
@@ -564,37 +736,83 @@ class ConversationService:
         attachment_ids: list[UUID] | None = None,
         source_ids: list[UUID | str] | None = None,
         max_output_tokens: int | str | None = None,
+        route: str = "send",
     ) -> tuple[Run, Message]:
         """Validate admission, persist user message + run, optionally start executor."""
-        conv = self.workspace.get_conversation(conversation_id, actor=actor)
-        if not content or not str(content).strip():
-            raise DomainError("content required")
-        # Admit transport before creating message/run — no residual on refusal.
-        admitted = self._admit_transport(
+        idem_lock = (
+            self._idempotency_lock(idempotency_key) if idempotency_key else None
+        )
+        if idem_lock is not None:
+            idem_lock.acquire()
+        try:
+            return self._send_message_locked(
+                conversation_id=conversation_id,
+                actor=actor,
+                content=content,
+                provider=provider,
+                model=model,
+                effort=effort,
+                connection_id=connection_id,
+                budget=budget,
+                debate_providers=debate_providers,
+                idempotency_key=idempotency_key,
+                parent_run_id=parent_run_id,
+                start_executor=start_executor,
+                attachment_ids=attachment_ids,
+                source_ids=source_ids,
+                max_output_tokens=max_output_tokens,
+                route=route,
+            )
+        finally:
+            if idem_lock is not None:
+                idem_lock.release()
+
+    def _send_message_locked(
+        self,
+        *,
+        conversation_id: UUID,
+        actor: UUID,
+        content: str,
+        provider: str = "mock-alpha",
+        model: str = "",
+        effort: str = "auto",
+        connection_id: UUID | None = None,
+        budget: Budget | None = None,
+        debate_providers: list[str] | None = None,
+        idempotency_key: str | None = None,
+        parent_run_id: UUID | None = None,
+        start_executor: bool = False,
+        attachment_ids: list[UUID] | None = None,
+        source_ids: list[UUID | str] | None = None,
+        max_output_tokens: int | str | None = None,
+        route: str = "send",
+    ) -> tuple[Run, Message]:
+        # Shared admission (transport + sources + digests) before any write.
+        resolved = self.resolve_turn_admission(
             actor=actor,
+            conversation_id=conversation_id,
+            content=content,
             provider=provider,
             model=model,
-            connection_id=connection_id,
             effort=effort,
-        )
-        conn = admitted["conn"]
-        prov = admitted["prov"]
-        pack = admitted["pack"]
-        bind_key = admitted["bind_key"]
-        effort_norm = admitted["effort_norm"]
-        provider = admitted["kind"]
-
-        content_hash = self._command_fingerprint(
-            content=content,
-            provider=pack.provider,
-            model=pack.model,
-            effort=effort_norm,
-            connection_id=conn.id if conn else None,
-            connection_revision=int(conn.revision) if conn else None,
+            connection_id=connection_id,
             attachment_ids=attachment_ids,
+            source_ids=source_ids,
             max_output_tokens=max_output_tokens,
-            route="send",
+            route=route,
         )
+        conv = resolved["conv"]
+        pack = resolved["pack"]
+        conn = resolved["conn"]
+        prov = resolved["prov"]
+        bind_key = resolved["bind_key"]
+        effort_norm = resolved["effort_norm"]
+        provider = resolved["kind"]
+        content = resolved["user_text"]
+        content_hash = resolved["content_hash"]
+        att_ids = list(resolved["attachment_ids"])
+        effective_source_ids = list(resolved["source_ids"])
+
         if idempotency_key:
             prior = self._commands.get_command(idempotency_key)
             if prior is not None:
@@ -612,12 +830,8 @@ class ConversationService:
                     self.ensure_executor(run.id)
                 return run, user_msg
 
-        profile = self.workspace.get_profile(conv.profile_id)
-        project = (
-            self.workspace.get_project(conv.project_id, actor=actor)
-            if conv.project_id
-            else None
-        )
+        profile = resolved["profile"]
+        project = resolved["project"]
         history = self.workspace.list_messages(conversation_id, actor=actor)
 
         # Mid-thread provider switch → portable transcript (roles/content only).
@@ -650,6 +864,7 @@ class ConversationService:
         self._packages[package.id] = package
 
         # Persist user message + run together (same admission unit).
+        # Content is verbatim user text — pièces stay linked typed, not inlined.
         user_msg = self.workspace.append_message(
             conversation_id=conversation_id,
             actor=actor,
@@ -657,7 +872,6 @@ class ConversationService:
             content=content,
             untrusted=False,
         )
-        att_ids = list(attachment_ids or [])
         if att_ids:
             self.attachments.link_message(
                 actor=actor,
@@ -695,9 +909,7 @@ class ConversationService:
         working["connection_id"] = str(conn.id) if conn else None
         working["connection_revision"] = int(conn.revision) if conn else None
         working["gateway_bind_key"] = bind_key
-        working["endpoint"] = (conn.base_url if conn else "") or getattr(
-            prov, "base_url", ""
-        ) or ""
+        working["endpoint"] = resolved["endpoint"]
         working["connection_identity"] = (
             conn.identity_freeze(model=pack.model) if conn else {
                 "connection_id": None,
@@ -708,6 +920,9 @@ class ConversationService:
                 "wire_id": f"{pack.provider}::{pack.model}",
             }
         )
+        working["command_route"] = route
+        working["attachment_digests"] = list(resolved["attachment_digests"])
+        working["source_revisions"] = list(resolved["source_revisions"])
         from double_miroir.app.connections.service import effective_capabilities
 
         declared_caps = {
@@ -735,18 +950,8 @@ class ConversationService:
         self._run_bound_providers[run.id] = prov
         if att_ids:
             working["attachment_ids"] = [str(a) for a in att_ids]
-        if source_ids:
-            working["source_ids"] = [str(s) for s in source_ids]
-        elif conv.project_id is not None and "source_ids" not in working:
-            # Default: selected project sources become source_ids for the turn.
-            try:
-                refs = self.project_sources.selected_ref_ids(
-                    actor=actor, project_id=conv.project_id
-                )
-                if refs:
-                    working["source_ids"] = list(refs)
-            except Exception:
-                pass
+        if effective_source_ids:
+            working["source_ids"] = list(effective_source_ids)
         user_msg = self.workspace.update_message(
             conversation_id,
             user_msg.id,
@@ -764,6 +969,20 @@ class ConversationService:
             content_hash=content_hash,
             parent_run_id=parent_run_id,
         )
+        # If a concurrent writer won the key, return its receipt (no mutation).
+        if idempotency_key:
+            stored = self._commands.get_command(idempotency_key)
+            if stored is not None and stored["run_id"] != run.id:
+                if stored.get("content_hash") not in {"", content_hash}:
+                    raise DomainError("idempotency key reused with different command")
+                run = self.orchestrator.get(stored["run_id"])
+                messages = self.workspace.list_messages(conversation_id, actor=actor)
+                user_msg = next(
+                    m for m in messages if m.id == stored["user_message_id"]
+                )
+                if start_executor:
+                    self.ensure_executor(run.id)
+                return run, user_msg
         self.orchestrator.journal.append(
             run.id,
             "run.pack_applied",
@@ -871,11 +1090,7 @@ class ConversationService:
             strict_ceilings=True,
         )
         working["generation_budget"] = gen_budget.as_dict()
-        mem_policy = resolve_memory_policy(
-            project=project,
-            project_id=conv.project_id,
-            temporary=bool(getattr(conv, "temporary", False)),
-        )
+        mem_policy = resolved["memory_policy"]
         working["memory_policy"] = mem_policy.as_dict()
         working["locked_inference"] = {
             "enable_rewrite": self.inference.enable_rewrite,
@@ -2739,6 +2954,8 @@ class ConversationService:
         effort: str = "auto",
         connection_id: UUID | None = None,
         max_output_tokens: int | str | None = None,
+        attachment_ids: list[UUID] | None = None,
+        source_ids: list[UUID | str] | None = None,
         start_executor: bool = True,
     ) -> tuple[Run, Message]:
         """Edit a user message: hide it and later turns, resend with lineage."""
@@ -2759,6 +2976,8 @@ class ConversationService:
         use_effort = effort
         use_conn = connection_id
         use_ceiling = max_output_tokens
+        use_attachments = attachment_ids
+        use_sources = source_ids
         if parent_run is not None:
             try:
                 old_working = self.orchestrator.working_memory(parent_run)
@@ -2775,11 +2994,18 @@ class ConversationService:
                         (old_working.get("connection_identity") or {}).get("kind")
                         or use_provider
                     )
+                if use_attachments is None and "attachment_ids" in old_working:
+                    use_attachments = [
+                        UUID(str(a)) for a in old_working.get("attachment_ids") or []
+                    ]
+                if use_sources is None and "source_ids" in old_working:
+                    use_sources = list(old_working.get("source_ids") or [])
             except Exception:
                 pass
         self.workspace.hide_from(
             conversation_id, actor=actor, after_message_id=message_id, include_anchor=True
         )
+        # Verbatim content from client — shared admission with send / turns.
         run, user_msg = self.send_message(
             conversation_id=conversation_id,
             actor=actor,
@@ -2789,8 +3015,11 @@ class ConversationService:
             effort=use_effort,
             connection_id=use_conn,
             max_output_tokens=use_ceiling,
+            attachment_ids=use_attachments,
+            source_ids=use_sources,
             parent_run_id=parent_run,
             start_executor=start_executor,
+            route="edit",
         )
         # Stamp lineage on the new user message.
         user_msg = self.workspace.update_message(
@@ -2865,6 +3094,7 @@ class ConversationService:
         )
 
         old_working = self.orchestrator.working_memory(old_run.id)
+        # Client-chosen model/provider wins; otherwise reuse frozen run identity.
         use_provider = provider or old_run.provider or "mock-alpha"
         use_model = model or old_run.model or str(old_working.get("bound_model") or "")
         use_effort = effort
@@ -2876,17 +3106,32 @@ class ConversationService:
         use_ceiling = max_output_tokens
         if use_ceiling is None and old_working.get("max_output_tokens_request") is not None:
             use_ceiling = old_working.get("max_output_tokens_request")
+        use_attachments = (
+            [UUID(str(a)) for a in (old_working.get("attachment_ids") or [])]
+            if "attachment_ids" in old_working
+            else None
+        )
+        use_sources = (
+            list(old_working.get("source_ids") or [])
+            if "source_ids" in old_working
+            else None
+        )
+        # Prefer frozen verbatim text over any historically polluted bubble body.
+        raw_text = str(old_working.get("raw_user_message") or user_msg.content)
         run, _dup_user = self.send_message(
             conversation_id=conversation_id,
             actor=actor,
-            content=user_msg.content,
+            content=raw_text,
             provider=use_provider,
             model=use_model,
             effort=use_effort,
             connection_id=use_conn,
             max_output_tokens=use_ceiling,
+            attachment_ids=use_attachments,
+            source_ids=use_sources,
             parent_run_id=old_run.id,
             start_executor=False,
+            route="regenerate",
         )
         # The send_message created a duplicate user bubble — hide it and point
         # the new run at the original user message for transcript continuity.
