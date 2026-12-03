@@ -256,6 +256,50 @@ h2 { font-family: var(--font-display); font-size: 1.15rem; margin: 1.25rem 0 0.6
 .composer-controls select { max-width: 11rem; }
 .composer-attach input[type="file"] { max-width: 14rem; }
 .composer-sources { font-size: 0.82rem; }
+.composer-project { margin: 0; font-weight: 500; }
+.composer-keys { margin: 0; font-size: 0.75rem; }
+.composer textarea#chat-input {
+  width: 100%;
+  min-height: 2.6rem;
+  max-height: 12rem;
+  resize: none;
+  overflow-y: auto;
+  line-height: 1.4;
+  padding: 0.65rem 0.75rem;
+}
+.composer-attach-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.composer-attach-list li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.2rem 0.45rem;
+  font-size: 0.78rem;
+  background: rgba(0,0,0,0.14);
+}
+.composer-attach-list .attach-meta { color: var(--muted); }
+.composer-attach-list button {
+  font-size: 0.72rem;
+  padding: 0.1rem 0.35rem;
+  min-width: 0;
+}
+button.linkish {
+  background: none;
+  border: none;
+  color: var(--accent2);
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 0;
+  font: inherit;
+}
 .threads-rail, .projects-rail {
   border: 1px solid var(--line);
   border-radius: 12px;

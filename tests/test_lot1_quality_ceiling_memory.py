@@ -87,9 +87,14 @@ def test_completion_outcomes_map_to_distinct_states():
     assert outcome_from_finish("length") is CompletionOutcome.LIMIT
     assert outcome_from_finish("refusal") is CompletionOutcome.REFUSE
     assert outcome_from_finish("stop", cancel_requested=True) is CompletionOutcome.CANCEL
+    assert outcome_from_finish("interrupted") is CompletionOutcome.CANCEL
+    assert outcome_from_finish("error") is CompletionOutcome.ERROR
+    assert outcome_from_finish("") is CompletionOutcome.CANCEL
+    assert outcome_from_finish(None) is CompletionOutcome.CANCEL
     assert terminal_state_for_outcome(CompletionOutcome.LIMIT) is RunState.OUTPUT_LIMITED
     assert terminal_state_for_outcome(CompletionOutcome.REFUSE) is RunState.REFUSED
     assert terminal_state_for_outcome(CompletionOutcome.CANCEL) is RunState.CANCELLED
+    assert terminal_state_for_outcome(CompletionOutcome.ERROR) is RunState.FAILED
     assert terminal_state_for_outcome(CompletionOutcome.COMPLETE) is RunState.COMPLETE
 
 

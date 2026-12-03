@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import time
@@ -742,7 +743,23 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             if isinstance(exc, NotFoundError):
                 status = 404
             return _json_error(exc, status)
-        return JSONResponse({"messages": [m.model_dump(mode="json") for m in messages]})
+        # Enrich with effective provider/model from the producing run (not composer state).
+        rows: list[dict[str, Any]] = []
+        for m in messages:
+            row = m.model_dump(mode="json")
+            if m.run_id is not None:
+                try:
+                    run = svc.get_run(m.run_id)
+                    row["provider"] = run.provider
+                    row["model"] = run.model
+                    row["run_state"] = run.state.value
+                    row["partial"] = run.state.value not in {
+                        "COMPLETE",
+                    } and bool(m.content)
+                except DomainError:
+                    pass
+            rows.append(row)
+        return JSONResponse({"messages": rows})
 
     async def edit_message(request: Request) -> Response:
         conversation_id = UUID(request.path_params["conversation_id"])
@@ -1932,12 +1949,13 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             actor = _require_actor(request, svc)
             wait = request.query_params.get("wait") == "1"
             if wait:
+                # Async wait so other clients can read the journal concurrently.
                 deadline = time.time() + 30.0
                 while time.time() < deadline:
                     run = svc.assert_run_access(turn_id, actor=actor.profile_id)
                     if run.state in TERMINAL_STATES:
                         break
-                    time.sleep(0.05)
+                    await asyncio.sleep(0.05)
             out = svc.turns.get_turn(
                 turn_id, actor=actor.profile_id, api_token=actor.api_token
             )

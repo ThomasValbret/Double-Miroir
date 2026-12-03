@@ -1059,15 +1059,13 @@ class ConversationService:
 
         working = self.orchestrator.working_memory(run_id)
         outcome = outcome_from_finish(
-            str(working.get("finish_reason") or "stop"),
+            working.get("finish_reason"),
             cancel_requested=bool(self.orchestrator.get(run_id).cancel_requested),
         )
-        # Distinct terminals for limit / refuse; cancel already handled above.
-        terminal_override = None
-        if outcome is CompletionOutcome.LIMIT:
-            terminal_override = RunState.OUTPUT_LIMITED
-        elif outcome is CompletionOutcome.REFUSE:
-            terminal_override = RunState.REFUSED
+        # Distinct terminals — COMPLETE only for an explicit successful stop.
+        terminal_override = terminal_state_for_outcome(outcome)
+        if terminal_override is RunState.COMPLETE:
+            terminal_override = None
 
         for target in _POST_STREAM:
             run = self.orchestrator.get(run_id)
@@ -1740,7 +1738,9 @@ class ConversationService:
 
         parts: list[str] = []
         index = 0
-        finish_reason = "stop"
+        # Empty until an explicit terminal chunk — premature EOF ≠ stop/COMPLETE.
+        finish_reason = ""
+        got_terminal_chunk = False
         usage: dict[str, Any] = {}
         # Lot 4: up to two dependent tool cycles (call-id correlated), then a
         # final synthesis without tools.
@@ -1776,7 +1776,9 @@ class ConversationService:
                     )
                     continue
                 if chunk.done:
-                    finish_reason = chunk.finish_reason or finish_reason
+                    # Explicit done with empty finish_reason ⇒ protocole EOF valide → stop.
+                    finish_reason = chunk.finish_reason or "stop"
+                    got_terminal_chunk = True
                     usage = chunk.usage or usage
                     pending_tools = list(chunk.tool_calls or [])
                     transmitted = sum(len(str(m.get("content") or "")) for m in messages)
@@ -1893,6 +1895,11 @@ class ConversationService:
 
         self._stream_buffers[run_id] = "".join(parts)
         run = self.orchestrator.get(run_id)
+        if run.cancel_requested and not got_terminal_chunk:
+            finish_reason = finish_reason or "interrupted"
+        elif not got_terminal_chunk:
+            # Stream ended without a done/finish marker → coupure, not COMPLETE.
+            finish_reason = "interrupted"
         outcome = outcome_from_finish(
             finish_reason,
             cancel_requested=bool(run.cancel_requested),

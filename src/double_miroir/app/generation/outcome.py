@@ -1,4 +1,4 @@
-"""Distinct completion outcomes: complete / limit / cancel / refuse."""
+"""Distinct completion outcomes: complete / limit / cancel / refuse / error."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ class CompletionOutcome(StrEnum):
     LIMIT = "limit"
     CANCEL = "cancel"
     REFUSE = "refuse"
+    ERROR = "error"
 
 
 def outcome_from_finish(
@@ -19,17 +20,29 @@ def outcome_from_finish(
     *,
     cancel_requested: bool = False,
 ) -> CompletionOutcome:
-    """Map provider finish + cancel flag onto the four harness outcomes."""
+    """Map provider finish + cancel flag onto distinct harness outcomes.
+
+    Empty / unknown without an explicit successful stop is not COMPLETE:
+    premature EOF and provider faults must not look like a clean finish.
+    """
     if cancel_requested:
         return CompletionOutcome.CANCEL
-    reason = (finish_reason or "stop").strip().lower()
+    reason = (finish_reason or "").strip().lower()
+    if not reason:
+        # No terminal marker from the provider → coupure, not success.
+        return CompletionOutcome.CANCEL
     if reason in {"length", "max_tokens"}:
         return CompletionOutcome.LIMIT
     if reason in {"refusal", "content_filter", "content_filtered", "safety"}:
         return CompletionOutcome.REFUSE
     if reason in {"interrupted", "cancelled", "canceled"}:
         return CompletionOutcome.CANCEL
-    return CompletionOutcome.COMPLETE
+    if reason in {"error", "failed", "failure"}:
+        return CompletionOutcome.ERROR
+    if reason in {"stop", "tool_calls"}:
+        return CompletionOutcome.COMPLETE
+    # Unknown vendor token: treat as error rather than silent success.
+    return CompletionOutcome.ERROR
 
 
 def terminal_state_for_outcome(outcome: CompletionOutcome) -> RunState:
@@ -40,4 +53,6 @@ def terminal_state_for_outcome(outcome: CompletionOutcome) -> RunState:
         return RunState.OUTPUT_LIMITED
     if outcome is CompletionOutcome.REFUSE:
         return RunState.REFUSED
+    if outcome is CompletionOutcome.ERROR:
+        return RunState.FAILED
     return RunState.COMPLETE

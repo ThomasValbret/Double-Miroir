@@ -49,8 +49,9 @@
           </div>
           <p id="chat-status" class="hint"></p>
           <p id="chat-empty-providers" class="hint" hidden>
-            Aucune connexion configurée — ouvrez ⚙ Réglages pour en ajouter une.
-            Les mocks restent disponibles pour les essais locaux.
+            Aucune connexion live —
+            <button type="button" id="btn-configure-model" class="linkish">Configurer un modèle</button>.
+            Les options marquées « démo » restent pour les essais locaux.
           </p>
           <div class="chat-layout">
             <aside id="projects-rail" class="threads-rail projects-rail">
@@ -106,13 +107,21 @@
                 <div id="citation-body" class="citation-body"></div>
               </aside>
               <form id="chat-form" class="composer">
+                <p id="composer-project-label" class="hint composer-project"></p>
                 <div class="composer-attach row">
                   <input id="composer-files" type="file" multiple />
                   <button type="button" id="btn-composer-upload" class="ghost">Importer</button>
                   <span id="composer-attach-status" class="hint"></span>
                 </div>
+                <ul id="composer-attach-list" class="composer-attach-list"></ul>
                 <div id="composer-sources" class="composer-sources hint"></div>
-                <input id="chat-input" placeholder="Message…" autocomplete="off" />
+                <textarea
+                  id="chat-input"
+                  rows="1"
+                  placeholder="Message… (Entrée envoyer · Maj+Entrée ligne)"
+                  autocomplete="off"
+                ></textarea>
+                <p class="hint composer-keys">Entrée envoie · Maj+Entrée nouvelle ligne · collage multiligne OK</p>
                 <div class="composer-controls row">
                   <select id="chat-provider" title="Connexion"></select>
                   <select id="chat-model" title="Modèle"></select>
@@ -193,7 +202,11 @@
             (jamais renvoyés). L’env reste un bootstrap possible.
           </p>
 
-          <h2>Connexions</h2>
+          <h2 id="settings-connections">Connexions</h2>
+          <p id="configure-model-help" class="hint" hidden>
+            <strong>Configurer un modèle</strong> — ajoutez une connexion ci-dessous.
+            Sans connexion live, seuls les packs démo (mocks) apparaissent dans le chat.
+          </p>
           <div id="connections-list" class="cards"></div>
           <form id="connection-form" class="stack">
             <h3>Ajouter une connexion</h3>

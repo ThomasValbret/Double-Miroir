@@ -8,13 +8,25 @@
     projectId: localStorage.getItem("dm_project_id") || null,
     projects: [],
     pendingAttachmentIds: [],
+    pendingAttachments: {}, // id → {filename, parse_status, origin}
     artifacts: [],
     activeArtifactId: null,
     railArtifactId: null,
-    activeRunId: null,
+    // Restore before any persist that would wipe the resume key.
+    activeRunId: localStorage.getItem("dm_active_run_id") || null,
     activeEs: null,
+    lastEventSeq: Number(localStorage.getItem("dm_last_event_seq") || 0) || 0,
     lastProvider: localStorage.getItem("dm_provider") || "",
   };
+
+  const TERMINAL_RUN_STATES = [
+    "COMPLETE",
+    "FAILED",
+    "CANCELLED",
+    "BUDGET_EXCEEDED",
+    "OUTPUT_LIMITED",
+    "REFUSED",
+  ];
 
   function persistWorkspace() {
     if (state.conversationId) localStorage.setItem("dm_conversation_id", state.conversationId);
@@ -22,8 +34,70 @@
     if (state.projectId) localStorage.setItem("dm_project_id", state.projectId);
     else localStorage.removeItem("dm_project_id");
     if (state.lastProvider) localStorage.setItem("dm_provider", state.lastProvider);
-    if (state.activeRunId) localStorage.setItem("dm_active_run_id", state.activeRunId);
-    else localStorage.removeItem("dm_active_run_id");
+    if (state.activeRunId) {
+      localStorage.setItem("dm_active_run_id", state.activeRunId);
+      localStorage.setItem("dm_last_event_seq", String(state.lastEventSeq || 0));
+      localStorage.setItem(
+        `dm_run_cursor_${state.activeRunId}`,
+        String(state.lastEventSeq || 0)
+      );
+    } else {
+      localStorage.removeItem("dm_active_run_id");
+      localStorage.removeItem("dm_last_event_seq");
+    }
+  }
+
+  function clearPendingAttachments() {
+    state.pendingAttachmentIds = [];
+    state.pendingAttachments = {};
+    renderPendingAttachments();
+  }
+
+  function attachmentOriginLabel(rec) {
+    const prov = rec?.provenance || {};
+    if (prov.origin === "local-folder" || prov.source === "local-folder") return "dossier serveur";
+    if (prov.origin === "remote" || prov.source_kind === "remote") return "connecteur";
+    if (prov.origin === "connector") return "connecteur";
+    return "poste";
+  }
+
+  function renderPendingAttachments() {
+    const ul = $("#composer-attach-list");
+    const st = $("#composer-attach-status");
+    if (!ul) return;
+    ul.innerHTML = "";
+    for (const id of state.pendingAttachmentIds) {
+      const meta = state.pendingAttachments[id] || {};
+      const li = document.createElement("li");
+      const name = meta.filename || id.slice(0, 8);
+      const parse = meta.parse_status || "—";
+      const origin = meta.origin || "poste";
+      li.innerHTML = `<span>${escapeHtml(name)}</span>
+        <span class="attach-meta">${escapeHtml(parse)} · ${escapeHtml(origin)}</span>
+        <button type="button" class="ghost" data-remove-attach="${escapeHtml(id)}">Retirer</button>`;
+      li.querySelector("[data-remove-attach]")?.addEventListener("click", () => {
+        state.pendingAttachmentIds = state.pendingAttachmentIds.filter((x) => x !== id);
+        delete state.pendingAttachments[id];
+        renderPendingAttachments();
+      });
+      ul.appendChild(li);
+    }
+    if (st) {
+      st.textContent = state.pendingAttachmentIds.length
+        ? `${state.pendingAttachmentIds.length} fichier(s) pour le prochain tour`
+        : "";
+    }
+  }
+
+  function updateComposerProjectLabel() {
+    const el = $("#composer-project-label");
+    if (!el) return;
+    const p = (state.projects || []).find((x) => x.id === state.projectId);
+    el.textContent = p
+      ? `Projet actif : ${p.name}`
+      : state.projectId
+        ? `Projet actif : ${String(state.projectId).slice(0, 8)}`
+        : "Aucun projet actif";
   }
 
   function setChatStatus(text) {
@@ -115,17 +189,39 @@
     if (!runId || !state.conversationId) return;
     try {
       const run = await api(`/runs/${runId}`);
-      const terminal = ["COMPLETE", "FAILED", "CANCELLED", "BUDGET_EXCEEDED"];
-      if (!run || terminal.includes(String(run.state || "").toUpperCase())) {
-        state.activeRunId = null;
-        persistWorkspace();
+      // Wrong conversation: do not paint late events onto the current thread.
+      if (run?.conversation_id && run.conversation_id !== state.conversationId) {
         return;
       }
-      // UI resume ≠ inference resume: re-open SSE after last known seq if any.
+      const st = String(run?.state || "").toUpperCase();
+      if (!run || TERMINAL_RUN_STATES.includes(st)) {
+        // Already terminal: reload committed answer + motif, no new inference.
+        state.activeRunId = null;
+        state.lastEventSeq = 0;
+        persistWorkspace();
+        try {
+          const msgs = await api(`/conversations/${state.conversationId}/messages`);
+          renderThread(msgs.messages || []);
+          setChatStatus(
+            st === "COMPLETE"
+              ? `Terminé · ${run.model || run.provider || ""}`
+              : `Fin : ${st}${run.model ? " · " + run.model : ""}`
+          );
+        } catch {}
+        return;
+      }
+      // UI resume ≠ inference resume: re-open SSE after last known seq.
+      state.activeRunId = runId;
       const existing = [...document.querySelectorAll(".msg.assistant")].find(
         (el) => el.dataset.runId === String(runId)
       );
-      const cursor = Number(existing?.dataset.lastSeq || 0) || 0;
+      const storedCursor = Number(localStorage.getItem(`dm_run_cursor_${runId}`) || 0) || 0;
+      const cursor =
+        Number(existing?.dataset.lastSeq || 0) ||
+        storedCursor ||
+        state.lastEventSeq ||
+        0;
+      state.lastEventSeq = cursor;
       await followRunStream(
         {
           run,
@@ -135,44 +231,62 @@
       );
     } catch {
       state.activeRunId = null;
+      state.lastEventSeq = 0;
       persistWorkspace();
     }
   }
 
-  async function bootstrapWorkspace({ forceNew = false } = {}) {
-    if (!forceNew && state.projectId && state.conversationId) {
-      try {
-        const msgs = await api(`/conversations/${state.conversationId}/messages`);
-        renderThread(msgs.messages || []);
-        persistWorkspace();
-        setChatStatus(`Fil ${state.conversationId.slice(0, 8)} · modèle sélectionné ci-dessous`);
-        await reattachActiveRun();
-        return;
-      } catch {
-        state.conversationId = null;
-        state.projectId = null;
-      }
-    }
-
-    let project = null;
-    if (!forceNew && state.projectId) {
+  async function resolveProjectForWorkspace() {
+    // Always honor the active project when set — forceNew must not fall back to Personal.
+    if (state.projectId) {
       try {
         const listed = await api("/projects");
-        project = (listed.projects || []).find((p) => p.id === state.projectId) || null;
+        const found = (listed.projects || []).find((p) => p.id === state.projectId) || null;
+        if (found) return found;
       } catch {}
     }
-    if (!project) {
-      const listed = await api("/projects");
-      project = (listed.projects || []).find((p) => p.name === "Personal") || null;
-    }
+    // Bootstrap first project only when none is active.
+    const listed = await api("/projects");
+    let project = (listed.projects || []).find((p) => p.name === "Personal") || null;
     if (!project) {
       project = await api("/projects", {
         method: "POST",
         json: { name: "Personal", instructions: "" },
       });
     }
+    return project;
+  }
+
+  async function bootstrapWorkspace({ forceNew = false } = {}) {
+    // Restore resume keys before any persist that could erase them.
+    if (!state.activeRunId) {
+      state.activeRunId = localStorage.getItem("dm_active_run_id") || null;
+    }
+    if (!state.lastEventSeq && state.activeRunId) {
+      state.lastEventSeq =
+        Number(localStorage.getItem(`dm_run_cursor_${state.activeRunId}`) || 0) || 0;
+    }
+
+    if (!forceNew && state.projectId && state.conversationId) {
+      try {
+        const msgs = await api(`/conversations/${state.conversationId}/messages`);
+        renderThread(msgs.messages || []);
+        setChatStatus(`Fil ${state.conversationId.slice(0, 8)} · modèle sélectionné ci-dessous`);
+        await reattachActiveRun();
+        persistWorkspace();
+        await refreshProjectsRail();
+        updateComposerProjectLabel();
+        return;
+      } catch {
+        state.conversationId = null;
+        // Keep projectId — do not silently jump to Personal.
+      }
+    }
+
+    const project = await resolveProjectForWorkspace();
     state.projectId = project.id;
     await refreshProjectsRail();
+    updateComposerProjectLabel();
 
     if (!forceNew) {
       const listed = await api("/conversations");
@@ -183,9 +297,9 @@
         state.conversationId = existing.id;
         const msgs = await api(`/conversations/${state.conversationId}/messages`);
         renderThread(msgs.messages || []);
-        persistWorkspace();
         setChatStatus(`Fil ${state.conversationId.slice(0, 8)}`);
         await reattachActiveRun();
+        persistWorkspace();
         await refreshThreads();
         return;
       }
@@ -196,10 +310,13 @@
       json: { project_id: project.id, title: forceNew ? "Nouveau chat" : "Overview" },
     });
     state.conversationId = conv.id;
+    state.activeRunId = null;
+    state.lastEventSeq = 0;
     persistWorkspace();
     $("#chat-log").innerHTML = "";
-    setChatStatus(`Nouveau fil ${state.conversationId.slice(0, 8)}`);
+    setChatStatus(`Nouveau fil ${state.conversationId.slice(0, 8)} · ${project.name || ""}`);
     await refreshThreads();
+    updateComposerProjectLabel();
   }
 
   async function refreshProjectsRail() {
@@ -232,6 +349,7 @@
         await refreshComposerSources();
       }
       document.querySelector(".chat-layout")?.classList.add("with-threads");
+      updateComposerProjectLabel();
     } catch (ex) {
       sel.innerHTML = `<option>${escapeHtml(String(ex.message || ex))}</option>`;
     }
@@ -365,6 +483,15 @@
         meta.textContent = [m.provider, m.model].filter(Boolean).join(" / ");
         el.appendChild(meta);
       }
+      if (m.partial || (m.run_state && m.run_state !== "COMPLETE")) {
+        el.dataset.partial = "1";
+        if (m.run_state && m.run_state !== "COMPLETE") {
+          const badge = document.createElement("div");
+          badge.className = "msg-meta";
+          badge.textContent = `fragment · ${m.run_state}`;
+          el.appendChild(badge);
+        }
+      }
     } else {
       renderUserContent(el, m);
     }
@@ -452,15 +579,19 @@
     if (policy && data.pack_policy) policy.textContent = data.pack_policy;
 
     const emptyHint = $("#chat-empty-providers");
+    const help = $("#configure-model-help");
     const live = Number(data.live_count || 0);
     const connCount = (data.connections || []).filter((c) => c.enabled).length;
-    if (emptyHint) {
-      emptyHint.hidden = live > 0 || connCount > 0;
-      if (!emptyHint.hidden && !emptyHint.dataset.bound) {
-        emptyHint.dataset.bound = "1";
-        emptyHint.style.cursor = "pointer";
-        emptyHint.addEventListener("click", () => activateTab("settings"));
-      }
+    const noLive = live <= 0 && connCount <= 0;
+    if (emptyHint) emptyHint.hidden = !noLive;
+    if (help) help.hidden = !noLive;
+    const cfgBtn = $("#btn-configure-model");
+    if (cfgBtn && !cfgBtn.dataset.bound) {
+      cfgBtn.dataset.bound = "1";
+      cfgBtn.addEventListener("click", () => {
+        activateTab("settings");
+        $("#settings-connections")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
     }
 
     // Composer options: prefer connections (value keyed by connection_id so A≠B).
@@ -475,19 +606,24 @@
           label: `${c.label || c.kind} / ${m}`,
           wire_id: `${c.kind}::${m}`,
           value: `conn:${c.id}::${m}`,
+          demo: false,
         });
       }
     }
     if (!options.length) {
       for (const p of data.providers || []) {
         if (!p.available) continue;
+        const isDemo = String(p.provider || "").startsWith("mock-");
         options.push({
           provider: p.provider,
           model: p.model,
           connection_id: null,
-          label: `${p.provider} / ${p.model}`,
+          label: isDemo
+            ? `${p.provider} / ${p.model} (démo)`
+            : `${p.provider} / ${p.model}`,
           wire_id: p.wire_id || `${p.provider}::${p.model}`,
           value: p.wire_id || `${p.provider}::${p.model}`,
+          demo: isDemo,
         });
       }
     }
@@ -633,6 +769,20 @@
       modelSel.appendChild(o);
     }
     if (opt.dataset.model) modelSel.value = opt.dataset.model;
+    // Effort levels stay Auto / Rapide / Approfondi for the selected model pack.
+    const effortSel = $("#chat-effort");
+    if (effortSel && !effortSel.options.length) {
+      for (const [v, label] of [
+        ["auto", "Auto"],
+        ["rapide", "Rapide"],
+        ["approfondi", "Approfondi"],
+      ]) {
+        const o = document.createElement("option");
+        o.value = v;
+        o.textContent = label;
+        effortSel.appendChild(o);
+      }
+    }
   }
 
   async function testProviderPack(name, connectionId) {
@@ -959,7 +1109,11 @@
         if (state.conversationId && conversationId && state.conversationId !== conversationId) {
           return;
         }
-        if (typeof data.seq === "number") lastEventId = Math.max(lastEventId, data.seq);
+        if (typeof data.seq === "number") {
+          lastEventId = Math.max(lastEventId, data.seq);
+          state.lastEventSeq = lastEventId;
+          assistant.dataset.lastSeq = String(lastEventId);
+        }
         if (data.event_type === "message.token") {
           streamed += data.payload?.text || "";
           const body = assistant.querySelector(".msg-body") || (() => {
@@ -980,20 +1134,28 @@
           "run.failed",
           "run.cancelled",
           "run.budget_exceeded",
+          "run.output_limited",
+          "run.refused",
         ];
         if (terminal.includes(data.event_type)) {
           completed = true;
+          // COMPLETE only for run.completed — limit/refuse/cancel/error stay fragments.
           assistant.dataset.partial = data.event_type === "run.completed" ? "0" : "1";
+          if (typeof data.seq === "number") state.lastEventSeq = data.seq;
           es.close();
           state.activeEs = null;
           state.activeRunId = null;
           persistWorkspace();
           $("#btn-cancel-run").hidden = true;
-          setChatStatus(
-            data.event_type === "run.completed"
-              ? `Terminé · ${posted.run?.model || provider}`
-              : `Fin : ${data.event_type}`
-          );
+          const statusLabel = {
+            "run.completed": `Terminé · ${posted.run?.model || provider}`,
+            "run.output_limited": "Sortie limitée",
+            "run.refused": "Refus modèle",
+            "run.cancelled": "Annulé / interrompu",
+            "run.failed": "Erreur",
+            "run.budget_exceeded": "Budget épuisé",
+          };
+          setChatStatus(statusLabel[data.event_type] || `Fin : ${data.event_type}`);
           (async () => {
             try {
               const msgs = await api(`/conversations/${conversationId}/messages`);
@@ -1033,7 +1195,9 @@
       }
       try { es.close(); } catch {}
       if (state.activeEs === es) state.activeEs = null;
-      // Keep activeRunId for cancel; UI resume re-attaches with ?cursor=lastSeq.
+      state.lastEventSeq = lastEventId;
+      // Keep activeRunId for cancel / reload; UI resume re-attaches with ?cursor=.
+      persistWorkspace();
       $("#btn-cancel-run").hidden = !state.activeRunId;
     };
   }
@@ -1154,6 +1318,21 @@
     return { provider, model, effort, connection_id };
   }
 
+  function autosizeChatInput() {
+    const input = $("#chat-input");
+    if (!input || input.tagName !== "TEXTAREA") return;
+    input.style.height = "auto";
+    input.style.height = `${Math.min(input.scrollHeight, 192)}px`;
+  }
+
+  $("#chat-input")?.addEventListener("input", autosizeChatInput);
+  $("#chat-input")?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+      ev.preventDefault();
+      $("#chat-form")?.requestSubmit();
+    }
+  });
+
   $("#chat-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const input = $("#chat-input");
@@ -1182,6 +1361,7 @@
     assistant.appendChild(aBody);
     log.appendChild(assistant);
     input.value = "";
+    autosizeChatInput();
     let posted;
     try {
       posted = await api(`/conversations/${state.conversationId}/messages`, {
@@ -1196,12 +1376,11 @@
           attachment_ids: attachmentIds,
         },
       });
-      state.pendingAttachmentIds = [];
-      const st = $("#composer-attach-status");
-      if (st) st.textContent = "";
+      clearPendingAttachments();
       await refreshComposerSources();
     } catch (ex) {
       input.value = content;
+      autosizeChatInput();
       assistant.remove();
       userEl.remove();
       setChatError(String(ex.message || ex));
@@ -1234,9 +1413,15 @@
       if (a.id && !state.pendingAttachmentIds.includes(a.id)) {
         state.pendingAttachmentIds.push(a.id);
       }
+      if (a.id) {
+        state.pendingAttachments[a.id] = {
+          filename: a.filename || a.id.slice(0, 8),
+          parse_status: a.parse_status || "ok",
+          origin: attachmentOriginLabel(a),
+        };
+      }
     }
-    const st = $("#composer-attach-status");
-    if (st) st.textContent = `${state.pendingAttachmentIds.length} fichier(s) pour le prochain tour`;
+    renderPendingAttachments();
     input.value = "";
     await refreshProjectSources();
     await refreshComposerSources();
@@ -1430,12 +1615,19 @@
         const id = c.conversation_id || c.id;
         li.innerHTML = `<button type="button" class="ghost">${escapeHtml(c.title || id.slice(0, 8))}</button>`;
         li.querySelector("button").addEventListener("click", async () => {
+          if (state.activeEs) {
+            try { state.activeEs.close(); } catch {}
+            state.activeEs = null;
+          }
           state.conversationId = id;
           if (c.project_id) state.projectId = c.project_id;
+          clearPendingAttachments();
           persistWorkspace();
           const msgs = await api(`/conversations/${id}/messages`);
           renderThread(msgs.messages || []);
           setChatStatus(`Fil ${String(id).slice(0, 8)}`);
+          updateComposerProjectLabel();
+          await reattachActiveRun();
         });
         ul.appendChild(li);
       }
@@ -1469,10 +1661,14 @@
   $("#project-select")?.addEventListener("change", async (e) => {
     state.projectId = e.target.value;
     state.conversationId = null;
-    state.pendingAttachmentIds = [];
+    state.activeRunId = null;
+    state.lastEventSeq = 0;
+    clearPendingAttachments();
     persistWorkspace();
+    // forceNew keeps the selected project — never silently reopen Personal.
     await bootstrapWorkspace({ forceNew: true });
     await refreshProjectsRail();
+    updateComposerProjectLabel();
   });
 
   $("#project-create-form")?.addEventListener("submit", async (e) => {
@@ -1489,9 +1685,13 @@
     e.target.reset();
     state.projectId = project.id;
     state.conversationId = null;
+    state.activeRunId = null;
+    state.lastEventSeq = 0;
+    clearPendingAttachments();
     persistWorkspace();
     await bootstrapWorkspace({ forceNew: true });
     await refreshProjectsRail();
+    updateComposerProjectLabel();
   });
 
   $("#btn-save-project")?.addEventListener("click", async () => {
