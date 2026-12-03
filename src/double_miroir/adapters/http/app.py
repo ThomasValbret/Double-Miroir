@@ -1269,6 +1269,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 ) or None
             if body.get("source_ids"):
                 selected = [str(x) for x in body["source_ids"]]
+            batch_size = body.get("batch_size")
             report = svc.corpus.synthesize(
                 actor=sess.profile_id,
                 profile_id=sess.profile_id,
@@ -1277,6 +1278,12 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 mode=str(body.get("mode") or "targeted"),
                 budget_chars=int(body.get("budget_chars") or 8_000),
                 selected_source_ids=selected,
+                resume_cursor=(
+                    str(body["resume_cursor"])
+                    if body.get("resume_cursor") is not None
+                    else None
+                ),
+                batch_size=int(batch_size) if batch_size is not None else None,
             )
         except (KeyError, ValueError, DomainError) as exc:
             status = 403 if isinstance(exc, IsolationError) else 400

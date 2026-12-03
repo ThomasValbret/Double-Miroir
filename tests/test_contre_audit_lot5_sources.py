@@ -74,20 +74,20 @@ def _wait_complete(svc: ConversationService, run_id, *, timeout: float = 8.0):
 
 def _build_60_files() -> list[tuple[str, bytes, str]]:
     files: list[tuple[str, bytes, str]] = []
-    files.append(("notes/alpha.txt", b"Le secret ALPHA est 9173 dans le bunker nord.", "text/plain"))
-    files.append(("notes/beta.txt", b"TOTAL = 42\nKEY=10\nvoir aussi tableau.", "text/plain"))
-    files.append(("notes/gamma.txt", b"KEY=99\nConflit volontaire sur KEY.", "text/plain"))
-    files.append(("notes/dup.txt", b"Le secret ALPHA est 9173 dans le bunker nord.", "text/plain"))
+    files.append(("00_notes/alpha.txt", b"Le secret ALPHA est 9173 dans le bunker nord.", "text/plain"))
+    files.append(("00_notes/beta.txt", b"TOTAL = 42\nKEY=10\nvoir aussi tableau.", "text/plain"))
+    files.append(("00_notes/gamma.txt", b"KEY=99\nConflit volontaire sur KEY.", "text/plain"))
+    files.append(("00_notes/dup.txt", b"Le secret ALPHA est 9173 dans le bunker nord.", "text/plain"))
     files.append(
         (
-            "tables/ventes.csv",
+            "01_tables/ventes.csv",
             b"region,amount\nnord,12\nsud,30\nest,0\n",
             "text/csv",
         )
     )
     files.append(
         (
-            "tables/stock.csv",
+            "01_tables/stock.csv",
             b"sku,qty\nA1,4\nB2,8\nC3,2\n",
             "text/csv",
         )
@@ -95,7 +95,7 @@ def _build_60_files() -> list[tuple[str, bytes, str]]:
     # Minimal PDF-like twin + text brief
     files.append(
         (
-            "docs/brief.txt",
+            "02_docs/brief.txt",
             ("Rapport PDF miroir\n" + ("filler line about coverage window\n" * 40)).encode(),
             "text/plain",
         )
@@ -103,20 +103,20 @@ def _build_60_files() -> list[tuple[str, bytes, str]]:
     # Real-ish PDF bytes (header) — may be unreadable without pypdf
     files.append(
         (
-            "docs/brief.pdf",
+            "02_docs/brief.pdf",
             b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n",
             "application/pdf",
         )
     )
-    files.append(("bin/noise.bin", bytes(range(256)) * 4, "application/octet-stream"))
-    files.append(("bin/empty.dat", b"", "application/octet-stream"))
+    files.append(("03_bin/noise.bin", bytes(range(256)) * 4, "application/octet-stream"))
+    files.append(("03_bin/empty.dat", b"", "application/octet-stream"))
     # Mass to exceed window → 60 total
     while len(files) < 60:
         i = len(files)
         body = f"doc-{i}\n" + ("lorem ipsum corpus window overflow " * 80) + f"\ntag={i}\n"
         if i == 17:
             body += "SECRET_DISSEMINATED=alpha-9173\n"
-        files.append((f"mass/doc-{i:02d}.txt", body.encode(), "text/plain"))
+        files.append((f"99_mass/doc-{i:02d}.txt", body.encode(), "text/plain"))
     return files[:60]
 
 
@@ -292,11 +292,21 @@ def test_recipe_60_files_document_coverage_not_fake_100(tmp_path: Path):
     assert exhaustive.documents_total == 60
     assert len(exhaustive.document_statuses) == 60
     assert exhaustive.conflicts  # KEY=10 vs KEY=99
-    # Under budget: pending remain → document ratio must not claim 100%.
+    # Unconditional ledger: pending ⇒ never 100 %; every row has a status+motif.
+    assert (
+        exhaustive.documents_processed + exhaustive.documents_pending
+        == exhaustive.documents_total
+    )
+    for row in exhaustive.document_statuses:
+        assert row.status
+        if row.status == "en attente/non traité":
+            assert row.note
     if exhaustive.documents_pending > 0:
         assert exhaustive.document_coverage_ratio < 1.0
         assert exhaustive.partial is True
         assert exhaustive.remaining_note
+    else:
+        assert exhaustive.document_coverage_ratio == 1.0
     # Aspect coverage is separate and must not be confused with document ratio.
     assert "document_coverage_ratio" in exhaustive.to_dict()
     assert exhaustive.coverage_ratio != exhaustive.document_coverage_ratio or (

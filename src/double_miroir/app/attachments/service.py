@@ -155,14 +155,20 @@ class AttachmentService:
         parsed: ParseResult = self.pipeline.process(filename, content)
         digest = hashlib.sha256(content).hexdigest()
         att_id = uuid4()
-        storage_ref = f"attachments/{profile_id}/{att_id}/{Path(filename).name}"
+        base_name = Path(filename).name or "untitled"
+        # Keep a safe relative path for corpus ordering / display (no traversal).
+        rel_path = str(filename).replace("\\", "/").lstrip("/")
+        parts = [p for p in rel_path.split("/") if p not in {"", ".", ".."}]
+        rel_path = "/".join(parts) if parts else base_name
+        storage_ref = f"attachments/{profile_id}/{att_id}/{base_name}"
         dest = self.root / str(profile_id) / str(att_id)
         dest.mkdir(parents=True, exist_ok=True)
-        (dest / Path(filename).name).write_bytes(content)
+        (dest / base_name).write_bytes(content)
         self.objects.put(storage_ref, content)
         prov = {
             "origin": "upload",
-            "filename": Path(filename).name,
+            "filename": base_name,
+            "relative_path": rel_path,
             "content_hash": digest,
             **(provenance or {}),
         }
@@ -176,7 +182,7 @@ class AttachmentService:
             id=att_id,
             profile_id=profile_id,
             project_id=project_id,
-            filename=Path(filename).name,
+            filename=base_name,
             content_type=content_type,
             byte_size=len(content),
             content_hash=digest,
