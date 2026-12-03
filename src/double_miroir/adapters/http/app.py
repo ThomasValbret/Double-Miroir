@@ -693,16 +693,23 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             attachment_ids = [
                 UUID(str(x)) for x in (body.get("attachment_ids") or [])
             ]
-            # Merge selected project attachment sources into the turn (Lot 3).
+            source_ids: list[str] = [str(x) for x in (body.get("source_ids") or [])]
+            # Merge selected project attachment sources into the turn (Lot 3/5).
             conv = svc.workspace.get_conversation(conversation_id, actor=sess.profile_id)
             if conv.project_id is not None and body.get("include_project_sources", True):
                 seen = {str(a) for a in attachment_ids}
+                seen_src = set(source_ids)
                 for src in svc.project_sources.list_for_project(
                     actor=sess.profile_id,
                     project_id=conv.project_id,
                     selected_only=True,
                 ):
-                    if src.kind != "attachment" or not src.ref_id or src.ref_id in seen:
+                    if not src.ref_id:
+                        continue
+                    if src.ref_id not in seen_src:
+                        source_ids.append(src.ref_id)
+                        seen_src.add(src.ref_id)
+                    if src.kind != "attachment" or src.ref_id in seen:
                         continue
                     try:
                         attachment_ids.append(UUID(str(src.ref_id)))
@@ -710,7 +717,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     except ValueError:
                         continue
             # Composer notes filenames + limits; full text enters context via
-            # attachment_refs (head+tail), not concatenated into the user message.
+            # attachment_refs / corpus passages, not concatenated into the user message.
             content = body["content"]
             composer_note = None
             if attachment_ids:
@@ -733,6 +740,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 parent_run_id=UUID(str(parent_raw)) if parent_raw else None,
                 start_executor=True,
                 attachment_ids=attachment_ids or None,
+                source_ids=source_ids or None,
                 max_output_tokens=body.get("max_output_tokens"),
             )
         except (KeyError, ValueError, DomainError) as exc:
@@ -1960,7 +1968,12 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             actor = _require_actor(request, svc)
             body = await request.json()
             attachment_ids = [UUID(str(a)) for a in (body.get("attachment_ids") or [])]
-            source_ids = [UUID(str(a)) for a in (body.get("source_ids") or [])]
+            source_ids: list[UUID | str] = []
+            for raw in body.get("source_ids") or []:
+                try:
+                    source_ids.append(UUID(str(raw)))
+                except ValueError:
+                    source_ids.append(str(raw))
             conn_raw = body.get("connection_id")
             conv_raw = body.get("conversation_id")
             proj_raw = body.get("project_id")

@@ -271,7 +271,7 @@ def test_memory_policy_three_modes_two_projects():
 
 
 def test_sql_filtered_search_via_fake_store():
-    from tests.test_lot1_memory_context import _FakeMemoryStore
+    from test_lot1_memory_context import _FakeMemoryStore
 
     store = _FakeMemoryStore()
     mem = MemoryService(store=store)
@@ -388,7 +388,7 @@ def test_compaction_delta_versioned_and_invalidated_on_edit():
 
 
 def test_restart_policy_and_active_memory():
-    from tests.test_lot1_memory_context import _FakeMemoryStore
+    from test_lot1_memory_context import _FakeMemoryStore
 
     store = _FakeMemoryStore()
     mem = MemoryService(store=store)
