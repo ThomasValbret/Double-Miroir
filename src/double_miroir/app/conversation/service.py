@@ -101,6 +101,11 @@ class ConversationService:
         chat_store: Any | None = None,
         connections: Any | None = None,
         compaction_store: Any | None = None,
+        corpus: Any | None = None,
+        local_folders: Any | None = None,
+        remote_connectors: Any | None = None,
+        project_sources: Any | None = None,
+        connectors: Any | None = None,
     ) -> None:
         self.chat_store = chat_store
         self.workspace = workspace or WorkspaceStore(chat_store=chat_store)
@@ -143,6 +148,35 @@ class ConversationService:
             auth = AuthService(chat_store=chat_store)
         self.auth = auth
         self.compaction_store = compaction_store or InMemoryCompactionStore()
+        if corpus is None:
+            from double_miroir.app.corpus import CorpusService
+
+            corpus = CorpusService(attachments=self.attachments)
+        else:
+            # Keep corpus wired to the same attachment service when possible.
+            if getattr(corpus, "attachments", None) is None:
+                corpus.attachments = self.attachments
+        self.corpus = corpus
+        if local_folders is None:
+            from double_miroir.app.connectors import LocalFolderConnector
+
+            local_folders = LocalFolderConnector()
+        self.local_folders = local_folders
+        if remote_connectors is None:
+            from double_miroir.app.connectors import RemoteConnectorHub
+
+            remote_connectors = RemoteConnectorHub()
+        self.remote_connectors = remote_connectors
+        if project_sources is None:
+            from double_miroir.app.projects import ProjectSourcesService
+
+            project_sources = ProjectSourcesService()
+        self.project_sources = project_sources
+        if connectors is None:
+            from double_miroir.app.connectors import ConnectorService
+
+            connectors = ConnectorService()
+        self.connectors = connectors
         self._commands = chat_store if chat_store is not None else InMemoryCommandStore()
         self._ensure_memory_recall_tool()
         self._packages: dict[UUID, PromptPackage] = {}
@@ -246,11 +280,34 @@ class ConversationService:
         owner_profile_id: UUID,
         name: str,
         instructions: str = "",
+        memory_policy: str = "inherit",
+        source_url: str = "",
     ) -> Project:
         return self.workspace.create_project(
             owner_profile_id=owner_profile_id,
             name=name,
             instructions=instructions,
+            memory_policy=memory_policy,
+            source_url=source_url,
+        )
+
+    def update_project(
+        self,
+        project_id: UUID,
+        *,
+        actor: UUID,
+        name: str | None = None,
+        instructions: str | None = None,
+        memory_policy: str | None = None,
+        source_url: str | None = None,
+    ) -> Project:
+        return self.workspace.update_project(
+            project_id,
+            actor=actor,
+            name=name,
+            instructions=instructions,
+            memory_policy=memory_policy,
+            source_url=source_url,
         )
 
     def create_conversation(

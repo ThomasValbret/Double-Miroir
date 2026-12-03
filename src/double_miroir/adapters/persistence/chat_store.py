@@ -269,12 +269,17 @@ class PostgresChatStore:
         self.pg.execute(
             """
             INSERT INTO projects (
-              id, owner_profile_id, name, instructions, instructions_version, created_at
-            ) VALUES (%s, %s, %s, %s, %s, %s)
+              id, owner_profile_id, name, instructions, instructions_version,
+              memory_policy, source_url, source_url_version, created_at, updated_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (id) DO UPDATE SET
               name = EXCLUDED.name,
               instructions = EXCLUDED.instructions,
-              instructions_version = EXCLUDED.instructions_version
+              instructions_version = EXCLUDED.instructions_version,
+              memory_policy = EXCLUDED.memory_policy,
+              source_url = EXCLUDED.source_url,
+              source_url_version = EXCLUDED.source_url_version,
+              updated_at = EXCLUDED.updated_at
             """,
             (
                 str(project.id),
@@ -282,7 +287,11 @@ class PostgresChatStore:
                 project.name,
                 project.instructions,
                 project.instructions_version,
+                getattr(project, "memory_policy", "inherit") or "inherit",
+                getattr(project, "source_url", "") or "",
+                int(getattr(project, "source_url_version", 0) or 0),
                 project.created_at,
+                getattr(project, "updated_at", project.created_at),
             ),
         )
         self.pg.execute(
@@ -298,7 +307,11 @@ class PostgresChatStore:
         rows = self.pg.fetchall(
             """
             SELECT p.id, p.owner_profile_id, p.name, p.instructions,
-                   COALESCE(p.instructions_version, 'project:1'), p.created_at
+                   COALESCE(p.instructions_version, 'project:1'), p.created_at,
+                   COALESCE(p.memory_policy, 'inherit'),
+                   COALESCE(p.source_url, ''),
+                   COALESCE(p.source_url_version, 0),
+                   COALESCE(p.updated_at, p.created_at)
             FROM projects p
             JOIN project_members m ON m.project_id = p.id
             WHERE m.profile_id = %s
@@ -314,6 +327,10 @@ class PostgresChatStore:
                 instructions=str(r[3] or ""),
                 instructions_version=str(r[4]),
                 created_at=r[5],
+                memory_policy=str(r[6] or "inherit"),
+                source_url=str(r[7] or ""),
+                source_url_version=int(r[8] or 0),
+                updated_at=r[9],
             )
             for r in rows
         ]
@@ -322,7 +339,11 @@ class PostgresChatStore:
         rows = self.pg.fetchall(
             """
             SELECT id, owner_profile_id, name, instructions,
-                   COALESCE(instructions_version, 'project:1'), created_at
+                   COALESCE(instructions_version, 'project:1'), created_at,
+                   COALESCE(memory_policy, 'inherit'),
+                   COALESCE(source_url, ''),
+                   COALESCE(source_url_version, 0),
+                   COALESCE(updated_at, created_at)
             FROM projects WHERE id = %s
             """,
             (str(project_id),),
@@ -337,6 +358,10 @@ class PostgresChatStore:
             instructions=str(r[3] or ""),
             instructions_version=str(r[4]),
             created_at=r[5],
+            memory_policy=str(r[6] or "inherit"),
+            source_url=str(r[7] or ""),
+            source_url_version=int(r[8] or 0),
+            updated_at=r[9],
         )
 
     def is_project_member(self, project_id: UUID, profile_id: UUID) -> bool:

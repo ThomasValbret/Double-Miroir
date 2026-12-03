@@ -71,11 +71,11 @@ Choisir un provider (UI chat ou API) **applique automatiquement** son `Compatibi
 
 Pages servies par le backend (`/` + assets) :
 
-- **Overview** — chat SSE + rail canvas (références d’artefacts, sans dupliquer le code)
+- **Overview** — chat SSE + rail projets (création/sélection, instructions, politique mémoire, fils, sources) + rail canvas
 - **Canvas** — espace de code type ChatGPT (Artifact/ArtifactVersion : édition, versions, diff, aperçu HTML)
-- **Réglages (⚙)** — connexions (ajouter / tester / désactiver), mémoire (consulter / corriger / oublier), mot de passe, prompts profil
-- **Compositeur** — sélection connexion, modèle, effort ; rail fils repliable
-- **Bibliothèque** — upload fichiers + liste des artefacts code versionnés
+- **Réglages (⚙)** — connexions, dossier local (racine autorisée, lecture seule), statut Notion/Drive, mémoire, mot de passe, prompts profil
+- **Compositeur** — import multi-fichiers + sources projet sélectionnées ; connexion, modèle, effort
+- **Bibliothèque** — upload multi + artefacts code versionnés
 
 Le mot de passe est chiffré côté client (RSA) avant l’envoi ; en TLS local le canal est aussi chiffré. Jamais de mot de passe en clair en transit quand l’UI est utilisée.
 
@@ -88,12 +88,20 @@ POST /auth/register  /auth/login  /auth/logout  /auth/password
 GET  /auth/me
 GET  /providers
 GET|POST /settings/prompts
-POST /projects  /conversations
+POST /projects  GET /projects  GET|PATCH /projects/{id}
+GET|POST /projects/{id}/sources
+POST /conversations  GET /conversations
 POST /conversations/{id}/messages
 GET  /runs/{id}/events   # SSE
-POST /attachments
+POST /attachments   # multi-file
 GET  /attachments
 GET  /attachments/{id}/download
+GET  /attachments/{id}/segments
+POST /attachments/{id}/revoke
+POST /corpus/ingest  POST /corpus/query  GET /corpus/stats
+GET|POST /connectors/local-folder
+POST /connectors/local-folder/{id}/sync|revoke
+GET  /connectors/remote/status  POST /connectors/remote/fetch
 GET  /artifacts
 POST /artifacts
 GET  /artifacts/{id}
@@ -134,6 +142,11 @@ GET  /artifacts/{id}/preview
 | Classifiers via provider | Real via gateway (mocks without keys) |
 | Hybrid memory retrieval | Real (SQL/lexical first, vectors if gain; claim types assertion/exemple/hypothèse/correction/négation/rapporté ; scopes profil/projet/fil/temp) |
 | Attachment text/json/zip safe | Real |
+| Attachment multi-upload + versioned segments (digest/provenance/rights) | Real ; PG store when `DATABASE_URL` |
+| Project rail + sources + memory policy + versioned URL | Real |
+| Corpus bounded parallel ingest + lexical retrieve + coverage/gaps | Real |
+| Local folder connector (authorized root, read-only default) | Real |
+| Notion / Drive remote read | Real **if** `NOTION_API_KEY` / `GOOGLE_DRIVE_TOKEN` ; else clear « local alone » status |
 | PDF text / image OCR | Real if `pypdf` / tesseract installed; else structural stub with pages/zones |
 | Object/vector durable PG | Partially: SQL ready; runtime still in-memory + optional pgvector |
-| Connectors OAuth / multimodal gens | Still stubs (prior phases) |
+| Connectors OAuth calendar/mail stubs | Still stubs (prior phases) |

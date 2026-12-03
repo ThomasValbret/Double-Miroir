@@ -254,19 +254,28 @@ h2 { font-family: var(--font-display); font-size: 1.15rem; margin: 1.25rem 0 0.6
 .gear { font-size: 1.15rem; min-width: 2.4rem; padding: 0.45rem 0.55rem; }
 .composer { display: grid; gap: 0.55rem; }
 .composer-controls select { max-width: 11rem; }
-.threads-rail {
+.composer-attach input[type="file"] { max-width: 14rem; }
+.composer-sources { font-size: 0.82rem; }
+.threads-rail, .projects-rail {
   border: 1px solid var(--line);
   border-radius: 12px;
   padding: 0.75rem;
   background: rgba(0,0,0,0.18);
-  max-height: 60vh;
+  max-height: 70vh;
   overflow: auto;
 }
+.projects-rail .stack.compact { max-width: none; gap: 0.4rem; }
+.projects-rail h3.rail-sub {
+  font-family: var(--font-display);
+  font-size: 0.95rem;
+  margin: 0.85rem 0 0.35rem;
+  font-weight: 500;
+}
 .chat-layout.with-threads {
-  grid-template-columns: minmax(180px, 240px) minmax(0, 1fr);
+  grid-template-columns: minmax(200px, 260px) minmax(0, 1fr);
 }
 .chat-layout.with-threads.with-rail {
-  grid-template-columns: minmax(160px, 220px) minmax(0, 1fr) minmax(220px, 32%);
+  grid-template-columns: minmax(180px, 240px) minmax(0, 1fr) minmax(220px, 32%);
 }
 .msg-model {
   color: var(--muted);

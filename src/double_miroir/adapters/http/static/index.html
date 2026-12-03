@@ -43,7 +43,6 @@
           <div class="row" style="justify-content:space-between;align-items:center">
             <h1>Chat</h1>
             <div class="row">
-              <button type="button" id="btn-toggle-threads" class="ghost">Fils</button>
               <button type="button" id="btn-new-chat" class="ghost">Nouveau chat</button>
               <button type="button" id="btn-cancel-run" class="ghost" hidden>Arrêter</button>
             </div>
@@ -54,13 +53,48 @@
             Les mocks restent disponibles pour les essais locaux.
           </p>
           <div class="chat-layout">
+            <aside id="projects-rail" class="threads-rail projects-rail">
+              <div class="canvas-rail-head">
+                <strong>Projets</strong>
+                <button type="button" id="btn-toggle-threads" class="ghost">Fils</button>
+              </div>
+              <select id="project-select" title="Projet actif"></select>
+              <form id="project-create-form" class="stack compact">
+                <input name="name" placeholder="Nouveau projet…" required />
+                <button type="submit">Créer</button>
+              </form>
+              <label>Instructions
+                <textarea id="project-instructions" rows="3" placeholder="Consignes du projet"></textarea>
+              </label>
+              <label>Mémoire
+                <select id="project-memory-policy">
+                  <option value="inherit">Hériter du profil</option>
+                  <option value="project">Mémoire projet</option>
+                  <option value="off">Désactivée</option>
+                </select>
+              </label>
+              <label>URL source
+                <input id="project-source-url" placeholder="https://… (versionnée)" />
+              </label>
+              <button type="button" id="btn-save-project" class="ghost">Enregistrer projet</button>
+              <p id="project-url-version" class="hint"></p>
+              <h3 class="rail-sub">Sources</h3>
+              <ul id="project-sources-list" class="list"></ul>
+              <div class="canvas-rail-head" style="margin-top:0.75rem">
+                <strong>Fils</strong>
+              </div>
+              <div id="threads-rail-inner">
+                <input id="threads-search" placeholder="Rechercher un fil…" />
+                <ul id="threads-list" class="list"></ul>
+              </div>
+            </aside>
             <aside id="threads-rail" class="threads-rail" hidden>
               <div class="canvas-rail-head">
                 <strong>Fils</strong>
                 <button type="button" id="threads-rail-close" class="ghost">Fermer</button>
               </div>
-              <input id="threads-search" placeholder="Rechercher un fil…" />
-              <ul id="threads-list" class="list"></ul>
+              <input id="threads-search-alt" placeholder="Rechercher un fil…" />
+              <ul id="threads-list-alt" class="list"></ul>
             </aside>
             <div class="chat-main">
               <div id="chat-log" class="chat-log"></div>
@@ -72,6 +106,12 @@
                 <div id="citation-body" class="citation-body"></div>
               </aside>
               <form id="chat-form" class="composer">
+                <div class="composer-attach row">
+                  <input id="composer-files" type="file" multiple />
+                  <button type="button" id="btn-composer-upload" class="ghost">Importer</button>
+                  <span id="composer-attach-status" class="hint"></span>
+                </div>
+                <div id="composer-sources" class="composer-sources hint"></div>
                 <input id="chat-input" placeholder="Message…" autocomplete="off" />
                 <div class="composer-controls row">
                   <select id="chat-provider" title="Connexion"></select>
@@ -176,6 +216,24 @@
           <div id="providers-list" class="cards" hidden></div>
           <div id="required-providers" class="cards" hidden></div>
 
+          <h2>Dossier local</h2>
+          <p class="hint" id="local-folder-status">
+            Connecteur fichier réel — racine autorisée, lecture seule par défaut.
+          </p>
+          <form id="local-folder-form" class="stack">
+            <label>Racine (sous .dm-data/local-folders/…)
+              <input name="root" placeholder=".dm-data/local-folders/mon-corpus" required />
+            </label>
+            <label class="row">
+              <input name="read_only" type="checkbox" checked /> Lecture seule
+            </label>
+            <button type="submit">Connecter le dossier</button>
+          </form>
+          <ul id="local-folder-list" class="list"></ul>
+          <h2>Connecteurs distants</h2>
+          <p class="hint" id="remote-connectors-status">Statut Notion / Drive…</p>
+          <button type="button" id="btn-remote-refresh" class="ghost">Rafraîchir statut</button>
+
           <h2>Mémoire</h2>
           <div class="row">
             <input id="memory-query" placeholder="Rechercher…" />
@@ -213,7 +271,7 @@
           <h1>Bibliothèque</h1>
           <p class="hint">Fichiers stockés sur le serveur, parsés de façon déterministe avant tout LLM.</p>
           <form id="upload-form" class="row">
-            <input type="file" name="file" required />
+            <input type="file" name="file" multiple required />
             <button type="submit">Verser</button>
           </form>
           <ul id="library-list" class="list"></ul>

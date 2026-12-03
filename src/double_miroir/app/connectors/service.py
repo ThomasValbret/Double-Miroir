@@ -28,6 +28,8 @@ MINIMAL_SCOPES: dict[ConnectorKind, list[str]] = {
     ConnectorKind.MAIL: ["mail.metadata.readonly"],
     ConnectorKind.DRIVE: ["drive.files.metadata.readonly"],
     ConnectorKind.CHAT: ["chat.channels.readonly"],
+    ConnectorKind.LOCAL_FOLDER: ["filesystem.readonly"],
+    ConnectorKind.NOTION: ["notion.pages.readonly"],
     ConnectorKind.OTHER: ["openid", "profile"],
 }
 

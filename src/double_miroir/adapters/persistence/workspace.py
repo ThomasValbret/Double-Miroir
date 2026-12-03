@@ -109,16 +109,57 @@ class WorkspaceStore:
         owner_profile_id: UUID,
         name: str,
         instructions: str = "",
+        memory_policy: str = "inherit",
+        source_url: str = "",
     ) -> Project:
         self.get_profile(owner_profile_id)
+        policy = memory_policy if memory_policy in {"inherit", "project", "off"} else "inherit"
         project = Project(
             owner_profile_id=owner_profile_id,
             name=name,
             instructions=instructions,
             instructions_version=f"project:{uuid4().hex[:8]}",
+            memory_policy=policy,
+            source_url=source_url or "",
+            source_url_version=1 if source_url else 0,
         )
         self._projects[project.id] = project
         self._project_members[project.id] = {owner_profile_id}
+        if self.chat_store is not None:
+            self.chat_store.upsert_project(project)
+        return project
+
+    def update_project(
+        self,
+        project_id: UUID,
+        *,
+        actor: UUID,
+        name: str | None = None,
+        instructions: str | None = None,
+        memory_policy: str | None = None,
+        source_url: str | None = None,
+    ) -> Project:
+        project = self._require_project_access(project_id, actor)
+        if project.owner_profile_id != actor:
+            raise IsolationError("Only the project owner can update the project")
+        if name is not None:
+            project.name = name
+        if instructions is not None:
+            project.instructions = instructions
+            project.instructions_version = f"project:{uuid4().hex[:8]}"
+        if memory_policy is not None:
+            if memory_policy not in {"inherit", "project", "off"}:
+                from double_miroir.domain.errors import DomainError
+
+                raise DomainError(f"Invalid memory_policy '{memory_policy}'")
+            project.memory_policy = memory_policy
+        if source_url is not None and source_url != project.source_url:
+            project.source_url = source_url
+            project.source_url_version = int(project.source_url_version or 0) + 1
+        from datetime import datetime, timezone
+
+        project.updated_at = datetime.now(timezone.utc)
+        self._projects[project.id] = project
         if self.chat_store is not None:
             self.chat_store.upsert_project(project)
         return project

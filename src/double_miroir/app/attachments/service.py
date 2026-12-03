@@ -1,4 +1,4 @@
-"""Attachment library: store on server, deterministic parse, context references."""
+"""Attachment library: store on server, deterministic parse, versioned segments."""
 
 from __future__ import annotations
 
@@ -15,11 +15,47 @@ from double_miroir.app.attachments.pipeline import (
     clip_head_tail,
 )
 from double_miroir.adapters.persistence.object_store import ObjectStoreStub
-from double_miroir.domain.errors import IsolationError, NotFoundError
+from double_miroir.domain.errors import IsolationError, NotFoundError, PolicyDeniedError
 
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+@dataclass
+class AttachmentSegment:
+    """Versioned, citable segment with digest / provenance / rights."""
+
+    attachment_id: UUID
+    path: str = ""
+    start: int = 0
+    end: int = 0
+    kind: str = "span"
+    text: str = ""
+    digest: str = ""
+    version: int = 1
+    page: int | None = None
+    provenance: dict[str, Any] = field(default_factory=dict)
+    rights: dict[str, Any] = field(default_factory=lambda: {"mode": "read", "owner_only": True})
+    id: UUID = field(default_factory=uuid4)
+    created_at: datetime = field(default_factory=_utcnow)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "attachment_id": str(self.attachment_id),
+            "version": self.version,
+            "path": self.path,
+            "page": self.page,
+            "start": self.start,
+            "end": self.end,
+            "kind": self.kind,
+            "text": self.text,
+            "digest": self.digest,
+            "provenance": self.provenance,
+            "rights": self.rights,
+            "created_at": self.created_at.isoformat(),
+        }
 
 
 @dataclass
@@ -36,8 +72,12 @@ class AttachmentRecord:
     parse_result: dict[str, Any]
     untrusted: bool = True
     project_id: UUID | None = None
+    provenance: dict[str, Any] = field(default_factory=dict)
+    rights: dict[str, Any] = field(default_factory=lambda: {"mode": "read", "owner_only": True})
+    segment_version: int = 1
     created_at: datetime = field(default_factory=_utcnow)
     updated_at: datetime = field(default_factory=_utcnow)
+    revoked_at: datetime | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -53,9 +93,18 @@ class AttachmentRecord:
             "parse_status": self.parse_status,
             "parse_result": self.parse_result,
             "untrusted": self.untrusted,
+            "provenance": self.provenance,
+            "rights": self.rights,
+            "segment_version": self.segment_version,
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
+            "revoked_at": self.revoked_at.isoformat() if self.revoked_at else None,
         }
+
+
+def _segment_digest(text: str, *, path: str, start: int, end: int) -> str:
+    raw = f"{path}|{start}|{end}|{text}".encode("utf-8", errors="replace")
+    return hashlib.sha256(raw).hexdigest()
 
 
 class AttachmentService:
@@ -65,16 +114,22 @@ class AttachmentService:
         object_store: ObjectStoreStub | None = None,
         pipeline: AttachmentPipeline | None = None,
         root: Path | None = None,
+        store: Any | None = None,
     ) -> None:
         self.objects = object_store or ObjectStoreStub()
         self.pipeline = pipeline or AttachmentPipeline()
         self.root = root or Path(".dm-data") / "attachments"
         self.root.mkdir(parents=True, exist_ok=True)
+        if store is None:
+            from double_miroir.adapters.persistence.attachment_store import (
+                InMemoryAttachmentStore,
+            )
+
+            store = InMemoryAttachmentStore()
+        self.store = store
         self._items: dict[UUID, AttachmentRecord] = {}
         self._blobs: dict[UUID, bytes] = {}
-        # message_id → attachment_ids (relation message→pièce)
         self._message_links: dict[UUID, list[UUID]] = {}
-        # conversation_id → attachment_ids seen in the thread
         self._conversation_links: dict[UUID, list[UUID]] = {}
 
     def upload(
@@ -86,10 +141,11 @@ class AttachmentService:
         content: bytes,
         content_type: str = "application/octet-stream",
         project_id: UUID | None = None,
+        provenance: dict[str, Any] | None = None,
+        rights: dict[str, Any] | None = None,
     ) -> AttachmentRecord:
         if actor != profile_id:
             raise IsolationError("Attachment upload ACL: actor must equal profile_id")
-        # Deterministic parse BEFORE any LLM involvement.
         parsed: ParseResult = self.pipeline.process(filename, content)
         digest = hashlib.sha256(content).hexdigest()
         att_id = uuid4()
@@ -98,6 +154,13 @@ class AttachmentService:
         dest.mkdir(parents=True, exist_ok=True)
         (dest / Path(filename).name).write_bytes(content)
         self.objects.put(storage_ref, content)
+        prov = {
+            "origin": "upload",
+            "filename": Path(filename).name,
+            "content_hash": digest,
+            **(provenance or {}),
+        }
+        rights_payload = rights or {"mode": "read", "owner_only": True}
         record = AttachmentRecord(
             id=att_id,
             profile_id=profile_id,
@@ -111,18 +174,54 @@ class AttachmentService:
             parse_status="ok" if parsed.ok else "error",
             parse_result=parsed.to_dict(),
             untrusted=True,
+            provenance=prov,
+            rights=rights_payload,
+            segment_version=1,
         )
         self._items[att_id] = record
         self._blobs[att_id] = content
+        self.store.upsert(record)
+        segments = self._materialize_segments(record, parsed)
+        self.store.upsert_segments(att_id, segments)
         return record
 
+    def upload_many(
+        self,
+        *,
+        actor: UUID,
+        profile_id: UUID,
+        files: list[tuple[str, bytes, str]],
+        project_id: UUID | None = None,
+        provenance: dict[str, Any] | None = None,
+    ) -> list[AttachmentRecord]:
+        """Multi-file import (composer / library)."""
+        out: list[AttachmentRecord] = []
+        for filename, content, content_type in files:
+            out.append(
+                self.upload(
+                    actor=actor,
+                    profile_id=profile_id,
+                    filename=filename,
+                    content=content,
+                    content_type=content_type or "application/octet-stream",
+                    project_id=project_id,
+                    provenance=provenance,
+                )
+            )
+        return out
+
     def get(self, attachment_id: UUID, *, actor: UUID) -> AttachmentRecord:
-        try:
-            item = self._items[attachment_id]
-        except KeyError as exc:
-            raise NotFoundError(f"Unknown attachment {attachment_id}") from exc
+        item = self._items.get(attachment_id)
+        if item is None:
+            item = self.store.get(attachment_id)
+            if item is not None:
+                self._items[attachment_id] = item
+        if item is None:
+            raise NotFoundError(f"Unknown attachment {attachment_id}")
         if item.profile_id != actor:
             raise IsolationError("Cross-profile attachment access denied")
+        if item.revoked_at is not None:
+            raise PolicyDeniedError("Attachment revoked")
         return item
 
     def download(self, attachment_id: UUID, *, actor: UUID) -> tuple[AttachmentRecord, bytes]:
@@ -142,18 +241,39 @@ class AttachmentService:
         actor: UUID,
         profile_id: UUID,
         project_id: UUID | None = None,
+        include_revoked: bool = False,
     ) -> list[AttachmentRecord]:
         if actor != profile_id:
             raise IsolationError("Attachment list ACL: actor must equal profile_id")
-        out = []
+        # Prefer store (survives restart when PG-backed); merge process cache.
+        stored = self.store.list_for(
+            profile_id, project_id=project_id, include_revoked=include_revoked
+        )
+        for item in stored:
+            self._items[item.id] = item
+        out = list(stored)
+        seen = {a.id for a in out}
         for item in self._items.values():
+            if item.id in seen:
+                continue
             if item.profile_id != profile_id:
                 continue
             if project_id is not None and item.project_id not in {None, project_id}:
                 continue
+            if not include_revoked and item.revoked_at is not None:
+                continue
             out.append(item)
         out.sort(key=lambda a: a.created_at, reverse=True)
         return out
+
+    def revoke(self, attachment_id: UUID, *, actor: UUID) -> AttachmentRecord:
+        item = self.get(attachment_id, actor=actor)
+        item.revoked_at = _utcnow()
+        item.updated_at = item.revoked_at
+        self._items[attachment_id] = item
+        self.store.revoke(attachment_id)
+        self.store.upsert(item)
+        return item
 
     def link_message(
         self,
@@ -163,10 +283,9 @@ class AttachmentService:
         attachment_ids: list[UUID],
         conversation_id: UUID | None = None,
     ) -> list[UUID]:
-        """Record message→attachment relations (ACL-checked)."""
         linked: list[UUID] = []
         for aid in attachment_ids:
-            self.get(aid, actor=actor)  # ACL
+            self.get(aid, actor=actor)
             linked.append(aid)
         self._message_links[message_id] = list(linked)
         if conversation_id is not None:
@@ -188,6 +307,31 @@ class AttachmentService:
         ids = self._conversation_links.get(conversation_id) or []
         return [self.get(aid, actor=actor) for aid in ids]
 
+    def list_segments(
+        self, attachment_id: UUID, *, actor: UUID, version: int | None = None
+    ) -> list[AttachmentSegment]:
+        self.get(attachment_id, actor=actor)
+        rows = self.store.list_segments(attachment_id, version=version)
+        if rows:
+            return rows
+        # Rebuild from parse_result if store empty (legacy process-local).
+        item = self._items[attachment_id]
+        parsed = ParseResult(
+            ok=item.parse_status == "ok",
+            format=item.format,
+            text=str(item.parse_result.get("text") or ""),
+            truncated=bool(item.parse_result.get("truncated")),
+            structure=dict(item.parse_result.get("structure") or {}),
+            ocr=item.parse_result.get("ocr"),
+            untrusted=True,
+            error=item.parse_result.get("error"),
+            references=list(item.parse_result.get("references") or []),
+            segments=list(item.parse_result.get("segments") or []),
+        )
+        segs = self._materialize_segments(item, parsed)
+        self.store.upsert_segments(attachment_id, segs)
+        return segs
+
     def segment(
         self,
         attachment_id: UUID,
@@ -198,20 +342,18 @@ class AttachmentService:
         path: str | None = None,
         page: int | None = None,
     ) -> dict[str, Any]:
-        """Return a citable segment (page/path + offsets) from a parsed attachment."""
         item = self.get(attachment_id, actor=actor)
-        segments = list(item.parse_result.get("segments") or [])
+        segments = self.list_segments(attachment_id, actor=actor)
         if path is not None or page is not None:
             filtered = []
             for seg in segments:
-                if path is not None and seg.get("path") != path:
+                if path is not None and seg.path != path:
                     continue
-                if page is not None and seg.get("page") != page:
+                if page is not None and seg.page != page:
                     continue
                 filtered.append(seg)
             segments = filtered or segments
         full_text = str(item.parse_result.get("text") or "")
-        # Prefer raw blob text when available for exact end citations.
         blob = self._blobs.get(attachment_id)
         if blob is not None:
             try:
@@ -221,31 +363,38 @@ class AttachmentService:
         s = 0 if start is None else max(0, start)
         e = len(full_text) if end is None else min(len(full_text), end)
         if start is None and end is None and segments:
-            # Default: last segment (end of piece) when citing without offsets.
             chosen = segments[-1]
             return {
                 "attachment_id": str(item.id),
                 "filename": item.filename,
-                "path": chosen.get("path"),
-                "page": chosen.get("page"),
-                "start": chosen.get("start"),
-                "end": chosen.get("end"),
-                "text": chosen.get("text") or "",
+                "path": chosen.path,
+                "page": chosen.page,
+                "start": chosen.start,
+                "end": chosen.end,
+                "text": chosen.text,
+                "digest": chosen.digest,
+                "version": chosen.version,
+                "provenance": chosen.provenance,
+                "rights": chosen.rights,
                 "untrusted": True,
             }
+        text = full_text[s:e]
         return {
             "attachment_id": str(item.id),
             "filename": item.filename,
-            "path": path or (segments[0].get("path") if segments else item.filename),
+            "path": path or (segments[0].path if segments else item.filename),
             "page": page,
             "start": s,
             "end": e,
-            "text": full_text[s:e],
+            "text": text,
+            "digest": _segment_digest(text, path=path or item.filename, start=s, end=e),
+            "version": item.segment_version,
+            "provenance": dict(item.provenance),
+            "rights": dict(item.rights),
             "untrusted": True,
         }
 
     def composer_limits(self, attachment_ids: list[UUID], *, actor: UUID) -> dict[str, Any]:
-        """Summary the composer can show: files attached + truncation limits."""
         max_chars = getattr(self.pipeline, "max_chars", 24_000)
         files = []
         for aid in attachment_ids:
@@ -264,6 +413,7 @@ class AttachmentService:
                     "source_chars": source_chars,
                     "context_budget_chars": max_chars,
                     "truncated": truncated,
+                    "content_hash": item.content_hash,
                 }
             )
         return {
@@ -280,13 +430,11 @@ class AttachmentService:
         attachment_ids: list[UUID],
         max_chars: int = 6_000,
     ) -> list[dict[str, Any]]:
-        """Build untrusted context refs — head+tail so the end of a long piece survives."""
         refs: list[dict[str, Any]] = []
         budget = max_chars
         per_file = max(512, max_chars // max(1, len(attachment_ids)))
         for aid in attachment_ids:
             item = self.get(aid, actor=actor)
-            # Prefer full blob for head/tail; fall back to parse text.
             blob = self._blobs.get(aid)
             if blob is not None:
                 try:
@@ -298,7 +446,7 @@ class AttachmentService:
             allot = min(budget, per_file) if budget > 0 else 0
             text, truncated = clip_head_tail(full, allot)
             budget = max(0, budget - len(text))
-            segments = list(item.parse_result.get("segments") or [])
+            segments = [s.to_dict() for s in self.list_segments(aid, actor=actor)]
             if truncated and not segments:
                 segments = AttachmentPipeline(max_chars=allot)._segments_for_text(
                     path=item.filename, text=full
@@ -317,6 +465,8 @@ class AttachmentService:
                     "source_chars": len(full),
                     "kept_chars": len(text),
                     "segments": segments,
+                    "provenance": item.provenance,
+                    "rights": item.rights,
                     "limits": {
                         "budget_chars": allot,
                         "max_pipeline_chars": getattr(self.pipeline, "max_chars", 24_000),
@@ -325,3 +475,44 @@ class AttachmentService:
                 }
             )
         return refs
+
+    def _materialize_segments(
+        self, record: AttachmentRecord, parsed: ParseResult
+    ) -> list[AttachmentSegment]:
+        raw = list(parsed.segments or [])
+        if not raw and parsed.text:
+            raw = [
+                {
+                    "path": record.filename,
+                    "page": None,
+                    "start": 0,
+                    "end": len(parsed.text),
+                    "kind": "full",
+                    "text": parsed.text,
+                }
+            ]
+        out: list[AttachmentSegment] = []
+        for seg in raw:
+            text = str(seg.get("text") or "")
+            path = str(seg.get("path") or record.filename)
+            start = int(seg.get("start") or 0)
+            end = int(seg.get("end") or start + len(text))
+            out.append(
+                AttachmentSegment(
+                    attachment_id=record.id,
+                    version=record.segment_version,
+                    path=path,
+                    page=seg.get("page"),
+                    start=start,
+                    end=end,
+                    kind=str(seg.get("kind") or "span"),
+                    text=text,
+                    digest=_segment_digest(text, path=path, start=start, end=end),
+                    provenance={
+                        **record.provenance,
+                        "segment_kind": seg.get("kind") or "span",
+                    },
+                    rights=dict(record.rights),
+                )
+            )
+        return out

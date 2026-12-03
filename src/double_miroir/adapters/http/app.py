@@ -519,6 +519,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 owner_profile_id=owner,
                 name=body["name"],
                 instructions=body.get("instructions", ""),
+                memory_policy=body.get("memory_policy", "inherit"),
+                source_url=body.get("source_url", ""),
             )
         except (KeyError, ValueError, DomainError) as exc:
             status = 404 if isinstance(exc, NotFoundError) else 400
@@ -534,6 +536,92 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         except DomainError as exc:
             return _json_error(exc, 401)
         return JSONResponse({"projects": [p.model_dump(mode="json") for p in rows]})
+
+    async def get_project(request: Request) -> Response:
+        project_id = UUID(request.path_params["project_id"])
+        try:
+            sess = _require_session(request, svc)
+            project = svc.workspace.get_project(project_id, actor=sess.profile_id)
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 404
+            return _json_error(exc, status)
+        return JSONResponse(project.model_dump(mode="json"))
+
+    async def update_project(request: Request) -> Response:
+        project_id = UUID(request.path_params["project_id"])
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            project = svc.update_project(
+                project_id,
+                actor=sess.profile_id,
+                name=body.get("name"),
+                instructions=body.get("instructions"),
+                memory_policy=body.get("memory_policy"),
+                source_url=body.get("source_url"),
+            )
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            if isinstance(exc, NotFoundError):
+                status = 404
+            return _json_error(exc, status)
+        return JSONResponse(project.model_dump(mode="json"))
+
+    async def list_project_sources(request: Request) -> Response:
+        project_id = UUID(request.path_params["project_id"])
+        try:
+            sess = _require_session(request, svc)
+            svc.workspace.get_project(project_id, actor=sess.profile_id)
+            selected_only = request.query_params.get("selected") == "1"
+            rows = svc.project_sources.list_for_project(
+                actor=sess.profile_id,
+                project_id=project_id,
+                selected_only=selected_only,
+            )
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 404
+            return _json_error(exc, status)
+        return JSONResponse({"sources": [s.to_dict() for s in rows]})
+
+    async def add_project_source(request: Request) -> Response:
+        project_id = UUID(request.path_params["project_id"])
+        try:
+            sess = _require_session(request, svc)
+            svc.workspace.get_project(project_id, actor=sess.profile_id)
+            body = await request.json()
+            src = svc.project_sources.add(
+                actor=sess.profile_id,
+                profile_id=sess.profile_id,
+                project_id=project_id,
+                kind=str(body.get("kind") or "attachment"),
+                label=str(body.get("label") or ""),
+                ref_id=str(body.get("ref_id") or ""),
+                uri=str(body.get("uri") or ""),
+                selected=bool(body.get("selected", True)),
+                metadata=body.get("metadata") or {},
+            )
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse(src.to_dict(), status_code=201)
+
+    async def patch_project_source(request: Request) -> Response:
+        source_id = UUID(request.path_params["source_id"])
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            if body.get("revoke"):
+                src = svc.project_sources.revoke(source_id, actor=sess.profile_id)
+            else:
+                src = svc.project_sources.set_selected(
+                    source_id,
+                    actor=sess.profile_id,
+                    selected=bool(body.get("selected", True)),
+                )
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 404
+            return _json_error(exc, status)
+        return JSONResponse(src.to_dict())
 
     async def create_conversation(request: Request) -> Response:
         try:
@@ -581,6 +669,22 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             attachment_ids = [
                 UUID(str(x)) for x in (body.get("attachment_ids") or [])
             ]
+            # Merge selected project attachment sources into the turn (Lot 3).
+            conv = svc.workspace.get_conversation(conversation_id, actor=sess.profile_id)
+            if conv.project_id is not None and body.get("include_project_sources", True):
+                seen = {str(a) for a in attachment_ids}
+                for src in svc.project_sources.list_for_project(
+                    actor=sess.profile_id,
+                    project_id=conv.project_id,
+                    selected_only=True,
+                ):
+                    if src.kind != "attachment" or not src.ref_id or src.ref_id in seen:
+                        continue
+                    try:
+                        attachment_ids.append(UUID(str(src.ref_id)))
+                        seen.add(src.ref_id)
+                    except ValueError:
+                        continue
             # Composer notes filenames + limits; full text enters context via
             # attachment_refs (head+tail), not concatenated into the user message.
             content = body["content"]
@@ -821,22 +925,80 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         try:
             sess = _require_session(request, svc)
             form = await request.form()
-            upload = form["file"]
-            filename = getattr(upload, "filename", None) or "upload.bin"
-            content = await upload.read()  # type: ignore[attr-defined]
             project_id = UUID(str(form["project_id"])) if form.get("project_id") else None
-            record = svc.attachments.upload(
+            # Multi-file: form fields named "file" / "files" (one or many).
+            uploads = form.getlist("file") or form.getlist("files") or []
+            if not uploads and form.get("file") is not None:
+                uploads = [form["file"]]
+            if not uploads:
+                raise KeyError("file")
+            files: list[tuple[str, bytes, str]] = []
+            for upload in uploads:
+                filename = getattr(upload, "filename", None) or "upload.bin"
+                content = await upload.read()  # type: ignore[attr-defined]
+                files.append(
+                    (
+                        str(filename),
+                        content,
+                        getattr(upload, "content_type", None) or "application/octet-stream",
+                    )
+                )
+            if len(files) == 1:
+                record = svc.attachments.upload(
+                    actor=sess.profile_id,
+                    profile_id=sess.profile_id,
+                    filename=files[0][0],
+                    content=files[0][1],
+                    content_type=files[0][2],
+                    project_id=project_id,
+                )
+                if project_id is not None:
+                    svc.project_sources.add(
+                        actor=sess.profile_id,
+                        profile_id=sess.profile_id,
+                        project_id=project_id,
+                        kind="attachment",
+                        label=record.filename,
+                        ref_id=str(record.id),
+                        uri=f"attachment://{record.id}",
+                    )
+                    svc.corpus.ingest_attachments(
+                        actor=sess.profile_id,
+                        profile_id=sess.profile_id,
+                        project_id=project_id,
+                        attachment_ids=[record.id],
+                    )
+                return JSONResponse(record.to_dict(), status_code=201)
+            records = svc.attachments.upload_many(
                 actor=sess.profile_id,
                 profile_id=sess.profile_id,
-                filename=str(filename),
-                content=content,
-                content_type=getattr(upload, "content_type", None) or "application/octet-stream",
+                files=files,
                 project_id=project_id,
+            )
+            if project_id is not None:
+                for record in records:
+                    svc.project_sources.add(
+                        actor=sess.profile_id,
+                        profile_id=sess.profile_id,
+                        project_id=project_id,
+                        kind="attachment",
+                        label=record.filename,
+                        ref_id=str(record.id),
+                        uri=f"attachment://{record.id}",
+                    )
+                svc.corpus.ingest_attachments(
+                    actor=sess.profile_id,
+                    profile_id=sess.profile_id,
+                    project_id=project_id,
+                    attachment_ids=[r.id for r in records],
+                )
+            return JSONResponse(
+                {"attachments": [r.to_dict() for r in records], "count": len(records)},
+                status_code=201,
             )
         except (KeyError, ValueError, DomainError) as exc:
             status = 403 if isinstance(exc, IsolationError) else 400
             return _json_error(exc, status)
-        return JSONResponse(record.to_dict(), status_code=201)
 
     async def list_attachments(request: Request) -> Response:
         try:
@@ -852,6 +1014,21 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         except DomainError as exc:
             return _json_error(exc, 401)
         return JSONResponse({"attachments": [r.to_dict() for r in rows]})
+
+    async def revoke_attachment(request: Request) -> Response:
+        attachment_id = UUID(request.path_params["attachment_id"])
+        try:
+            sess = _require_session(request, svc)
+            record = svc.attachments.revoke(attachment_id, actor=sess.profile_id)
+            svc.corpus.revoke_source(
+                actor=sess.profile_id,
+                profile_id=sess.profile_id,
+                source_id=str(attachment_id),
+            )
+        except DomainError as exc:
+            status = 403 if isinstance(exc, IsolationError) else 404
+            return _json_error(exc, status)
+        return JSONResponse(record.to_dict())
 
     async def download_attachment(request: Request) -> Response:
         attachment_id = UUID(request.path_params["attachment_id"])
@@ -889,6 +1066,270 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             status = 403 if isinstance(exc, IsolationError) else 404
             return _json_error(exc, status)
         return JSONResponse(seg)
+
+    async def list_attachment_segments(request: Request) -> Response:
+        attachment_id = UUID(request.path_params["attachment_id"])
+        try:
+            sess = _require_session(request, svc)
+            version = (
+                int(request.query_params["version"])
+                if request.query_params.get("version")
+                else None
+            )
+            rows = svc.attachments.list_segments(
+                attachment_id, actor=sess.profile_id, version=version
+            )
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 404
+            return _json_error(exc, status)
+        return JSONResponse({"segments": [s.to_dict() for s in rows]})
+
+    async def corpus_ingest(request: Request) -> Response:
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            project_id = UUID(body["project_id"]) if body.get("project_id") else None
+            attachment_ids = (
+                [UUID(str(x)) for x in body.get("attachment_ids") or []]
+                if body.get("attachment_ids") is not None
+                else None
+            )
+            if project_id is not None:
+                svc.workspace.get_project(project_id, actor=sess.profile_id)
+            result = svc.corpus.ingest_attachments(
+                actor=sess.profile_id,
+                profile_id=sess.profile_id,
+                project_id=project_id,
+                attachment_ids=attachment_ids,
+            )
+        except (KeyError, ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse(result)
+
+    async def corpus_query(request: Request) -> Response:
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            project_id = UUID(body["project_id"]) if body.get("project_id") else None
+            if project_id is not None:
+                svc.workspace.get_project(project_id, actor=sess.profile_id)
+            selected = None
+            if project_id is not None and body.get("use_selected_sources", True):
+                selected = svc.project_sources.selected_ref_ids(
+                    actor=sess.profile_id, project_id=project_id
+                ) or None
+            if body.get("source_ids"):
+                selected = [str(x) for x in body["source_ids"]]
+            report = svc.corpus.synthesize(
+                actor=sess.profile_id,
+                profile_id=sess.profile_id,
+                project_id=project_id,
+                question=str(body.get("question") or body.get("query") or ""),
+                mode=str(body.get("mode") or "targeted"),
+                budget_chars=int(body.get("budget_chars") or 8_000),
+                selected_source_ids=selected,
+            )
+        except (KeyError, ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse(report.to_dict())
+
+    async def corpus_stats(request: Request) -> Response:
+        try:
+            sess = _require_session(request, svc)
+            project_id = (
+                UUID(request.query_params["project_id"])
+                if request.query_params.get("project_id")
+                else None
+            )
+            stats = svc.corpus.stats(
+                actor=sess.profile_id,
+                profile_id=sess.profile_id,
+                project_id=project_id,
+            )
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse(stats)
+
+    async def local_folder_status(request: Request) -> Response:
+        try:
+            _require_session(request, svc)
+        except DomainError as exc:
+            return _json_error(exc, 401)
+        return JSONResponse(
+            {
+                "local_folder": svc.local_folders.status(),
+                "remote": {"adapters": svc.remote_connectors.statuses()},
+            }
+        )
+
+    async def local_folder_connect(request: Request) -> Response:
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            project_id = UUID(body["project_id"]) if body.get("project_id") else None
+            if project_id is not None:
+                svc.workspace.get_project(project_id, actor=sess.profile_id)
+            binding = svc.local_folders.connect(
+                actor=sess.profile_id,
+                profile_id=sess.profile_id,
+                root=str(body["root"]),
+                project_id=project_id,
+                read_only=bool(body.get("read_only", True)),
+                max_files=int(body.get("max_files") or 200),
+            )
+            connector = svc.local_folders.attach_connector_entity(binding)
+            svc.connectors._connectors[connector.id] = connector
+            if project_id is not None:
+                svc.project_sources.add(
+                    actor=sess.profile_id,
+                    profile_id=sess.profile_id,
+                    project_id=project_id,
+                    kind="local",
+                    label=f"dossier:{binding.config.root}",
+                    ref_id=str(binding.id),
+                    uri=f"file://{binding.config.root}",
+                    metadata={"read_only": binding.config.read_only},
+                )
+        except (KeyError, ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse(
+            {"binding": binding.to_dict(), "connector": connector.model_dump(mode="json")},
+            status_code=201,
+        )
+
+    async def local_folder_list(request: Request) -> Response:
+        try:
+            sess = _require_session(request, svc)
+            rows = svc.local_folders.list_for_profile(
+                actor=sess.profile_id, profile_id=sess.profile_id
+            )
+        except DomainError as exc:
+            return _json_error(exc, 401)
+        return JSONResponse({"folders": [b.to_dict() for b in rows]})
+
+    async def local_folder_sync(request: Request) -> Response:
+        binding_id = UUID(request.path_params["binding_id"])
+        try:
+            sess = _require_session(request, svc)
+            body: dict[str, Any] = {}
+            if request.headers.get("content-type", "").startswith("application/json"):
+                try:
+                    body = await request.json()
+                except json.JSONDecodeError:
+                    body = {}
+            binding = svc.local_folders.get(binding_id, actor=sess.profile_id)
+            items = svc.local_folders.read_files(binding_id, actor=sess.profile_id)
+            count = svc.corpus.ingest_texts(
+                actor=sess.profile_id,
+                profile_id=sess.profile_id,
+                project_id=binding.project_id,
+                items=items,
+                source_kind="local",
+            )
+            if body.get("also_upload"):
+                for item in items:
+                    if item.get("metadata", {}).get("unreadable"):
+                        continue
+                    text = str(item.get("text") or "")
+                    svc.attachments.upload(
+                        actor=sess.profile_id,
+                        profile_id=sess.profile_id,
+                        filename=str(item.get("path") or "local.txt"),
+                        content=text.encode("utf-8"),
+                        content_type="text/plain",
+                        project_id=binding.project_id,
+                        provenance={
+                            "origin": "local-folder",
+                            "binding_id": str(binding.id),
+                            "path": item.get("path"),
+                        },
+                    )
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse(
+            {
+                "binding_id": str(binding_id),
+                "ingested": count,
+                "files": len(items),
+                "unreadables": sum(
+                    1 for i in items if (i.get("metadata") or {}).get("unreadable")
+                ),
+            }
+        )
+
+    async def local_folder_revoke(request: Request) -> Response:
+        binding_id = UUID(request.path_params["binding_id"])
+        try:
+            sess = _require_session(request, svc)
+            binding = svc.local_folders.revoke(binding_id, actor=sess.profile_id)
+            svc.corpus.revoke_source(
+                actor=sess.profile_id,
+                profile_id=sess.profile_id,
+                source_id=str(binding_id),
+            )
+        except DomainError as exc:
+            status = 403 if isinstance(exc, IsolationError) else 404
+            return _json_error(exc, status)
+        return JSONResponse(binding.to_dict())
+
+    async def remote_connectors_status(request: Request) -> Response:
+        try:
+            _require_session(request, svc)
+        except DomainError as exc:
+            return _json_error(exc, 401)
+        preferred = svc.remote_connectors.preferred_available()
+        return JSONResponse(
+            {
+                "preferred": preferred,
+                "adapters": svc.remote_connectors.statuses(),
+                "local_usable_alone": preferred is None,
+                "detail": (
+                    "Aucun auth distant — dossier local utilisable seul."
+                    if preferred is None
+                    else f"Adaptateur distant prêt : {preferred}"
+                ),
+            }
+        )
+
+    async def remote_connectors_fetch(request: Request) -> Response:
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            project_id = UUID(body["project_id"]) if body.get("project_id") else None
+            if project_id is not None:
+                svc.workspace.get_project(project_id, actor=sess.profile_id)
+            result = svc.remote_connectors.fetch(
+                actor=sess.profile_id,
+                profile_id=sess.profile_id,
+                provider=body.get("provider"),
+            )
+            if result.get("ok") and project_id is not None:
+                items = [
+                    {
+                        "path": d.get("uri") or d.get("id"),
+                        "title": d.get("title") or d.get("id"),
+                        "text": d.get("text") or "",
+                        "source_id": f"{d.get('provider')}:{d.get('id')}",
+                        "metadata": d.get("metadata") or {},
+                    }
+                    for d in result.get("documents") or []
+                ]
+                svc.corpus.ingest_texts(
+                    actor=sess.profile_id,
+                    profile_id=sess.profile_id,
+                    project_id=project_id,
+                    items=items,
+                    source_kind="remote",
+                )
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse(result)
 
     async def list_memories(request: Request) -> Response:
         try:
@@ -1338,6 +1779,11 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/profiles", create_profile, methods=["POST"]),
         Route("/projects", create_project, methods=["POST"]),
         Route("/projects", list_projects, methods=["GET"]),
+        Route("/projects/{project_id}", get_project, methods=["GET"]),
+        Route("/projects/{project_id}", update_project, methods=["PATCH"]),
+        Route("/projects/{project_id}/sources", list_project_sources, methods=["GET"]),
+        Route("/projects/{project_id}/sources", add_project_source, methods=["POST"]),
+        Route("/project-sources/{source_id}", patch_project_source, methods=["PATCH"]),
         Route("/conversations", create_conversation, methods=["POST"]),
         Route("/conversations", list_conversations, methods=["GET"]),
         Route("/conversations/search", search_conversations, methods=["GET"]),
@@ -1371,6 +1817,34 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/attachments", list_attachments, methods=["GET"]),
         Route("/attachments/{attachment_id}/download", download_attachment),
         Route("/attachments/{attachment_id}/segment", attachment_segment, methods=["GET"]),
+        Route(
+            "/attachments/{attachment_id}/segments",
+            list_attachment_segments,
+            methods=["GET"],
+        ),
+        Route(
+            "/attachments/{attachment_id}/revoke",
+            revoke_attachment,
+            methods=["POST"],
+        ),
+        Route("/corpus/ingest", corpus_ingest, methods=["POST"]),
+        Route("/corpus/query", corpus_query, methods=["POST"]),
+        Route("/corpus/stats", corpus_stats, methods=["GET"]),
+        Route("/connectors/local-folder/status", local_folder_status, methods=["GET"]),
+        Route("/connectors/local-folder", local_folder_connect, methods=["POST"]),
+        Route("/connectors/local-folder", local_folder_list, methods=["GET"]),
+        Route(
+            "/connectors/local-folder/{binding_id}/sync",
+            local_folder_sync,
+            methods=["POST"],
+        ),
+        Route(
+            "/connectors/local-folder/{binding_id}/revoke",
+            local_folder_revoke,
+            methods=["POST"],
+        ),
+        Route("/connectors/remote/status", remote_connectors_status, methods=["GET"]),
+        Route("/connectors/remote/fetch", remote_connectors_fetch, methods=["POST"]),
         Route("/memories", list_memories, methods=["GET"]),
         Route("/memories", write_memory, methods=["POST"]),
         Route("/memories/correct", correct_memory, methods=["POST"]),

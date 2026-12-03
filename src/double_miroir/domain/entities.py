@@ -39,7 +39,12 @@ class Project(BaseModel):
     name: str
     instructions: str = ""
     instructions_version: str = "project:1"
+    # Lot 3: mémoire projet (inherit|project|off) + URL source versionnée.
+    memory_policy: str = "inherit"
+    source_url: str = ""
+    source_url_version: int = 0
     created_at: datetime = Field(default_factory=_utcnow)
+    updated_at: datetime = Field(default_factory=_utcnow)
 
 
 class Conversation(BaseModel):
@@ -311,6 +316,8 @@ class ConnectorKind(StrEnum):
     MAIL = "mail"
     DRIVE = "drive"
     CHAT = "chat"
+    LOCAL_FOLDER = "local_folder"
+    NOTION = "notion"
     OTHER = "other"
 
 

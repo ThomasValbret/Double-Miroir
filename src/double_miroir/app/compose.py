@@ -36,13 +36,19 @@ def compose_service(
     from double_miroir.app.run.journal import EventJournal, PostgresJournalStore
     from double_miroir.app.run.orchestrator import RunOrchestrator
 
+    from double_miroir.adapters.persistence.attachment_store import PostgresAttachmentStore
     from double_miroir.adapters.persistence.connection_store import PostgresConnectionStore
+    from double_miroir.app.attachments import AttachmentService
     from double_miroir.app.connections.materialize import sync_connection_to_gateway
+    from double_miroir.app.corpus import CorpusService
 
     pg = Postgres(dsn)
     store = PostgresChatStore(pg)
     memory_store = PostgresMemoryStore(pg)
     compaction_store = PostgresCompactionStore(pg)
+    attachment_store = PostgresAttachmentStore(pg)
+    attachments = AttachmentService(store=attachment_store)
+    corpus = CorpusService(attachments=attachments)
     auth = AuthService(chat_store=store)
     workspace = WorkspaceStore(chat_store=store)
     journal = EventJournal(store=PostgresJournalStore(store))
@@ -57,6 +63,8 @@ def compose_service(
         "memory": MemoryService(store=memory_store),
         "connections": connections,
         "compaction_store": compaction_store,
+        "attachments": attachments,
+        "corpus": corpus,
     }
     if gateway is not None:
         kwargs["gateway"] = gateway

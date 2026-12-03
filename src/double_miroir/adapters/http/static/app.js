@@ -6,6 +6,8 @@
     profile: null,
     conversationId: localStorage.getItem("dm_conversation_id") || null,
     projectId: localStorage.getItem("dm_project_id") || null,
+    projects: [],
+    pendingAttachmentIds: [],
     artifacts: [],
     activeArtifactId: null,
     railArtifactId: null,
@@ -170,6 +172,7 @@
       });
     }
     state.projectId = project.id;
+    await refreshProjectsRail();
 
     if (!forceNew) {
       const listed = await api("/conversations");
@@ -183,6 +186,7 @@
         persistWorkspace();
         setChatStatus(`Fil ${state.conversationId.slice(0, 8)}`);
         await reattachActiveRun();
+        await refreshThreads();
         return;
       }
     }
@@ -195,6 +199,88 @@
     persistWorkspace();
     $("#chat-log").innerHTML = "";
     setChatStatus(`Nouveau fil ${state.conversationId.slice(0, 8)}`);
+    await refreshThreads();
+  }
+
+  async function refreshProjectsRail() {
+    const sel = $("#project-select");
+    if (!sel) return;
+    try {
+      const data = await api("/projects");
+      state.projects = data.projects || [];
+      sel.innerHTML = "";
+      for (const p of state.projects) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = p.name;
+        if (p.id === state.projectId) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      const active = state.projects.find((p) => p.id === state.projectId) || state.projects[0];
+      if (active) {
+        state.projectId = active.id;
+        $("#project-instructions").value = active.instructions || "";
+        $("#project-memory-policy").value = active.memory_policy || "inherit";
+        $("#project-source-url").value = active.source_url || "";
+        const ver = $("#project-url-version");
+        if (ver) {
+          ver.textContent = active.source_url_version
+            ? `URL v${active.source_url_version}`
+            : "Pas d’URL versionnée";
+        }
+        await refreshProjectSources();
+        await refreshComposerSources();
+      }
+      document.querySelector(".chat-layout")?.classList.add("with-threads");
+    } catch (ex) {
+      sel.innerHTML = `<option>${escapeHtml(String(ex.message || ex))}</option>`;
+    }
+  }
+
+  async function refreshProjectSources() {
+    const ul = $("#project-sources-list");
+    if (!ul || !state.projectId) return;
+    ul.innerHTML = "";
+    try {
+      const data = await api(`/projects/${state.projectId}/sources`);
+      for (const s of data.sources || []) {
+        const li = document.createElement("li");
+        li.innerHTML = `<label class="row">
+          <input type="checkbox" data-source-id="${escapeHtml(s.id)}" ${s.selected ? "checked" : ""} />
+          <span>${escapeHtml(s.label || s.ref_id || s.kind)}</span>
+        </label>`;
+        li.querySelector("input")?.addEventListener("change", async (ev) => {
+          await api(`/project-sources/${s.id}`, {
+            method: "PATCH",
+            json: { selected: !!ev.target.checked },
+          });
+          await refreshComposerSources();
+        });
+        ul.appendChild(li);
+      }
+      if (!(data.sources || []).length) {
+        ul.innerHTML = `<li class="hint">Aucune source — importez depuis le composeur</li>`;
+      }
+    } catch (ex) {
+      ul.innerHTML = `<li class="error">${escapeHtml(String(ex.message || ex))}</li>`;
+    }
+  }
+
+  async function refreshComposerSources() {
+    const box = $("#composer-sources");
+    if (!box || !state.projectId) return;
+    try {
+      const data = await api(`/projects/${state.projectId}/sources?selected=1`);
+      const labels = (data.sources || []).map((s) => s.label || s.ref_id).filter(Boolean);
+      const pending = state.pendingAttachmentIds.length
+        ? ` · pièces tour : ${state.pendingAttachmentIds.length}`
+        : "";
+      box.textContent = labels.length
+        ? `Sources projet : ${labels.join(", ")}${pending}`
+        : `Sources projet : (aucune sélectionnée)${pending}`;
+    } catch {
+      box.textContent = "";
+    }
   }
 
   function renderMarkdown(src) {
@@ -927,6 +1013,8 @@
     if (name === "settings") {
       refreshProviders();
       refreshMemories();
+      refreshLocalFolders();
+      refreshRemoteStatus();
     }
   }
   $$("nav [data-tab], #btn-settings").forEach((btn) => {
@@ -1036,6 +1124,7 @@
     const idempotencyKey =
       (window.crypto && crypto.randomUUID && crypto.randomUUID()) ||
       `k-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const attachmentIds = [...state.pendingAttachmentIds];
     const log = $("#chat-log");
     const userEl = document.createElement("div");
     userEl.className = "msg user";
@@ -1062,8 +1151,13 @@
           effort: sel.effort,
           connection_id: sel.connection_id,
           idempotency_key: idempotencyKey,
+          attachment_ids: attachmentIds,
         },
       });
+      state.pendingAttachmentIds = [];
+      const st = $("#composer-attach-status");
+      if (st) st.textContent = "";
+      await refreshComposerSources();
     } catch (ex) {
       input.value = content;
       assistant.remove();
@@ -1074,6 +1168,37 @@
     // Remove optimistic bubbles; followRunStream owns the live assistant node.
     assistant.remove();
     await followRunStream(posted, {});
+  });
+
+  $("#btn-composer-upload")?.addEventListener("click", async () => {
+    const input = $("#composer-files");
+    if (!input?.files?.length) return;
+    const fd = new FormData();
+    for (const file of input.files) fd.append("file", file);
+    if (state.projectId) fd.set("project_id", state.projectId);
+    const res = await fetch("/attachments", {
+      method: "POST",
+      headers: state.token ? { Authorization: `Bearer ${state.token}` } : {},
+      body: fd,
+      credentials: "same-origin",
+    });
+    if (!res.ok) {
+      setChatError(await res.text());
+      return;
+    }
+    const data = await res.json();
+    const rows = data.attachments || (data.id ? [data] : []);
+    for (const a of rows) {
+      if (a.id && !state.pendingAttachmentIds.includes(a.id)) {
+        state.pendingAttachmentIds.push(a.id);
+      }
+    }
+    const st = $("#composer-attach-status");
+    if (st) st.textContent = `${state.pendingAttachmentIds.length} fichier(s) pour le prochain tour`;
+    input.value = "";
+    await refreshProjectSources();
+    await refreshComposerSources();
+    await refreshLibrary();
   });
 
   $("#rail-close")?.addEventListener("click", hideRail);
@@ -1266,20 +1391,141 @@
   }
 
   function toggleThreadsRail(force) {
+    // Projects rail is always visible; this toggles the compact secondary threads panel.
     const rail = $("#threads-rail");
     const layout = document.querySelector(".chat-layout");
     if (!rail || !layout) return;
     const open = force === undefined ? rail.hidden : !!force;
     rail.hidden = !open;
-    layout.classList.toggle("with-threads", open);
-    if (open) refreshThreads($("#threads-search")?.value || "");
+    layout.classList.add("with-threads");
+    if (open) refreshThreads($("#threads-search")?.value || $("#threads-search-alt")?.value || "");
   }
 
-  $("#btn-toggle-threads")?.addEventListener("click", () => toggleThreadsRail());
+  $("#btn-toggle-threads")?.addEventListener("click", () => {
+    refreshThreads($("#threads-search")?.value || "");
+  });
   $("#threads-rail-close")?.addEventListener("click", () => toggleThreadsRail(false));
   $("#threads-search")?.addEventListener("input", (e) => {
     refreshThreads(e.target.value.trim());
   });
+  $("#threads-search-alt")?.addEventListener("input", (e) => {
+    refreshThreads(e.target.value.trim());
+  });
+
+  $("#project-select")?.addEventListener("change", async (e) => {
+    state.projectId = e.target.value;
+    state.conversationId = null;
+    state.pendingAttachmentIds = [];
+    persistWorkspace();
+    await bootstrapWorkspace({ forceNew: true });
+    await refreshProjectsRail();
+  });
+
+  $("#project-create-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const project = await api("/projects", {
+      method: "POST",
+      json: {
+        name: fd.get("name"),
+        instructions: "",
+        memory_policy: "inherit",
+      },
+    });
+    e.target.reset();
+    state.projectId = project.id;
+    state.conversationId = null;
+    persistWorkspace();
+    await bootstrapWorkspace({ forceNew: true });
+    await refreshProjectsRail();
+  });
+
+  $("#btn-save-project")?.addEventListener("click", async () => {
+    if (!state.projectId) return;
+    await api(`/projects/${state.projectId}`, {
+      method: "PATCH",
+      json: {
+        instructions: $("#project-instructions")?.value || "",
+        memory_policy: $("#project-memory-policy")?.value || "inherit",
+        source_url: $("#project-source-url")?.value || "",
+      },
+    });
+    await refreshProjectsRail();
+    setChatStatus("Projet enregistré");
+  });
+
+  async function refreshLocalFolders() {
+    const status = $("#local-folder-status");
+    const ul = $("#local-folder-list");
+    try {
+      const data = await api("/connectors/local-folder/status");
+      if (status) {
+        const roots = (data.local_folder?.allowed_roots || []).join(", ");
+        status.textContent = `Racines autorisées : ${roots || "(aucune)"} · lecture seule par défaut`;
+      }
+      const listed = await api("/connectors/local-folder");
+      if (ul) {
+        ul.innerHTML = "";
+        for (const b of listed.folders || []) {
+          const li = document.createElement("li");
+          li.innerHTML = `<div><strong>${escapeHtml(b.root)}</strong>
+            <span class="hint">${escapeHtml(b.status)} · ${b.read_only ? "lecture seule" : "écriture"}</span></div>
+            <div class="row">
+              <button type="button" class="ghost" data-sync="${escapeHtml(b.id)}">Synchroniser</button>
+              <button type="button" class="ghost" data-revoke="${escapeHtml(b.id)}">Révoquer</button>
+            </div>`;
+          li.querySelector("[data-sync]")?.addEventListener("click", async () => {
+            await api(`/connectors/local-folder/${b.id}/sync`, { method: "POST", json: {} });
+            await refreshProjectSources();
+            alert("Dossier synchronisé dans le corpus");
+          });
+          li.querySelector("[data-revoke]")?.addEventListener("click", async () => {
+            await api(`/connectors/local-folder/${b.id}/revoke`, { method: "POST" });
+            await refreshLocalFolders();
+          });
+          ul.appendChild(li);
+        }
+        if (!(listed.folders || []).length) {
+          ul.innerHTML = `<li class="hint">Aucun dossier connecté</li>`;
+        }
+      }
+    } catch (ex) {
+      if (status) status.textContent = String(ex.message || ex);
+    }
+  }
+
+  async function refreshRemoteStatus() {
+    const el = $("#remote-connectors-status");
+    if (!el) return;
+    try {
+      const data = await api("/connectors/remote/status");
+      el.textContent = data.detail || JSON.stringify(data.adapters || []);
+    } catch (ex) {
+      el.textContent = String(ex.message || ex);
+    }
+  }
+
+  $("#local-folder-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    let root = String(fd.get("root") || "").trim();
+    if (!root.startsWith("/") && !root.startsWith(".dm-data")) {
+      root = `.dm-data/local-folders/${root.replace(/^\/+/, "")}`;
+    }
+    await api("/connectors/local-folder", {
+      method: "POST",
+      json: {
+        root,
+        read_only: !!fd.get("read_only"),
+        project_id: state.projectId,
+      },
+    });
+    e.target.reset();
+    await refreshLocalFolders();
+    await refreshProjectSources();
+  });
+
+  $("#btn-remote-refresh")?.addEventListener("click", () => refreshRemoteStatus());
 
   async function refreshMemories() {
     const ul = $("#memory-list");
@@ -1326,7 +1572,9 @@
 
   $("#upload-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const fd = new FormData(e.target);
+    const input = e.target.querySelector('input[type="file"]');
+    const fd = new FormData();
+    for (const file of input?.files || []) fd.append("file", file);
     if (state.projectId) fd.set("project_id", state.projectId);
     const res = await fetch("/attachments", {
       method: "POST",
@@ -1337,6 +1585,7 @@
     if (!res.ok) throw new Error(await res.text());
     e.target.reset();
     await refreshLibrary();
+    await refreshProjectSources();
   });
 
   function escapeHtml(s) {
@@ -1354,11 +1603,14 @@
         state.profile = me.profile;
         showApp();
         await bootstrapWorkspace();
+        await refreshProjectsRail();
         await refreshProviders();
         await refreshLibrary();
         await refreshArtifacts();
         await refreshCapabilities();
         await loadPrompts();
+        await refreshLocalFolders();
+        await refreshRemoteStatus();
       } else {
         showLogin();
       }
