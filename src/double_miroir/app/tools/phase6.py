@@ -292,7 +292,7 @@ def build_phase6_tool_stack(
         ToolDefinition(
             name="audio.transcribe",
             version="0.6.0",
-            description="Transcribe audio (stub ASR); transcript is untrusted.",
+            description="Transcribe audio (preview or live ASR); transcript is untrusted.",
             input_schema={
                 "type": "object",
                 "required": ["audio_ref"],

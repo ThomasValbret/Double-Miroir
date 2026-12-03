@@ -12,11 +12,35 @@ from __future__ import annotations
 import os
 from typing import Any, Literal
 
-CapabilityStatus = Literal["qualified", "harness", "experimental", "unavailable"]
+CapabilityStatus = Literal[
+    "qualified", "harness", "experimental", "unavailable", "preview"
+]
 
 
 def _env(*names: str) -> bool:
     return any(bool((os.environ.get(n) or "").strip()) for n in names)
+
+
+def _asr_capability() -> dict[str, Any]:
+    from double_miroir.app.multimodal.asr import asr_status
+
+    info = asr_status()
+    status = str(info.get("status") or "preview")
+    # Map engine statuses onto the product capability vocabulary.
+    if status == "live":
+        mapped: CapabilityStatus = "harness"
+    elif status == "unavailable":
+        mapped = "unavailable"
+    else:
+        mapped = "preview"
+    return {
+        "status": mapped,
+        "detail": str(info.get("detail") or ""),
+        "demo_stub": bool(info.get("demo_stub")),
+        "provider": info.get("provider"),
+        "model": info.get("model"),
+        "engine_status": status,
+    }
 
 
 def capability_catalog() -> list[dict[str, Any]]:
@@ -30,6 +54,7 @@ def capability_catalog() -> list[dict[str, Any]]:
     )
     offline = os.environ.get("DM_RESEARCH_OFFLINE", "0") == "1"
     stub_fallback = os.environ.get("DM_RESEARCH_STUB_FALLBACK", "0") == "1"
+    asr_cap = _asr_capability()
 
     return [
         {
@@ -186,25 +211,31 @@ def capability_catalog() -> list[dict[str, Any]]:
             "label": "Vision native / OCR",
             "status": "harness",
             "detail": (
-                "Parts image typées → vision native si pack.vision ; sinon OCR/texte. "
-                "Harness pixels via mock-alpha ; providers live à qualifier avec clé."
+                "Parts image typées (SPA + /v1/turns) → vision native si pack.vision ; "
+                "sinon OCR/texte. Mock-alpha pixels ; Anthropic convertit image_url→image ; "
+                + (
+                    "clés OpenAI/Gemini présentes — vision live qualifiable."
+                    if (openai or gemini)
+                    else "providers live à qualifier avec clé."
+                )
             ),
         },
         {
             "id": "multimodal.audio",
             "label": "Audio + transcription éditable",
-            "status": "harness",
-            "detail": (
-                "Enregistrement stocké ; ASR stub auto ; transcript éditable. "
-                "Whisper/live ASR hors qualification tant que provider non branché."
-            ),
-            "demo_stub": True,
+            "status": asr_cap["status"],
+            "detail": asr_cap["detail"],
+            "demo_stub": bool(asr_cap.get("demo_stub")),
+            "asr": asr_cap,
         },
         {
             "id": "multimodal.tts",
             "label": "Synthèse vocale",
-            "status": "harness",
-            "detail": "TTS stub via /v1/audio/speech — pas de voix temps réel (lot séparé).",
+            "status": "preview",
+            "detail": (
+                "TTS via /v1/audio/speech en prévisualisation/stub — "
+                "pas de voix temps réel (lot séparé). Statut explicite, pas « live »."
+            ),
             "demo_stub": True,
         },
         {
@@ -237,6 +268,7 @@ def capabilities_snapshot() -> dict[str, Any]:
         "harness": 0,
         "experimental": 0,
         "unavailable": 0,
+        "preview": 0,
     }
     for row in rows:
         counts[str(row["status"])] = counts.get(str(row["status"]), 0) + 1
@@ -248,5 +280,6 @@ def capabilities_snapshot() -> dict[str, Any]:
             "harness": "Branché sur le harnais unique, fixtures locales possibles",
             "experimental": "Présent mais incomplet ou démo",
             "unavailable": "Backend ou secret manquant — non branchable",
+            "preview": "Stub / prévisualisation — ne pas présenter comme résultat réel",
         },
     }

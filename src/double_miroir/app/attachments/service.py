@@ -190,19 +190,39 @@ class AttachmentService:
             segment_version=1,
             modality=modality,
         )
-        # Audio: auto stub transcription (editable later).
+        # Audio: resolve real ASR when available; otherwise mark preview/unavailable.
         if modality == "audio":
-            from double_miroir.app.multimodal.transcription import StubTranscriptionProvider
+            from double_miroir.app.multimodal.transcription import resolve_asr
 
-            asr = StubTranscriptionProvider().transcribe(
+            asr = resolve_asr().transcribe(
                 audio_ref=storage_ref,
                 profile_id=profile_id,
+                audio_bytes=content,
+                mime_type=content_type,
+                filename=Path(filename).name,
             )
-            record.transcript = str(asr.get("text") or "")
+            status = str(asr.get("status") or "preview")
+            origin = str(asr.get("origin") or status)
+            # Preview/unavailable must not look like a qualified engine transcript.
+            if status in {"preview", "unavailable"} and not asr.get("ok"):
+                record.transcript = ""
+            elif status == "preview":
+                record.transcript = ""  # keep editable empty; UI shows preview status
+            else:
+                record.transcript = str(asr.get("text") or "")
+            record.transcript_edited = False
             record.parse_result = {
                 **record.parse_result,
                 "transcript": record.transcript,
-                "asr": {"provider": asr.get("provider"), "stub": True},
+                "transcript_version": 1,
+                "asr": {
+                    "provider": asr.get("provider"),
+                    "model": asr.get("model"),
+                    "status": status,
+                    "origin": origin,
+                    "stub": bool(asr.get("stub")),
+                    "preview": bool(asr.get("preview") or status == "preview"),
+                },
             }
         self._items[att_id] = record
         self._blobs[att_id] = content
@@ -308,16 +328,30 @@ class AttachmentService:
         actor: UUID,
         transcript: str,
         edited: bool = True,
+        origin: str | None = None,
+        asr_meta: dict[str, Any] | None = None,
     ) -> AttachmentRecord:
         item = self.get(attachment_id, actor=actor)
+        prev = item.parse_result or {}
+        prev_version = int(prev.get("transcript_version") or 1)
+        # Manual edit always bumps version and provenance; engine write only when empty/new.
+        bump = bool(edited) or (str(item.transcript or "") != str(transcript))
         item.transcript = str(transcript)
         item.transcript_edited = bool(edited)
         item.updated_at = _utcnow()
         item.modality = item.modality or "audio"
+        resolved_origin = origin or ("manual" if edited else str((asr_meta or {}).get("origin") or "engine"))
+        asr_block = dict(prev.get("asr") or {})
+        if asr_meta:
+            asr_block.update(asr_meta)
+        asr_block["origin"] = resolved_origin
         item.parse_result = {
-            **(item.parse_result or {}),
+            **prev,
             "transcript": item.transcript,
             "transcript_edited": item.transcript_edited,
+            "transcript_version": prev_version + (1 if bump else 0),
+            "transcript_origin": resolved_origin,
+            "asr": asr_block,
         }
         self._items[attachment_id] = item
         self.store.upsert(item)

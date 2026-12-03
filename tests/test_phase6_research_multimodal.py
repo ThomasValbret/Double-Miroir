@@ -153,7 +153,9 @@ def test_multimodal_image_tts_transcribe_voice_interrupt():
         run_id=run_id,
     )
     assert tr.output["untrusted"] is True
-    assert "stub transcript" in tr.output["text"]
+    # Preview ASR: stub/local text, never presented as a live engine result.
+    text = tr.output["text"] or ""
+    assert "stub transcript" in text or "prévisualisation ASR" in text or "preview" in text.lower()
 
     opened = stack.invoker.invoke(
         "voice.open", {"profile_id": str(profile)}, run_id=run_id

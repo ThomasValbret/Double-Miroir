@@ -24,24 +24,11 @@ from double_miroir.app.memory.service import (
     subject_from_extracted,
     stable_subject_key,
 )
+from double_miroir.app.prompt.catalog import MEMORY_EXTRACT_V1
 from double_miroir.domain.entities import MemoryClaimType, MemoryKind, PreferenceOrigin
 
-EXTRACT_PROMPT = """Extrais du message UTILISATEUR uniquement les informations durables :
-préférences, goûts, contraintes permanentes, projets, relations,
-identités, décisions définitives. Ignore les faits ponctuels,
-les opinions ponctuelles, les politesses, les exemples de syntaxe
-et les citations de tiers non adoptées. Sortie JSON :
-[{{"type": str, "claim": "assertion|exemple|hypothèse|correction|négation|rapporté",
-  "entité": str, "attribut": str, "valeur": str,
-  "portée": "profile|project|thread|temp", "citation": str,
-  "start": int|null, "end": int|null, "ambigu": bool,
-  "confiance": "haute|moyenne"}}].
-« citation » doit être l'énoncé complet exact (clause entière) du message UTILISATEUR —
-jamais un mot isolé ni une valeur seule. Liste vide si rien de durable.
-
-MESSAGE_UTILISATEUR : {exchange}
-"""
-# Note: doubled braces above are for str.format.
+EXTRACT_PROMPT = MEMORY_EXTRACT_V1.content
+# Note: catalog template already uses doubled braces where needed for .format.
 
 
 @dataclass(frozen=True)
@@ -150,28 +137,39 @@ def extract_memories(
     *,
     exchange: str,
     params: InferenceParams,
+    call_port: Any | None = None,
+    run_id: UUID | None = None,
 ) -> list[MemoryExtractItem]:
     try:
-        result = provider.complete(
-            CompletionRequest(
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "Tu extrais uniquement des faits durables en JSON. "
-                            "Chaque citation doit être un énoncé complet, jamais une valeur isolée."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": EXTRACT_PROMPT.format(exchange=exchange),
-                    },
-                ],
-                temperature=params.temperature,
-                max_tokens=params.max_tokens,
-                response_format={"type": "json_object"},
-            )
+        req = CompletionRequest(
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Tu extrais uniquement des faits durables en JSON. "
+                        "Chaque citation doit être un énoncé complet, jamais une valeur isolée."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": MEMORY_EXTRACT_V1.render(exchange=exchange),
+                },
+            ],
+            temperature=params.temperature,
+            max_tokens=params.max_tokens,
+            response_format={"type": "json_object"},
         )
+        if call_port is not None:
+            result, _ = call_port.complete(
+                provider,
+                req,
+                phase="extract",
+                kind="aux",
+                run_id=run_id,
+                prompt_meta=MEMORY_EXTRACT_V1.meta(),
+            )
+        else:
+            result = provider.complete(req)
         # Model may return a bare list or {"items": [...]}.
         text = result.text.strip()
         if text.startswith("{"):
