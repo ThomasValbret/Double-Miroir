@@ -215,6 +215,7 @@ class ConversationService:
         self._ensure_memory_recall_tool()
         # Lot 4: merge sandbox/workspace tools onto the same chat registry + receipts.
         self.execution = execution or self._wire_execution_tools()
+        self._execution_stack = self.execution
         self._packages: dict[UUID, PromptPackage] = {}
         self._stream_buffers: dict[UUID, str] = {}
         self._token_stream_done: set[UUID] = set()
@@ -251,6 +252,7 @@ class ConversationService:
         # Share invoker/policy so receipts cover chat + exec tools.
         self.tools.policy = stack.policy
         self.tools.invoker = stack.invoker
+        self._execution_stack = stack
         return stack
 
     def _ensure_memory_recall_tool(self) -> None:
@@ -402,11 +404,13 @@ class ConversationService:
         profile_id: UUID,
         project_id: UUID | None = None,
         title: str = "",
+        temporary: bool = False,
     ) -> Conversation:
         return self.workspace.create_conversation(
             profile_id=profile_id,
             project_id=project_id,
             title=title,
+            temporary=temporary,
         )
 
     # --- messaging / runs ----------------------------------------------------
@@ -3085,7 +3089,24 @@ class ConversationService:
         return [e for e in self.orchestrator.journal.list_events(run_id) if e.seq > cursor]
 
     def cancel(self, run_id: UUID) -> Run:
-        return self.orchestrator.request_cancel(run_id)
+        run = self.orchestrator.request_cancel(run_id)
+        # Best-effort kill of in-flight sandbox subprocess for this run.
+        try:
+            stack = getattr(self, "_execution_stack", None)
+            supervisor = getattr(stack, "supervisor", None) if stack else None
+            executor = getattr(supervisor, "executor", None) if supervisor else None
+            if executor is not None and hasattr(executor, "cancel_run"):
+                executor.cancel_run(str(run_id))
+            workspaces = getattr(stack, "workspaces", None) if stack else None
+            if isinstance(workspaces, dict):
+                for ws in workspaces.values():
+                    if str(getattr(ws, "run_id", "")) == str(run_id) and hasattr(
+                        ws, "cancel_active"
+                    ):
+                        ws.cancel_active()
+        except Exception:
+            pass
+        return run
 
     def resume(self, run_id: UUID, checkpoint_id: str | None = None) -> Run:
         """Resume from portable checkpoint; provider remains the locked one."""

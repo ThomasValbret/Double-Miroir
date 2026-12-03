@@ -6,6 +6,7 @@ import hashlib
 import mimetypes
 import shutil
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -112,6 +113,12 @@ class RunWorkspace:
         self.root = Path(root) / str(profile_id) / str(self.run_id)
         self.root.mkdir(parents=True, exist_ok=True)
         self._executor = SandboxExecutor(limits=self.limits)
+        self._cancel_requested = False
+
+    def cancel_active(self) -> bool:
+        """Signal cancellation and kill the active sandbox process for this run."""
+        self._cancel_requested = True
+        return self._executor.cancel_run(str(self.run_id))
 
     def resolve(self, rel: str) -> Path:
         """Resolve a relative path; refuse absolute / traversal."""
@@ -206,18 +213,31 @@ class RunWorkspace:
             for meta in self.list_files()
         }
 
-    def run_python(self, source: str, *, network_enabled: bool = False) -> dict[str, Any]:
+    def run_python(
+        self,
+        source: str,
+        *,
+        network_enabled: bool = False,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
         self._budget_tick()
         before = {m["path"]: m["digest"] for m in self.list_files()}
         limits = self.limits.model_copy(update={"network_enabled": bool(network_enabled)})
         if network_enabled and not self.limits.network_enabled:
             raise WorkspaceExecError("network remains disabled by sandbox policy")
-        executor = SandboxExecutor(limits=limits)
-        result = executor.execute_python(
+        self._executor = SandboxExecutor(limits=limits)
+        def _cancel() -> bool:
+            if self._cancel_requested:
+                return True
+            return bool(cancel_check and cancel_check())
+
+        result = self._executor.execute_python(
             source,
             workdir=self.root,
             workdir_files=None,
             cleanup=False,
+            run_key=str(self.run_id),
+            cancel_check=_cancel,
         )
         after = self.list_files()
         produced = [
@@ -237,6 +257,7 @@ class RunWorkspace:
         *,
         argv: list[str] | None = None,
         network_enabled: bool = False,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         self._budget_tick()
         name = Path(command).name
@@ -265,11 +286,19 @@ class RunWorkspace:
         limits = self.limits.model_copy(update={"network_enabled": bool(network_enabled)})
         if network_enabled and not self.limits.network_enabled:
             raise WorkspaceExecError("network remains disabled by sandbox policy")
-        executor = SandboxExecutor(limits=limits)
-        result = executor.execute_command(
+        self._executor = SandboxExecutor(limits=limits)
+
+        def _cancel() -> bool:
+            if self._cancel_requested:
+                return True
+            return bool(cancel_check and cancel_check())
+
+        result = self._executor.execute_command(
             full,
             workdir=self.root,
             cleanup=False,
+            run_key=str(self.run_id),
+            cancel_check=_cancel,
         )
         after = self.list_files()
         produced = [
