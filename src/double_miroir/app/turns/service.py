@@ -29,7 +29,7 @@ class TurnService:
         attachment_ids: list[UUID] | None = None,
         conversation_id: UUID | None = None,
         project_id: UUID | None = None,
-        source_ids: list[UUID] | None = None,
+        source_ids: list[UUID | str] | None = None,
         title: str | None = None,
         provider: str = "mock-alpha",
         model: str = "",
@@ -89,7 +89,7 @@ class TurnService:
             if project_id and conv.project_id and conv.project_id != project_id:
                 raise DomainError("conversation does not belong to project_id")
 
-        # Optional: pin selected project sources into working via corpus later.
+        # Lot 5: source_ids go through send_message so assemble admits corpus passages.
         # Start executor only after vision_* is stashed — otherwise SYNTHESIZE can
         # race ahead of create_turn and miss native image parts (CI flake).
         run, user_msg = self.svc.send_message(
@@ -103,11 +103,13 @@ class TurnService:
             idempotency_key=idempotency_key,
             start_executor=False,
             attachment_ids=plan.attachment_ids or None,
+            source_ids=source_ids or None,
             max_output_tokens=max_output_tokens,
         )
         working = self.svc.orchestrator.working_memory(run.id)
         working["modality_plan"] = plan.to_dict()
-        working["source_ids"] = [str(s) for s in (source_ids or [])]
+        if source_ids:
+            working["source_ids"] = [str(s) for s in source_ids]
         working["api_turn"] = True
         # Apply native vision parts onto frozen provider messages once assembled.
         working["vision_parts"] = [

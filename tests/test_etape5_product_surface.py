@@ -128,7 +128,10 @@ def test_finalize_attaches_navigable_citations():
     assert msg is not None
     assert msg.citation_refs
     assert msg.citation_refs[0]["locator"] == "corpus:0-40"
-    assert "[^1]" in msg.content
+    assert msg.citation_refs[0]["claim"] == "orchestrateur seul"
+    # Contre-audit lot 5: no auto-footnote from evidence alone; model markers only.
+    assert "[^1]" not in msg.content
+    assert msg.content.strip() == "Voici la réponse avec preuve."
 
 
 def test_capabilities_http_endpoint(monkeypatch):

@@ -1,4 +1,4 @@
-"""Project sources selection + memory policy helpers (Lot 3)."""
+"""Project sources selection + memory policy helpers (Lot 3 + contre-audit lot 5)."""
 
 from __future__ import annotations
 
@@ -45,8 +45,15 @@ class ProjectSource:
 
 
 class ProjectSourcesService:
-    def __init__(self) -> None:
+    """Selection registry — durable when a store is provided."""
+
+    def __init__(self, store: Any | None = None) -> None:
+        self.store = store
+        # Local cache always kept; store mirrors for restart.
         self._items: dict[UUID, ProjectSource] = {}
+        if store is not None and hasattr(store, "_items"):
+            # Shared in-memory store: reuse its map as the source of truth.
+            self._items = store._items  # noqa: SLF001
 
     def add(
         self,
@@ -75,6 +82,8 @@ class ProjectSourcesService:
             metadata=dict(metadata or {}),
         )
         self._items[src.id] = src
+        if self.store is not None and hasattr(self.store, "upsert"):
+            self.store.upsert(src)
         return src
 
     def list_for_project(
@@ -84,6 +93,17 @@ class ProjectSourcesService:
         project_id: UUID,
         selected_only: bool = False,
     ) -> list[ProjectSource]:
+        if self.store is not None and hasattr(self.store, "list_for_project"):
+            # Prefer store (PG or shared memory) when available.
+            try:
+                return self.store.list_for_project(
+                    profile_id=actor,
+                    project_id=project_id,
+                    selected_only=selected_only,
+                    include_revoked=False,
+                )
+            except TypeError:
+                pass
         out = [
             s
             for s in self._items.values()
@@ -101,6 +121,8 @@ class ProjectSourcesService:
         src = self._require(source_id, actor=actor)
         src.selected = selected
         self._items[source_id] = src
+        if self.store is not None and hasattr(self.store, "upsert"):
+            self.store.upsert(src)
         return src
 
     def revoke(self, source_id: UUID, *, actor: UUID) -> ProjectSource:
@@ -108,6 +130,8 @@ class ProjectSourcesService:
         src.revoked_at = _utcnow()
         src.selected = False
         self._items[source_id] = src
+        if self.store is not None and hasattr(self.store, "upsert"):
+            self.store.upsert(src)
         return src
 
     def selected_ref_ids(self, *, actor: UUID, project_id: UUID) -> list[str]:
@@ -119,10 +143,13 @@ class ProjectSourcesService:
         ]
 
     def _require(self, source_id: UUID, *, actor: UUID) -> ProjectSource:
-        try:
-            src = self._items[source_id]
-        except KeyError as exc:
-            raise NotFoundError(f"Unknown project source {source_id}") from exc
+        src = self._items.get(source_id)
+        if src is None and self.store is not None and hasattr(self.store, "get"):
+            src = self.store.get(source_id)
+            if src is not None:
+                self._items[source_id] = src
+        if src is None:
+            raise NotFoundError(f"Unknown project source {source_id}")
         if src.profile_id != actor:
             raise IsolationError("Cross-profile project source access denied")
         return src

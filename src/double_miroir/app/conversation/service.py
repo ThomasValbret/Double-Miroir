@@ -558,6 +558,7 @@ class ConversationService:
         parent_run_id: UUID | None = None,
         start_executor: bool = False,
         attachment_ids: list[UUID] | None = None,
+        source_ids: list[UUID | str] | None = None,
         max_output_tokens: int | str | None = None,
     ) -> tuple[Run, Message]:
         """Validate admission, persist user message + run, optionally start executor."""
@@ -730,6 +731,18 @@ class ConversationService:
         self._run_bound_providers[run.id] = prov
         if att_ids:
             working["attachment_ids"] = [str(a) for a in att_ids]
+        if source_ids:
+            working["source_ids"] = [str(s) for s in source_ids]
+        elif conv.project_id is not None and "source_ids" not in working:
+            # Default: selected project sources become source_ids for the turn.
+            try:
+                refs = self.project_sources.selected_ref_ids(
+                    actor=actor, project_id=conv.project_id
+                )
+                if refs:
+                    working["source_ids"] = list(refs)
+            except Exception:
+                pass
         user_msg = self.workspace.update_message(
             conversation_id,
             user_msg.id,
@@ -1441,6 +1454,29 @@ class ConversationService:
                 working["attachment_limits"] = limits
             except Exception:
                 attachment_refs = []
+
+        # Lot 5: resolve source_ids → corpus passages for both chat and /v1/turns.
+        corpus_refs = self._admit_corpus_passages(run, working)
+        if corpus_refs:
+            # Prefer corpus passages for overlapping attachment ids (budgeted).
+            seen_corp = {
+                str(r.get("attachment_id") or r.get("source_id") or "")
+                for r in corpus_refs
+            }
+            attachment_refs = [
+                r
+                for r in attachment_refs
+                if str(r.get("attachment_id") or "") not in seen_corp
+            ] + corpus_refs
+            working["corpus_passages"] = [
+                {
+                    "source_id": r.get("source_id"),
+                    "entry_id": r.get("entry_id"),
+                    "revision": r.get("revision") or r.get("content_hash"),
+                    "chars": len(str(r.get("text") or "")),
+                }
+                for r in corpus_refs
+            ]
 
         assembly = self.context_builder.build(
             profile=profile,
@@ -2802,10 +2838,8 @@ class ConversationService:
                 supersedes_message_id = None
             lineage_kind = lineage_kind or "regenerate"
             parent_message_id = run.user_message_id
-        # Append footnote markers when citations exist and body has none.
-        if citation_refs and rewritten and "[^" not in rewritten:
-            marks = " ".join(f"[^{i}]" for i in range(1, len(citation_refs) + 1))
-            rewritten = rewritten.rstrip() + "\n\n" + marks
+        # Lot 5: do NOT auto-append footnotes from mere evidence presence.
+        # Footnotes require affirmation→passage citations (claim-bearing refs only).
         try:
             msg = self.workspace.append_message(
                 conversation_id=run.conversation_id,
@@ -2916,35 +2950,109 @@ class ConversationService:
             },
         )
 
+    def _admit_corpus_passages(
+        self, run: Run, working: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Resolve working source_ids into budgeted corpus passages + evidence."""
+        raw_sources = list(working.get("source_ids") or [])
+        if not raw_sources:
+            return []
+        corpus = getattr(self, "corpus", None)
+        if corpus is None:
+            return []
+        query = str(working.get("raw_user_message") or run.goal or "")
+        try:
+            passages = corpus.passages_for_sources(
+                actor=run.profile_id,
+                profile_id=run.profile_id,
+                project_id=run.project_id,
+                source_ids=[str(s) for s in raw_sources],
+                query=query,
+                budget_chars=8_000,
+            )
+        except Exception:
+            return []
+        evidence = getattr(self.tools, "evidence", None)
+        if evidence is not None:
+            from double_miroir.domain.entities import Source, SourceKind, SourceSpan
+
+            consulted: list[dict[str, Any]] = []
+            for p in passages:
+                text = str(p.get("text") or "")
+                if not text.strip():
+                    continue
+                sid_raw = str(p.get("source_id") or p.get("attachment_id") or "")
+                try:
+                    source_uuid = UUID(sid_raw) if len(sid_raw) == 36 else uuid4()
+                except ValueError:
+                    source_uuid = uuid4()
+                source = Source(
+                    id=source_uuid,
+                    uri=f"corpus://{sid_raw}",
+                    title=str(p.get("filename") or p.get("path") or sid_raw),
+                    kind=SourceKind.OTHER,
+                    profile_id=run.profile_id,
+                    project_id=run.project_id,
+                    untrusted=True,
+                    metadata={
+                        "digest": p.get("content_hash") or p.get("revision"),
+                        "entry_id": p.get("entry_id"),
+                        "revision": p.get("revision") or p.get("content_hash"),
+                    },
+                )
+                span = SourceSpan(
+                    source_id=source.id,
+                    start=0,
+                    end=len(text),
+                    text=text,
+                    locator=str(p.get("path") or p.get("filename") or ""),
+                )
+                # Consulted only — no claim ⇒ no footnote citation.
+                evidence.record(
+                    source=source,
+                    span=span,
+                    run_id=run.id,
+                    tool_name="corpus.admit",
+                    claim="",
+                )
+                consulted.append(
+                    {
+                        "source_id": sid_raw,
+                        "revision": p.get("revision") or p.get("content_hash"),
+                        "title": source.title,
+                        "chars": len(text),
+                    }
+                )
+            working["sources_consulted"] = consulted
+        return passages
+
     def _collect_citation_refs(self, run_id: UUID) -> list[dict[str, Any]]:
-        """Build navigable citation refs from the shared evidence register."""
+        """Build navigable citation refs — affirmation → admitted passage only."""
         evidence = getattr(self.tools, "evidence", None)
         if evidence is None:
             return []
         refs: list[dict[str, Any]] = []
         seen_spans: set[UUID] = set()
         for entry in evidence.list_entries(run_id=run_id):
+            # Footnotes require a claim-bearing citation (not mere consultation).
+            if entry.citation_id is None:
+                continue
             if entry.span_id in seen_spans:
                 continue
             try:
                 source = evidence.get_source(entry.source_id)
                 span = evidence.get_span(entry.span_id)
+                citation = evidence.get_citation(entry.citation_id)
             except Exception:
                 continue
-            claim = ""
-            citation_id = None
-            if entry.citation_id is not None:
-                try:
-                    citation = evidence.get_citation(entry.citation_id)
-                    claim = citation.claim or ""
-                    citation_id = str(citation.id)
-                except Exception:
-                    pass
+            claim = (citation.claim or "").strip()
+            if not claim:
+                continue
             seen_spans.add(entry.span_id)
             refs.append(
                 {
                     "index": len(refs) + 1,
-                    "citation_id": citation_id,
+                    "citation_id": str(citation.id),
                     "source_id": str(source.id),
                     "span_id": str(span.id),
                     "title": source.title or source.uri,
@@ -2952,6 +3060,8 @@ class ConversationService:
                     "locator": span.locator or str(span.id),
                     "claim": claim,
                     "excerpt": (span.text or "")[:240],
+                    "revision": (source.metadata or {}).get("revision")
+                    or (source.metadata or {}).get("digest"),
                     "tool_name": entry.tool_name,
                     "untrusted": True,
                 }
