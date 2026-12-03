@@ -18,8 +18,12 @@ def build_context_manifest(
     memory_ids: list[UUID] | None = None,
     transcript_snapshot: dict[str, Any] | None = None,
     provider_request_hash: str = "",
+    prepared_body: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Structured, journal-friendly manifest for one turn."""
+    """Structured, journal-friendly manifest for one turn.
+
+    Never copies secrets or private reasoning — only hashes, budgets, ids.
+    """
     blocks = []
     for b in assembly.blocks:
         blocks.append(
@@ -33,6 +37,7 @@ def build_context_manifest(
             }
         )
     snap = transcript_snapshot or {}
+    prepared = dict(prepared_body or {})
     return {
         "assembly_hash": assembly.assembly_hash,
         "provider_request_hash": provider_request_hash,
@@ -61,4 +66,8 @@ def build_context_manifest(
         },
         "blocks": blocks,
         "decision_log": list(assembly.decision_log or [])[:32],
+        "prepared_body": prepared,
+        "measure_quality": prepared.get("measure_quality")
+        or (generation or {}).get("measure_quality")
+        or "",
     }

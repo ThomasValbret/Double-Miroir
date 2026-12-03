@@ -43,6 +43,35 @@ def _asr_capability() -> dict[str, Any]:
     }
 
 
+def _code_exec_capability() -> dict[str, Any]:
+    from double_miroir.sandboxd.isolation import generated_code_execution_status
+
+    gen = generated_code_execution_status()
+    if gen.get("status") == "available":
+        return {
+            "id": "code.exec",
+            "label": "Exécution code isolée",
+            "status": "qualified",
+            "detail": (
+                "Backend OS (microVM) prouvé — code.exec disponible ; "
+                "workspace R/W ; host.command allowlist."
+            ),
+            "generated_code": gen,
+        }
+    return {
+        "id": "code.exec",
+        "label": "Exécution code isolée",
+        "status": "unavailable",
+        "detail": str(
+            gen.get("detail")
+            or "Backend OS non prouvé — exécution générée indisponible."
+        ),
+        "demo_stub": True,
+        "demo_limited": True,
+        "generated_code": gen,
+    }
+
+
 def capability_catalog() -> list[dict[str, Any]]:
     openai = _env("OPENAI_API_KEY")
     gemini = _env("GEMINI_API_KEY", "GOOGLE_API_KEY")
@@ -105,15 +134,7 @@ def capability_catalog() -> list[dict[str, Any]]:
             "status": "qualified",
             "detail": "Versions durables + pin persisté pour le tour suivant après édition.",
         },
-        {
-            "id": "code.exec",
-            "label": "Exécution code confinée",
-            "status": "qualified",
-            "detail": (
-                "code.exec dans le registre chat ; workspace R/W ; host.command "
-                "allowlist ; réseau fermé par défaut ; assets enregistrés."
-            ),
-        },
+        _code_exec_capability(),
         {
             "id": "assets.durable",
             "label": "Stockage pièces / artefacts",

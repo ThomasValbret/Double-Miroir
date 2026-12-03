@@ -74,7 +74,7 @@ def test_announced_tools_include_execution_surface():
 
 
 def test_tool_outside_allowlist_refused_with_receipt():
-    stack = build_execution_tool_stack()
+    stack = build_execution_tool_stack(allow_demo_exec=True)
     allowed = frozenset({"code.exec", "sandbox.isolation_status"})
     inv = stack.invoker.invoke(
         "git.push",
@@ -102,7 +102,12 @@ def test_tool_outside_allowlist_refused_with_receipt():
 
 def test_isolation_honest_when_microvm_unavailable():
     g = isolation_guarantees()
-    assert g["network"] == "closed_by_default"
+    assert g["network"] in {"closed_by_default", "policy_disabled_not_netns"}
+    assert g.get("generated_code_execution") in {"available", "unavailable"}
+    if not g.get("microvm_available"):
+        assert g["network"] == "policy_disabled_not_netns"
+        assert g["filesystem"] == "path_scoped_userspace"
+        assert g["generated_code_execution"] == "unavailable"
     assert g["secrets_in_scope"] is False
     if not g["microvm_available"]:
         assert g["backend"] == "reinforced_subprocess"
@@ -120,6 +125,7 @@ def test_unicode_outputs_survive_restart(tmp_path: Path):
     stack = build_execution_tool_stack(
         workspace_root=tmp_path / "ws",
         asset_registrar=lambda **kw: attachments.upload(**kw),
+        allow_demo_exec=True,
     )
     profile = uuid4()
     run_id = uuid4()
@@ -346,7 +352,9 @@ def test_csv_archive_via_chat_and_api(tmp_path: Path, monkeypatch):
     iso = client.get("/isolation", headers=headers)
     assert iso.status_code == 200
     body = iso.json()
-    assert body["network"] == "closed_by_default"
+    assert body["network"] in {"closed_by_default", "policy_disabled_not_netns"}
+    if not body.get("microvm_available"):
+        assert body["generated_code_execution"] == "unavailable"
     assert body["secrets_in_scope"] is False
     if not body.get("microvm_available"):
         assert body["backend"] == "reinforced_subprocess"
