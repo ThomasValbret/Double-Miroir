@@ -12,6 +12,7 @@ from double_miroir.adapters.providers.base import (
     ProviderCapabilities,
     StreamChunk,
 )
+from double_miroir.app.tools.execution_allowlist import CHAT_SUPPORTED_TOOLS
 
 PACK = CompatibilityPack(
     provider="mock-beta",
@@ -34,7 +35,7 @@ PACK = CompatibilityPack(
     risk_score=0.45,
     data_residency="us",
     tool_dialect="beta-tools",
-    supported_tools=("search.cited", "files.read", "code.exec", "memory.recall"),
+    supported_tools=CHAT_SUPPORTED_TOOLS,
     error_rate=0.02,
 )
 

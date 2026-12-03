@@ -15,6 +15,7 @@ from double_miroir.adapters.providers.packs import (
 )
 from double_miroir.app.connections.service import ConnectionService, ProviderConnection
 from double_miroir.domain.errors import DomainError
+from double_miroir.app.tools.execution_allowlist import CHAT_SUPPORTED_TOOLS
 
 
 def connection_alias(connection_id: UUID) -> str:
@@ -88,7 +89,7 @@ def materialize_provider(
             ),
             prompt_adaptation=f"PROVIDER ADAPTATION gemini/{wire}",
             tool_dialect="gemini-tools",
-            supported_tools=("search.cited", "files.read", "code.exec", "memory.recall"),
+            supported_tools=CHAT_SUPPORTED_TOOLS,
             available=True,
         )
         return GeminiProvider(pack=pack, api_key=secret)

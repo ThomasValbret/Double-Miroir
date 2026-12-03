@@ -8,6 +8,7 @@ manual pack step. No provider is mandatory at startup (Lot 2).
 from __future__ import annotations
 
 from double_miroir.adapters.providers.base import CompatibilityPack, ProviderCapabilities
+from double_miroir.app.tools.execution_allowlist import CHAT_SUPPORTED_TOOLS
 
 # Catalog of common live providers (bootstrap / docs). None are mandatory.
 REQUIRED_LIVE_PROVIDERS: tuple[str, ...] = (
@@ -55,7 +56,7 @@ def openai_pack(*, model: str) -> CompatibilityPack:
         risk_score=0.35,
         data_residency="us",
         tool_dialect="openai-tools",
-        supported_tools=("search.cited", "files.read", "code.exec", "memory.recall"),
+        supported_tools=CHAT_SUPPORTED_TOOLS,
         error_rate=0.02,
         available=True,
     )
@@ -88,7 +89,7 @@ def anthropic_pack(*, model: str) -> CompatibilityPack:
         risk_score=0.3,
         data_residency="us",
         tool_dialect="anthropic-tools",
-        supported_tools=("search.cited", "files.read", "code.exec", "memory.recall"),
+        supported_tools=CHAT_SUPPORTED_TOOLS,
         error_rate=0.02,
         available=True,
     )
@@ -121,7 +122,7 @@ def mistral_pack(*, model: str) -> CompatibilityPack:
         risk_score=0.35,
         data_residency="eu",
         tool_dialect="mistral-tools",
-        supported_tools=("search.cited", "files.read", "code.exec", "memory.recall"),
+        supported_tools=CHAT_SUPPORTED_TOOLS,
         error_rate=0.025,
         available=True,
     )
@@ -155,7 +156,7 @@ def openai_compatible_pack(*, model: str, provider: str = "openai-compatible") -
         risk_score=0.4,
         data_residency="any",
         tool_dialect="openai-tools",
-        supported_tools=("search.cited", "files.read", "code.exec", "memory.recall"),
+        supported_tools=CHAT_SUPPORTED_TOOLS,
         error_rate=0.03,
         available=True,
     )
@@ -194,7 +195,7 @@ def ollama_pack(*, model: str) -> CompatibilityPack:
         risk_score=0.2,
         data_residency="local",
         tool_dialect="ollama-tools",
-        supported_tools=("search.cited", "files.read", "code.exec", "memory.recall"),
+        supported_tools=CHAT_SUPPORTED_TOOLS,
         error_rate=0.04,
         available=True,
         resume_strategy="portable_checkpoint",

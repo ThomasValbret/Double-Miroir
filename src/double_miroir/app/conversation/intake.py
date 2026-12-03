@@ -13,6 +13,7 @@ from typing import Sequence
 
 from double_miroir.adapters.providers.base import CompletionRequest, Provider
 from double_miroir.app.conversation.inference import ChatInferenceConfig, InferenceParams
+from double_miroir.app.tools.execution_allowlist import CODE_ANNOUNCED_TOOLS
 from double_miroir.domain.entities import Message
 
 
@@ -53,6 +54,7 @@ class IntentRoute:
         ) or self.urgence_outils in {"haute", "moyenne"}
 
     def tool_names(self) -> list[str]:
+        """Auto-run tools for the ReAct SELECT→ACT loop (subset of announced)."""
         names: list[str] = []
         if self.recherche_web:
             # Deep research (public web, no paid API) + light cited corpus search.
@@ -64,6 +66,19 @@ class IntentRoute:
             names.append("files.read")
         if self.memoire:
             names.append("memory.recall")
+        return names
+
+    def announced_tool_names(self) -> list[str]:
+        """Tools the model may be offered this turn (policy allowlist).
+
+        Code turns also announce workspace / host.command / isolation so the
+        model can drive CSV→archive without enabling undeclared tools.
+        """
+        names = list(self.tool_names())
+        if self.code:
+            for extra in CODE_ANNOUNCED_TOOLS:
+                if extra not in names:
+                    names.append(extra)
         return names
 
 
