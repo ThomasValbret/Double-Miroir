@@ -34,7 +34,14 @@ def test_cited_search_registers_untrusted_spans_and_citations():
     hit = inv.output["hits"][0]
     span = stack.evidence.get_span(__import__("uuid").UUID(hit["span_id"]))
     assert "policy" in span.text.lower() or "Policy" in span.text
-    citation = stack.evidence.get_citation(__import__("uuid").UUID(hit["citation_id"]))
+    # Search consults sources; claims require an explicit cite.
+    assert inv.output.get("consulted")
+    assert inv.output.get("claims") == []
+    assert hit.get("citation_id") is None
+    citation = stack.evidence.cite(
+        span_id=__import__("uuid").UUID(hit["span_id"]),
+        claim="policy decides",
+    )
     assert citation.span_id == span.id
 
 

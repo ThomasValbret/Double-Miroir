@@ -48,6 +48,8 @@ class ToolCallDelta:
     id: str
     name: str
     arguments: str  # JSON string (may be partial while streaming)
+    # Gemini thought signatures (and similar opaque vendor tokens) for continuation.
+    thought_signature: str = ""
 
 
 @dataclass
@@ -59,7 +61,8 @@ class StreamChunk:
     done: bool = False
     usage: dict = field(default_factory=dict)
     tool_calls: list[ToolCallDelta] = field(default_factory=list)
-    finish_reason: str = ""  # stop | tool_calls | length | error | ""
+    # stop | tool_calls | length | refusal | interrupted | error | ""
+    finish_reason: str = ""
     # Internal/reasoning content is never shown to the user (filtered upstream).
     internal: bool = False
 
@@ -74,6 +77,8 @@ class CompletionRequest:
     tools: list[dict[str, Any]] | None = None
     tool_choice: str | dict[str, Any] | None = None
     response_format: dict[str, Any] | None = None
+    # Provider-native extras (effort / thinking / reasoning_effort, …).
+    options: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -100,6 +105,7 @@ class Provider(Protocol):
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]: ...
 
     def astream(
@@ -111,6 +117,7 @@ class Provider(Protocol):
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamChunk]: ...
 
     def complete(self, request: CompletionRequest) -> CompletionResult: ...

@@ -106,28 +106,43 @@ class CitedSearchTool:
                 text=excerpt,
                 locator=f"chars:{window_start}-{window_end}",
             )
+            # Consulted only — no claim yet. Affirmations require evidence.cite().
             entry = self.evidence.record(
                 source=source,
                 span=span,
                 run_id=run_id,
                 tool_name="search.cited",
-                claim=f"Match for query: {query}",
+                claim="",
             )
             hits.append(
                 {
                     "source_id": str(source.id),
                     "span_id": str(span.id),
                     "evidence_id": str(entry.id),
-                    "citation_id": str(entry.citation_id) if entry.citation_id else None,
+                    "citation_id": None,
                     "uri": source.uri,
                     "title": source.title,
                     "excerpt": excerpt,
                     "untrusted": True,
+                    "role": "consulted",
                 }
             )
             if len(hits) >= limit:
                 break
 
+        # Consulted sources ≠ claims. Hits are retrieval receipts; claims only
+        # exist once evidence.cite() creates a citation against a span.
+        consulted = [
+            {
+                "source_id": h["source_id"],
+                "uri": h["uri"],
+                "title": h["title"],
+                "span_id": h["span_id"],
+                "evidence_id": h["evidence_id"],
+            }
+            for h in hits
+        ]
+        claims: list[dict[str, Any]] = []
         # Observation is always untrusted — even empty results.
         return {
             "ok": True,
@@ -136,6 +151,12 @@ class CitedSearchTool:
             "query": query,
             "hits": hits,
             "hit_count": len(hits),
+            "consulted": consulted,
+            "claims": claims,
+            "distinction": {
+                "consulted": "sources/spans actually retrieved",
+                "claims": "affirmations bound to a citation (evidence.cite)",
+            },
         }
 
     def as_handler(self) -> Any:

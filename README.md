@@ -63,7 +63,7 @@ Aucune connexion live n’est obligatoire au démarrage. Zéro connexion : l’U
 | Ollama (local) | `OLLAMA_ENABLED=1` / `OLLAMA_BASE_URL` | `ollama-tools` |
 | Gemini | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | `gemini-tools` |
 
-Secrets : stockés côté serveur (Fernet), jamais renvoyés dans les réponses ni les journaux. Le test d’inférence n’est marqué réussi qu’après une réponse modèle réelle. Connexion ≠ modèle : le compositeur envoie `provider` + `model` + `effort` ; le run fige le wire id.
+Secrets : stockés côté serveur (Fernet), jamais renvoyés dans les réponses ni les journaux. Le test d’inférence n’est marqué réussi qu’après une réponse modèle réelle. Connexion ≠ modèle : le compositeur envoie `provider` + `model` + `effort` (`Auto` / `Rapide` / `Approfondi`) ; le run fige le wire id et mappe l’effort natif (OpenAI `reasoning_effort`, Claude thinking budget, Gemini `thinkingConfig`). La boucle d’outils corrèle les observations par ID d’appel ; `search.cited` et `files.read` exposent des sources consultées distinctes des preuves citées.
 
 Choisir un provider (UI chat ou API) **applique automatiquement** son `CompatibilityPack` sur le harness ReAct unique. Les mocks restent pour le CI.
 

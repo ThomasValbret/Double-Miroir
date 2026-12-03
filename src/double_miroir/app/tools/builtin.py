@@ -95,9 +95,9 @@ def build_read_tool_stack(*, allow_sensitive: bool = False) -> ReadToolStack:
             description="Read/parse a file into an untrusted SourceSpan.",
             input_schema={
                 "type": "object",
-                "required": ["filename"],
                 "properties": {
                     "filename": {"type": "string"},
+                    "attachment_id": {"type": "string"},
                     "max_chars": {"type": "integer"},
                     "run_id": {"type": "string"},
                     "profile_id": {"type": "string"},

@@ -76,8 +76,9 @@ class MockBetaProvider:
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]:
-        del temperature, max_tokens, tools, tool_choice
+        del temperature, max_tokens, tools, tool_choice, options
         text = self._reply(messages)
         chunks = [text[i : i + 4] for i in range(0, len(text), 4)] or [text]
         for i, piece in enumerate(chunks):

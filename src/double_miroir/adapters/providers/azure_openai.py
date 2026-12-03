@@ -46,6 +46,7 @@ class AzureOpenAIProvider(OpenAICompatibleProvider):
             tools=request.tools,
             tool_choice=request.tool_choice,
             response_format=request.response_format,
+            options=request.options,
         )
         try:
             with httpx.Client(timeout=self.timeout) as client:
@@ -83,6 +84,7 @@ class AzureOpenAIProvider(OpenAICompatibleProvider):
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]:
         body = self._build_body(
             messages,
@@ -91,6 +93,7 @@ class AzureOpenAIProvider(OpenAICompatibleProvider):
             max_tokens=max_tokens,
             tools=tools,
             tool_choice=tool_choice,
+            options=options,
         )
         index = 0
         tool_acc: dict[int, dict[str, str]] = {}

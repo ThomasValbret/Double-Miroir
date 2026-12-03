@@ -48,7 +48,19 @@ def capability_catalog() -> list[dict[str, Any]]:
             "id": "tools.loop",
             "label": "Boucle d’outils vérifiable",
             "status": "harness",
-            "detail": "Dialectes OpenAI/Anthropic/Gemini ; corpus local pour search.cited.",
+            "detail": (
+                "IDs d’appel corrélés (2 appels ≠ 2× dernière obs) ; "
+                "dialectes OpenAI/Anthropic/Gemini ; pièces + search.cited sourcé."
+            ),
+        },
+        {
+            "id": "effort.levels",
+            "label": "Effort Auto / Rapide / Approfondi",
+            "status": "harness",
+            "detail": (
+                "Mapping natif OpenAI reasoning_effort, Claude thinking budget, "
+                "Gemini thinkingConfig ; Auto garde le modèle choisi."
+            ),
         },
         {
             "id": "memory.durable",

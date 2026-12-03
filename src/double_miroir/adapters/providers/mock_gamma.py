@@ -71,8 +71,9 @@ class MockGammaProvider:
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]:
-        del temperature, max_tokens, tools, tool_choice
+        del temperature, max_tokens, tools, tool_choice, options
         text = self._reply(messages)
         if cancel_check and cancel_check():
             return

@@ -117,8 +117,9 @@ class CohereProvider:
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]:
-        del tools, tool_choice
+        del tools, tool_choice, options
         preamble, history, user = self._split(messages)
         body: dict[str, Any] = {
             "model": self._pack.model,

@@ -31,6 +31,7 @@ from double_miroir.app.conversation.compaction import (
     store_summary,
 )
 from double_miroir.app.usage import apply_usage_to_budget, normalize_usage
+from double_miroir.app.effort import resolve_effort
 from double_miroir.app.conversation.debate import DebateTurn, moderate_debate
 from double_miroir.app.conversation.inference import ChatInferenceConfig, config_from_env
 from double_miroir.app.conversation.intake import IntentRoute, run_intake
@@ -419,6 +420,10 @@ class ConversationService:
         working = self.orchestrator.working_memory(run.id)
         working["bound_model"] = pack.model
         working["effort"] = effort_norm
+        resolved_effort = resolve_effort(
+            effort_norm, provider=pack.provider, model=pack.model
+        )
+        working["effort_resolved"] = resolved_effort.as_dict()
         working["connection_id"] = str(conn.id) if conn else None
         working["connection_revision"] = int(conn.revision) if conn else None
         working["portable_switch"] = portable_switch
@@ -452,6 +457,8 @@ class ConversationService:
                 "model": pack.model,
                 "wire_id": f"{pack.provider}::{pack.model}",
                 "effort": effort_norm,
+                "effort_resolved": resolved_effort.resolved,
+                "effort_display": dict(resolved_effort.display),
                 "connection_id": str(conn.id) if conn else None,
                 "connection_revision": int(conn.revision) if conn else None,
                 "tool_dialect": pack.tool_dialect,
@@ -530,6 +537,10 @@ class ConversationService:
             "main_max_tokens": capped_out,
             "recent_turns_keep": self.inference.recent_turns_keep,
             "context_tokens": ctx_tokens,
+            "effort": effort_norm,
+            "effort_resolved": resolved_effort.resolved,
+            "effort_wire": dict(resolved_effort.wire),
+            "effort_display": dict(resolved_effort.display),
         }
         if debate_providers:
             working["debate_providers"] = list(debate_providers)
@@ -1096,10 +1107,43 @@ class ConversationService:
         messages.append({"role": "user", "layer": "current", "content": current})
         return messages
 
+    def _seed_attachment_files(self, run_id: UUID) -> None:
+        """Expose uploaded pieces to files.read by filename and attachment id."""
+        run = self.orchestrator.get(run_id)
+        working = self.orchestrator.working_memory(run_id)
+        raw_ids = list(working.get("attachment_ids") or [])
+        if not raw_ids and run.user_message_id:
+            raw_ids = [
+                str(a) for a in (self._pending_attachments.get(run.user_message_id) or [])
+            ]
+        if not raw_ids:
+            return
+        files_tool = getattr(self.tools, "files", None)
+        if files_tool is None or not hasattr(files_tool, "put_fixture"):
+            return
+        seeded: list[str] = []
+        for raw in raw_ids:
+            try:
+                aid = UUID(str(raw))
+                record, blob = self.attachments.download(aid, actor=run.profile_id)
+            except Exception:  # noqa: BLE001
+                continue
+            files_tool.put_fixture(record.filename, blob, alias=str(aid))
+            seeded.append(record.filename)
+        if seeded:
+            working["attachment_files_seeded"] = seeded
+            self.orchestrator.journal.append(
+                run_id,
+                "attachments.seeded_for_tools",
+                state=run.state,
+                payload={"filenames": seeded, "count": len(seeded)},
+            )
+
     def _tool_loop(self, run_id: UUID, intent: IntentRoute) -> Iterator[RunEvent]:
         """One ReAct tool cycle: SELECT → AUTHORIZE → ACT (parallel) → OBSERVE → VERIFY."""
         run = self.orchestrator.get(run_id)
         working = self.orchestrator.working_memory(run_id)
+        self._seed_attachment_files(run_id)
         tool_names = intent.tool_names()[: self.inference.max_tool_iterations]
         working["selected_tools"] = tool_names
 
@@ -1111,7 +1155,8 @@ class ConversationService:
         yield self._latest_transition_event(run_id, RunState.ACT)
 
         observations: list[dict[str, Any]] = []
-        for name in tool_names:
+        for i, name in enumerate(tool_names):
+            call_id = f"{run_id}:{name}:{i+1}"
             payload: dict[str, Any] = {
                 "query": str(working.get("rewritten_query") or run.goal),
                 "run_id": str(run_id),
@@ -1120,19 +1165,29 @@ class ConversationService:
             }
             # files.read needs a filename; skip gracefully when absent.
             if name.startswith("files.") and "filename" not in payload:
-                payload["filename"] = str(working.get("rewritten_query") or "note.txt")
+                seeded = list(working.get("attachment_files_seeded") or [])
+                payload["filename"] = seeded[0] if seeded else str(
+                    working.get("rewritten_query") or "note.txt"
+                )
             try:
                 invocation = self.tools.invoker.invoke(
-                    name, payload, run_id=run_id, idempotency_key=f"{run_id}:{name}:1"
+                    name, payload, run_id=run_id, idempotency_key=call_id
                 )
                 obs = {
                     "tool": name,
+                    "call_id": call_id,
                     "ok": True,
                     "output": invocation.output,
                     "untrusted": True,
                 }
             except Exception as exc:
-                obs = {"tool": name, "ok": False, "error": str(exc), "untrusted": True}
+                obs = {
+                    "tool": name,
+                    "call_id": call_id,
+                    "ok": False,
+                    "error": str(exc),
+                    "untrusted": True,
+                }
             observations.append(obs)
             self.orchestrator.journal.append(
                 run_id,
@@ -1179,6 +1234,7 @@ class ConversationService:
         main_max_tokens = int(
             locked.get("main_max_tokens", self.inference.main.max_tokens)
         )
+        effort_options = dict(locked.get("effort_wire") or {})
 
         # Optional light debate: collect peer replies then moderate (§9).
         debate_providers = list(working.get("debate_providers") or [])
@@ -1193,6 +1249,7 @@ class ConversationService:
                     messages,
                     temperature=main_temperature,
                     max_tokens=main_max_tokens,
+                    options=effort_options or None,
                 ):
                     if chunk.done or chunk.internal or chunk.tool_calls:
                         continue
@@ -1247,134 +1304,74 @@ class ConversationService:
             # Dialect follows the auto-applied pack — no manual switch.
             tools_payload = prepare_tools_for_pack(pack, tool_defs) or None
 
+        # Seed uploaded attachments into files.read before any tool cycle.
+        self._seed_attachment_files(run_id)
+
         parts: list[str] = []
         index = 0
         finish_reason = "stop"
         usage: dict[str, Any] = {}
-        pending_tools: list[ToolCallDelta] = []
-        for chunk in provider.stream(
-            messages,
-            cancel_check=lambda: self.orchestrator.get(run_id).cancel_requested,
-            temperature=main_temperature,
-            max_tokens=main_max_tokens,
-            tools=tools_payload or None,
-            tool_choice="auto" if tools_payload else None,
-        ):
-            if self.orchestrator.get(run_id).cancel_requested:
-                break
-            if chunk.internal:
-                # Filter reasoning / internal — journal only, never user tokens.
-                self.orchestrator.journal.append(
-                    run_id,
-                    "message.internal",
-                    state=RunState.SYNTHESIZE,
-                    payload={"chars": len(chunk.text)},
-                )
-                continue
-            if chunk.done:
-                finish_reason = chunk.finish_reason or finish_reason
-                usage = chunk.usage or usage
-                pending_tools = list(chunk.tool_calls or [])
-                transmitted = sum(len(str(m.get("content") or "")) for m in messages)
-                usage_entry = self._record_usage(
-                    run_id,
-                    raw=usage,
-                    kind="main",
-                    transmitted_chars=transmitted,
-                )
-                yield self.orchestrator.journal.append(
-                    run_id,
-                    "message.token_done",
-                    state=RunState.SYNTHESIZE,
-                    payload={
-                        "usage": usage,
-                        "usage_normalized": usage_entry,
-                        "finish_reason": finish_reason,
-                    },
-                )
-                break
-            if chunk.tool_calls:
-                # Tool calls are not shown to the user.
-                continue
-            if not chunk.text:
-                continue
-            parts.append(chunk.text)
-            self._stream_buffers[run_id] = "".join(parts)
-            yield self.orchestrator.journal.append(
-                run_id,
-                "message.token",
-                state=RunState.SYNTHESIZE,
-                payload={"text": chunk.text, "index": index},
-            )
-            index += 1
-
-        # If the main model requested more tools mid-synthesis, execute once via
-        # the same typed invoker (still no second harness).
-        if pending_tools and finish_reason == "tool_calls":
-            observations: list[dict[str, Any]] = []
-            for tc in pending_tools[: self.inference.max_tool_iterations]:
-                try:
-                    args = json.loads(tc.arguments or "{}")
-                except json.JSONDecodeError:
-                    args = {"raw": tc.arguments}
-                try:
-                    invocation = self.tools.invoker.invoke(
-                        tc.name,
-                        args if isinstance(args, dict) else {"value": args},
-                        run_id=run_id,
-                        idempotency_key=f"{run_id}:{tc.id or tc.name}",
-                    )
-                    obs = {
-                        "tool": tc.name,
-                        "ok": True,
-                        "output": invocation.output,
-                        "untrusted": True,
-                    }
-                except Exception as exc:
-                    obs = {
-                        "tool": tc.name,
-                        "ok": False,
-                        "error": str(exc),
-                        "untrusted": True,
-                    }
-                observations.append(obs)
-                self.orchestrator.journal.append(
-                    run_id,
-                    "tool.observation",
-                    state=RunState.SYNTHESIZE,
-                    payload=obs,
-                )
-            # Dialect-correct continuation: assistant tool-call block THEN results.
-            cont = continuation_after_tools(
-                pack, tool_calls=pending_tools, observations=observations
-            )
-            messages.extend(cont)
-            working["provider_messages"] = messages
-            # One follow-up synthesis without tools — never emit tokens after a
-            # second token_done for this turn's first stream.
-            follow_done = False
+        # Lot 4: up to two dependent tool cycles (call-id correlated), then a
+        # final synthesis without tools.
+        max_tool_rounds = min(2, max(1, int(self.inference.max_tool_iterations)))
+        allow_tools = bool(tools_payload)
+        for tool_round in range(max_tool_rounds + 1):
+            pending_tools: list[ToolCallDelta] = []
+            round_done = False
+            stream_tools = tools_payload if allow_tools and tool_round < max_tool_rounds else None
             for chunk in provider.stream(
                 messages,
                 cancel_check=lambda: self.orchestrator.get(run_id).cancel_requested,
                 temperature=main_temperature,
                 max_tokens=main_max_tokens,
+                tools=stream_tools or None,
+                tool_choice="auto" if stream_tools else None,
+                options=effort_options or None,
             ):
-                if follow_done:
+                if self.orchestrator.get(run_id).cancel_requested:
+                    round_done = True
                     break
-                if chunk.done or chunk.internal:
-                    if chunk.done:
-                        usage = chunk.usage or usage
-                        follow_done = True
-                        yield self.orchestrator.journal.append(
-                            run_id,
-                            "message.token_done",
-                            state=RunState.SYNTHESIZE,
-                            payload={
-                                "usage": usage,
-                                "finish_reason": chunk.finish_reason or "stop",
-                                "after_tools": True,
-                            },
-                        )
+                if chunk.internal:
+                    # Filter reasoning / internal — journal only, never user tokens.
+                    self.orchestrator.journal.append(
+                        run_id,
+                        "message.internal",
+                        state=RunState.SYNTHESIZE,
+                        payload={
+                            "chars": len(chunk.text),
+                            "kind": "thought",
+                            "effort": locked.get("effort_resolved") or working.get("effort"),
+                        },
+                    )
+                    continue
+                if chunk.done:
+                    finish_reason = chunk.finish_reason or finish_reason
+                    usage = chunk.usage or usage
+                    pending_tools = list(chunk.tool_calls or [])
+                    transmitted = sum(len(str(m.get("content") or "")) for m in messages)
+                    usage_entry = self._record_usage(
+                        run_id,
+                        raw=usage,
+                        kind="main" if tool_round == 0 else "main_after_tools",
+                        transmitted_chars=transmitted,
+                    )
+                    yield self.orchestrator.journal.append(
+                        run_id,
+                        "message.token_done",
+                        state=RunState.SYNTHESIZE,
+                        payload={
+                            "usage": usage,
+                            "usage_normalized": usage_entry,
+                            "finish_reason": finish_reason,
+                            "after_tools": tool_round > 0,
+                            "effort": locked.get("effort_resolved") or working.get("effort"),
+                            "tool_round": tool_round,
+                        },
+                    )
+                    round_done = True
+                    break
+                if chunk.tool_calls:
+                    # Tool calls are not shown to the user.
                     continue
                 if not chunk.text:
                     continue
@@ -1387,6 +1384,81 @@ class ConversationService:
                     payload={"text": chunk.text, "index": index},
                 )
                 index += 1
+
+            if not round_done:
+                break
+            if not (
+                pending_tools
+                and finish_reason == "tool_calls"
+                and tool_round < max_tool_rounds
+            ):
+                break
+
+            observations: list[dict[str, Any]] = []
+            for tc in pending_tools[: self.inference.max_tool_iterations]:
+                call_id = (tc.id or "").strip() or f"call_{tc.name}_{len(observations)+1}"
+                try:
+                    args = json.loads(tc.arguments or "{}")
+                except json.JSONDecodeError:
+                    args = {"raw": tc.arguments}
+                if isinstance(args, dict):
+                    args.setdefault("run_id", str(run_id))
+                    run = self.orchestrator.get(run_id)
+                    args.setdefault("profile_id", str(run.profile_id))
+                    if run.project_id:
+                        args.setdefault("project_id", str(run.project_id))
+                try:
+                    invocation = self.tools.invoker.invoke(
+                        tc.name,
+                        args if isinstance(args, dict) else {"value": args},
+                        run_id=run_id,
+                        idempotency_key=f"{run_id}:{call_id}",
+                    )
+                    obs = {
+                        "tool": tc.name,
+                        "call_id": call_id,
+                        "ok": True,
+                        "output": invocation.output,
+                        "untrusted": True,
+                    }
+                except Exception as exc:
+                    obs = {
+                        "tool": tc.name,
+                        "call_id": call_id,
+                        "ok": False,
+                        "error": str(exc),
+                        "untrusted": True,
+                    }
+                observations.append(obs)
+                self.orchestrator.journal.append(
+                    run_id,
+                    "tool.observation",
+                    state=RunState.SYNTHESIZE,
+                    payload=obs,
+                )
+            # Dialect-correct continuation: assistant tool-call block THEN results,
+            # matched by call id (two same-tool calls ≠ last observation twice).
+            stamped = [
+                ToolCallDelta(
+                    id=(tc.id or "").strip() or observations[i]["call_id"],
+                    name=tc.name,
+                    arguments=tc.arguments,
+                    thought_signature=getattr(tc, "thought_signature", "") or "",
+                )
+                for i, tc in enumerate(pending_tools[: len(observations)])
+            ]
+            cont = continuation_after_tools(
+                pack, tool_calls=stamped, observations=observations
+            )
+            messages.extend(cont)
+            working["provider_messages"] = messages
+            working.setdefault("tool_rounds", []).append(
+                {
+                    "round": tool_round,
+                    "calls": [o["call_id"] for o in observations],
+                    "tools": [o["tool"] for o in observations],
+                }
+            )
 
         self._stream_buffers[run_id] = "".join(parts)
 
@@ -1886,6 +1958,14 @@ class ConversationService:
                     f"{run.provider}::{run.model}" if run.provider and run.model else None
                 ),
                 "effort": working.get("effort"),
+                "effort_resolved": (working.get("locked_inference") or {}).get(
+                    "effort_resolved"
+                )
+                or (working.get("effort_resolved") or {}).get("resolved"),
+                "effort_display": (working.get("locked_inference") or {}).get(
+                    "effort_display"
+                )
+                or (working.get("effort_resolved") or {}).get("display"),
                 "artifact_ids": [str(r.artifact_id) for r in refs],
                 "citation_count": len(citation_refs),
                 "lineage_kind": lineage_kind,

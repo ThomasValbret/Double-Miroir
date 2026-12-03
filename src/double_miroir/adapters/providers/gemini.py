@@ -22,6 +22,7 @@ from double_miroir.adapters.providers.errors import (
     ProviderTimeoutError,
     map_http_error,
 )
+from double_miroir.adapters.providers.finish import normalize_finish_reason
 
 
 def _to_gemini_contents(
@@ -43,6 +44,62 @@ def _to_gemini_contents(
         gem_role = "model" if role in {"assistant", "model"} else "user"
         contents.append({"role": gem_role, "parts": [{"text": content}]})
     return system, contents
+
+
+def _part_is_thought(part: dict[str, Any]) -> bool:
+    """Gemini thought parts must never surface as visible user text."""
+    if part.get("thought") is True:
+        return True
+    if str(part.get("thought") or "").lower() in {"true", "1", "yes"}:
+        return True
+    return False
+
+
+def _extract_parts(
+    data: dict[str, Any],
+    *,
+    call_counter_start: int = 0,
+) -> tuple[list[str], list[str], list[ToolCallDelta], str]:
+    """Return (visible_texts, thought_texts, tool_calls, raw_finish)."""
+    text_parts: list[str] = []
+    thought_parts: list[str] = []
+    tool_calls: list[ToolCallDelta] = []
+    raw_finish = ""
+    counter = call_counter_start
+    for cand in data.get("candidates") or []:
+        fr = cand.get("finishReason") or cand.get("finish_reason")
+        if fr:
+            raw_finish = str(fr)
+        content = cand.get("content") or {}
+        for part in content.get("parts") or []:
+            if "text" in part and part["text"] is not None:
+                piece = str(part["text"])
+                if _part_is_thought(part):
+                    thought_parts.append(piece)
+                else:
+                    text_parts.append(piece)
+            fc = part.get("functionCall") or part.get("function_call")
+            if fc:
+                counter += 1
+                name = str(fc.get("name") or "")
+                # Unique call id — never collapse two same-name calls onto one id.
+                raw_id = str(fc.get("id") or "").strip()
+                call_id = raw_id or f"call_{name or 'tool'}_{counter}"
+                sig = str(
+                    part.get("thoughtSignature")
+                    or part.get("thought_signature")
+                    or fc.get("thoughtSignature")
+                    or ""
+                )
+                tool_calls.append(
+                    ToolCallDelta(
+                        id=call_id,
+                        name=name,
+                        arguments=json.dumps(fc.get("args") or fc.get("arguments") or {}),
+                        thought_signature=sig,
+                    )
+                )
+    return text_parts, thought_parts, tool_calls, raw_finish
 
 
 class GeminiProvider:
@@ -78,16 +135,25 @@ class GeminiProvider:
         temperature: float | None,
         max_tokens: int | None,
         tools: list[dict[str, Any]] | None,
+        options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         system, contents = _to_gemini_contents(messages)
         body: dict[str, Any] = {"contents": contents}
         if system:
             body["systemInstruction"] = {"parts": system}
         gen: dict[str, Any] = {}
-        if temperature is not None:
-            gen["temperature"] = temperature
+        opts = dict(options or {})
+        temp = temperature
+        if temp is None and "temperature_hint" in opts:
+            temp = float(opts["temperature_hint"])
+        if temp is not None:
+            gen["temperature"] = temp
         if max_tokens is not None:
             gen["maxOutputTokens"] = max_tokens
+        # Lot 4: thinkingConfig from resolved effort.
+        thinking = opts.get("thinkingConfig")
+        if isinstance(thinking, dict):
+            gen["thinkingConfig"] = thinking
         if gen:
             body["generationConfig"] = gen
         if tools:
@@ -114,6 +180,7 @@ class GeminiProvider:
             temperature=request.temperature,
             max_tokens=request.max_tokens,
             tools=request.tools,
+            options=request.options,
         )
         try:
             with httpx.Client(timeout=self.timeout) as client:
@@ -132,27 +199,17 @@ class GeminiProvider:
         if resp.status_code >= 400:
             raise map_http_error(self._pack.provider, resp.status_code, resp.text)
         data = resp.json()
-        text_parts: list[str] = []
-        tool_calls: list[ToolCallDelta] = []
-        for cand in data.get("candidates") or []:
-            content = cand.get("content") or {}
-            for part in content.get("parts") or []:
-                if "text" in part:
-                    text_parts.append(str(part["text"]))
-                fc = part.get("functionCall")
-                if fc:
-                    tool_calls.append(
-                        ToolCallDelta(
-                            id=str(fc.get("name") or "call"),
-                            name=str(fc.get("name") or ""),
-                            arguments=json.dumps(fc.get("args") or {}),
-                        )
-                    )
+        text_parts, _thoughts, tool_calls, raw_finish = _extract_parts(data)
+        finish = normalize_finish_reason(
+            raw_finish,
+            provider="gemini",
+            has_tool_calls=bool(tool_calls),
+        )
         return CompletionResult(
             text="".join(text_parts),
             tool_calls=tool_calls,
             usage=dict(data.get("usageMetadata") or {}),
-            finish_reason="tool_calls" if tool_calls else "stop",
+            finish_reason=finish,
             raw=data if isinstance(data, dict) else {},
         )
 
@@ -165,14 +222,21 @@ class GeminiProvider:
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]:
         del tool_choice
         body = self._body(
-            messages, temperature=temperature, max_tokens=max_tokens, tools=tools
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tools=tools,
+            options=options,
         )
         index = 0
         tool_calls: list[ToolCallDelta] = []
         usage: dict[str, Any] = {}
+        raw_finish = ""
+        call_counter = 0
         try:
             with httpx.Client(timeout=self.timeout) as client:
                 with client.stream("POST", self._model_url(stream=True), json=body) as resp:
@@ -193,23 +257,23 @@ class GeminiProvider:
                             continue
                         if data.get("usageMetadata"):
                             usage = dict(data["usageMetadata"])
-                        for cand in data.get("candidates") or []:
-                            content = cand.get("content") or {}
-                            for part in content.get("parts") or []:
-                                if "text" in part and part["text"]:
-                                    yield StreamChunk(
-                                        text=str(part["text"]), index=index, done=False
-                                    )
-                                    index += 1
-                                fc = part.get("functionCall")
-                                if fc:
-                                    tool_calls.append(
-                                        ToolCallDelta(
-                                            id=str(fc.get("name") or "call"),
-                                            name=str(fc.get("name") or ""),
-                                            arguments=json.dumps(fc.get("args") or {}),
-                                        )
-                                    )
+                        texts, thoughts, new_calls, fr = _extract_parts(
+                            data, call_counter_start=call_counter
+                        )
+                        call_counter += len(new_calls)
+                        if fr:
+                            raw_finish = fr
+                        for thought in thoughts:
+                            if thought:
+                                yield StreamChunk(
+                                    text=thought, index=index, done=False, internal=True
+                                )
+                                index += 1
+                        for text in texts:
+                            if text:
+                                yield StreamChunk(text=text, index=index, done=False)
+                                index += 1
+                        tool_calls.extend(new_calls)
         except httpx.TimeoutException as exc:
             raise ProviderTimeoutError(
                 f"{self._pack.provider} timeout", provider=self._pack.provider
@@ -224,13 +288,18 @@ class GeminiProvider:
                 code="transport",
             ) from exc
 
+        finish = normalize_finish_reason(
+            raw_finish,
+            provider="gemini",
+            has_tool_calls=bool(tool_calls),
+        )
         yield StreamChunk(
             text="",
             index=index,
             done=True,
             usage=usage,
             tool_calls=tool_calls,
-            finish_reason="tool_calls" if tool_calls else "stop",
+            finish_reason=finish,
         )
 
     async def astream(
@@ -242,6 +311,7 @@ class GeminiProvider:
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamChunk]:
         for chunk in self.stream(
             messages,
@@ -250,6 +320,7 @@ class GeminiProvider:
             max_tokens=max_tokens,
             tools=tools,
             tool_choice=tool_choice,
+            options=options,
         ):
             yield chunk
 

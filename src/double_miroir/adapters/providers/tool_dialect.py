@@ -65,6 +65,47 @@ def prepare_tools_for_pack(
     return out
 
 
+def _observation_for_call(
+    tc: ToolCallDelta,
+    *,
+    by_id: dict[str, dict[str, Any]],
+    by_name_queues: dict[str, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Bind one tool call to its observation by call id (not by tool name).
+
+    Two parallel calls of the same tool must receive two distinct results.
+    Falls back to FIFO per tool name only when ids are missing on both sides.
+    """
+    call_id = (tc.id or "").strip()
+    if call_id and call_id in by_id:
+        return by_id[call_id]
+    queue = by_name_queues.get(tc.name) or []
+    if queue:
+        return queue.pop(0)
+    return {"ok": False, "error": "missing observation", "tool": tc.name, "call_id": call_id}
+
+
+def _index_observations(
+    tool_calls: list[ToolCallDelta],
+    observations: list[dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    by_id: dict[str, dict[str, Any]] = {}
+    by_name_queues: dict[str, list[dict[str, Any]]] = {}
+    # Prefer explicit call_id / tool_call_id; also align positional when lengths match.
+    for i, obs in enumerate(observations):
+        cid = str(obs.get("call_id") or obs.get("tool_call_id") or "").strip()
+        if not cid and i < len(tool_calls) and (tool_calls[i].id or "").strip():
+            # Positional pairing when the executor forgot to stamp call_id.
+            cid = str(tool_calls[i].id).strip()
+        if cid:
+            by_id[cid] = obs
+            continue  # do not also queue by name — avoids double-binding
+        name = str(obs.get("tool") or obs.get("name") or "")
+        if name:
+            by_name_queues.setdefault(name, []).append(obs)
+    return by_id, by_name_queues
+
+
 def continuation_after_tools(
     pack: CompatibilityPack,
     *,
@@ -74,10 +115,11 @@ def continuation_after_tools(
     """Assistant tool-call turn + tool results in the pack's continuation dialect.
 
     Providers require the correlated assistant tool-call message before tool
-    results; omitting it breaks the next completion.
+    results; omitting it breaks the next completion. Observations are matched
+    by call id so two invocations of the same tool stay distinct.
     """
     dialect = pack.tool_dialect
-    obs_by_name = {str(o.get("tool") or ""): o for o in observations}
+    by_id, by_name_queues = _index_observations(tool_calls, observations)
     messages: list[dict[str, Any]] = []
 
     if dialect == "anthropic-tools":
@@ -97,7 +139,7 @@ def continuation_after_tools(
             )
         messages.append({"role": "assistant", "content": content, "layer": "assistant_tools"})
         for tc in tool_calls:
-            obs = obs_by_name.get(tc.name) or {"ok": False, "error": "missing observation"}
+            obs = _observation_for_call(tc, by_id=by_id, by_name_queues=by_name_queues)
             messages.append(
                 {
                     "role": "user",
@@ -126,21 +168,25 @@ def continuation_after_tools(
                     "args": args if isinstance(args, dict) else {"value": args},
                 }
             }
-            # Preserve optional thought signature when adapters stash it on id.
-            if tc.id and tc.id != tc.name and tc.id.startswith("sig:"):
-                part["thoughtSignature"] = tc.id[4:]
+            sig = (tc.thought_signature or "").strip()
+            if not sig and tc.id and tc.id.startswith("sig:"):
+                sig = tc.id[4:]
+            if sig:
+                part["thoughtSignature"] = sig
             model_parts.append(part)
         messages.append(
             {"role": "model", "parts": model_parts, "layer": "assistant_tools"}
         )
         fn_parts: list[dict[str, Any]] = []
         for tc in tool_calls:
-            obs = obs_by_name.get(tc.name) or {"ok": False, "error": "missing observation"}
+            obs = _observation_for_call(tc, by_id=by_id, by_name_queues=by_name_queues)
             fn_parts.append(
                 {
                     "functionResponse": {
                         "name": tc.name,
                         "response": obs,
+                        # Echo call id for local correlation (ignored by Gemini wire).
+                        "id": tc.id or tc.name,
                     }
                 }
             )
@@ -167,7 +213,7 @@ def continuation_after_tools(
         }
     )
     for tc in tool_calls:
-        obs = obs_by_name.get(tc.name) or {"ok": False, "error": "missing observation"}
+        obs = _observation_for_call(tc, by_id=by_id, by_name_queues=by_name_queues)
         messages.append(
             {
                 "role": "tool",

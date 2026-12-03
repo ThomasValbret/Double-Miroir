@@ -26,6 +26,7 @@ from double_miroir.adapters.providers.errors import (
     ProviderTimeoutError,
     map_http_error,
 )
+from double_miroir.adapters.providers.finish import normalize_finish_reason
 
 
 def _env(name: str, default: str = "") -> str:
@@ -156,12 +157,17 @@ class OpenAICompatibleProvider:
         tools: list[dict[str, Any]] | None,
         tool_choice: str | dict[str, Any] | None,
         response_format: dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        opts = dict(options or {})
+        temp = self.default_temperature if temperature is None else temperature
+        if temperature is None and "temperature_hint" in opts:
+            temp = float(opts["temperature_hint"])
         body: dict[str, Any] = {
             "model": self._pack.model,
             "messages": _flatten_messages(messages),
             "stream": stream,
-            "temperature": self.default_temperature if temperature is None else temperature,
+            "temperature": temp,
         }
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
@@ -171,6 +177,9 @@ class OpenAICompatibleProvider:
             body["parallel_tool_calls"] = True
         if response_format:
             body["response_format"] = response_format
+        # Lot 4: OpenAI reasoning_effort (Responses / o-series / Chat Completions).
+        if opts.get("reasoning_effort"):
+            body["reasoning_effort"] = opts["reasoning_effort"]
         # Lot 3: ask for usage on streaming endpoints that support it.
         if stream:
             body["stream_options"] = {"include_usage": True}
@@ -185,6 +194,7 @@ class OpenAICompatibleProvider:
             tools=request.tools,
             tool_choice=request.tool_choice,
             response_format=request.response_format,
+            options=request.options,
         )
         url = f"{self.base_url}/chat/completions"
         client = self._client_or_new()
@@ -211,11 +221,16 @@ class OpenAICompatibleProvider:
 
         choice = (data.get("choices") or [{}])[0]
         message = choice.get("message") or {}
+        tool_calls = _parse_tool_calls(message.get("tool_calls"))
         return CompletionResult(
             text=str(message.get("content") or ""),
-            tool_calls=_parse_tool_calls(message.get("tool_calls")),
+            tool_calls=tool_calls,
             usage=dict(data.get("usage") or {}),
-            finish_reason=str(choice.get("finish_reason") or "stop"),
+            finish_reason=normalize_finish_reason(
+                str(choice.get("finish_reason") or "stop"),
+                provider=self._pack.provider,
+                has_tool_calls=bool(tool_calls),
+            ),
             raw=data if isinstance(data, dict) else {},
         )
 
@@ -228,6 +243,7 @@ class OpenAICompatibleProvider:
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]:
         body = self._build_body(
             messages,
@@ -236,6 +252,7 @@ class OpenAICompatibleProvider:
             max_tokens=max_tokens,
             tools=tools,
             tool_choice=tool_choice,
+            options=options,
         )
         url = f"{self.base_url}/chat/completions"
         client = self._client_or_new()
@@ -326,7 +343,11 @@ class OpenAICompatibleProvider:
             done=True,
             usage=usage,
             tool_calls=tool_calls,
-            finish_reason=finish_reason or ("tool_calls" if tool_calls else "stop"),
+            finish_reason=normalize_finish_reason(
+                finish_reason or ("tool_calls" if tool_calls else "stop"),
+                provider=self._pack.provider,
+                has_tool_calls=bool(tool_calls),
+            ),
         )
 
     async def astream(
@@ -338,6 +359,7 @@ class OpenAICompatibleProvider:
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamChunk]:
         for chunk in self.stream(
             messages,
@@ -346,6 +368,7 @@ class OpenAICompatibleProvider:
             max_tokens=max_tokens,
             tools=tools,
             tool_choice=tool_choice,
+            options=options,
         ):
             yield chunk
 

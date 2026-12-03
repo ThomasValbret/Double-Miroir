@@ -21,6 +21,7 @@ from double_miroir.adapters.providers.errors import (
     ProviderTimeoutError,
     map_http_error,
 )
+from double_miroir.adapters.providers.finish import normalize_finish_reason
 
 
 def _to_anthropic_messages(
@@ -121,7 +122,9 @@ class AnthropicProvider:
         temperature: float | None,
         max_tokens: int,
         tools: list[dict[str, Any]] | None,
+        options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        opts = dict(options or {})
         system, anth_messages = _to_anthropic_messages(messages)
         body: dict[str, Any] = {
             "model": self._pack.model,
@@ -131,8 +134,17 @@ class AnthropicProvider:
         }
         if system:
             body["system"] = system
-        if temperature is not None:
-            body["temperature"] = temperature
+        temp = temperature
+        if temp is None and "temperature_hint" in opts:
+            temp = float(opts["temperature_hint"])
+        if temp is not None:
+            body["temperature"] = temp
+        # Lot 4: extended thinking / adaptive effort when the pack supports it.
+        thinking = opts.get("thinking")
+        if isinstance(thinking, dict):
+            body["thinking"] = thinking
+            # Thinking models require temperature unset or 1 — drop conflicting hints.
+            body.pop("temperature", None)
         anth_tools = _normalize_anthropic_tools(tools)
         if anth_tools:
             body["tools"] = anth_tools
@@ -150,6 +162,7 @@ class AnthropicProvider:
             temperature=request.temperature,
             max_tokens=request.max_tokens,
             tools=request.tools,
+            options=request.options,
         )
         client, owns = self._client_or_new()
         try:
@@ -190,7 +203,9 @@ class AnthropicProvider:
                     )
                 )
         stop = str(data.get("stop_reason") or "end_turn")
-        finish = "tool_calls" if stop == "tool_use" else "stop"
+        finish = normalize_finish_reason(
+            stop, provider="anthropic", has_tool_calls=bool(tool_calls)
+        )
         return CompletionResult(
             text="".join(text_parts),
             tool_calls=tool_calls,
@@ -208,6 +223,7 @@ class AnthropicProvider:
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]:
         del tool_choice  # Anthropic uses tool_choice differently; default auto.
         body = self._body(
@@ -216,11 +232,12 @@ class AnthropicProvider:
             temperature=temperature,
             max_tokens=max_tokens or 4096,
             tools=tools,
+            options=options,
         )
         index = 0
         tool_acc: dict[int, dict[str, str]] = {}
         current_tool_index = -1
-        finish_reason = "stop"
+        raw_stop = "end_turn"
         usage: dict[str, Any] = {}
         client, owns = self._client_or_new()
         try:
@@ -260,12 +277,22 @@ class AnthropicProvider:
                                     "name": str(block.get("name") or ""),
                                     "arguments": "",
                                 }
+                            elif block.get("type") == "thinking":
+                                # Native thinking block — journal as internal later via empty text marker.
+                                pass
                         elif et == "content_block_delta":
                             delta = data.get("delta") or {}
                             if delta.get("type") == "text_delta":
                                 text = str(delta.get("text") or "")
                                 if text:
                                     yield StreamChunk(text=text, index=index, done=False)
+                                    index += 1
+                            elif delta.get("type") == "thinking_delta":
+                                thought = str(delta.get("thinking") or "")
+                                if thought:
+                                    yield StreamChunk(
+                                        text=thought, index=index, done=False, internal=True
+                                    )
                                     index += 1
                             elif delta.get("type") == "input_json_delta":
                                 if current_tool_index >= 0:
@@ -274,8 +301,8 @@ class AnthropicProvider:
                                     )
                         elif et == "message_delta":
                             delta = data.get("delta") or {}
-                            if delta.get("stop_reason") == "tool_use":
-                                finish_reason = "tool_calls"
+                            if delta.get("stop_reason"):
+                                raw_stop = str(delta.get("stop_reason"))
                             end_usage = dict(data.get("usage") or {})
                             if end_usage:
                                 # Merge without dropping input tokens from message_start.
@@ -310,7 +337,9 @@ class AnthropicProvider:
             done=True,
             usage=usage,
             tool_calls=tool_calls,
-            finish_reason=finish_reason if not tool_calls else "tool_calls",
+            finish_reason=normalize_finish_reason(
+                raw_stop, provider="anthropic", has_tool_calls=bool(tool_calls)
+            ),
         )
 
     async def astream(
@@ -322,6 +351,7 @@ class AnthropicProvider:
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamChunk]:
         for chunk in self.stream(
             messages,
@@ -330,6 +360,7 @@ class AnthropicProvider:
             max_tokens=max_tokens,
             tools=tools,
             tool_choice=tool_choice,
+            options=options,
         ):
             yield chunk
 

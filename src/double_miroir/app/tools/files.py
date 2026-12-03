@@ -161,10 +161,15 @@ class FileReadTool:
         self.evidence = evidence
         # filename -> bytes (demo / test fixture store)
         self._files: dict[str, bytes] = {}
+        # alias (e.g. attachment_id) → canonical filename for format detection
+        self._aliases: dict[str, str] = {}
         self._pipeline = pipeline
 
-    def put_fixture(self, filename: str, content: bytes) -> None:
+    def put_fixture(self, filename: str, content: bytes, *, alias: str | None = None) -> None:
         self._files[filename] = content
+        if alias:
+            self._aliases[str(alias)] = filename
+            self._files[str(alias)] = content
 
     def _pipeline_or_default(self, *, max_chars: int) -> Any:
         if self._pipeline is not None:
@@ -182,23 +187,41 @@ class FileReadTool:
 
     def read(
         self,
-        filename: str,
+        filename: str = "",
         *,
+        attachment_id: str | None = None,
         run_id: UUID | None = None,
         profile_id: UUID | None = None,
         project_id: UUID | None = None,
         max_chars: int = 8_000,
     ) -> dict[str, Any]:
-        assert_untrusted_payload({"filename": filename}, source="files.read")
-        content = self._files.get(filename)
+        assert_untrusted_payload(
+            {"filename": filename, "attachment_id": attachment_id},
+            source="files.read",
+        )
+        key = (attachment_id or "").strip() or (filename or "").strip()
+        content = self._files.get(key) if key else None
+        if content is None and filename and attachment_id:
+            content = self._files.get(filename)
         if content is None:
             return {
                 "ok": False,
                 "untrusted": True,
                 "tool": "files.read",
                 "error": "not_found",
-                "filename": filename,
+                "filename": filename or key,
+                "attachment_id": attachment_id,
             }
+        # Resolve a real filename for MIME/format detection (UUID aliases alone are unknown).
+        display = (filename or "").strip()
+        if attachment_id and str(attachment_id) in self._aliases:
+            display = self._aliases[str(attachment_id)]
+        elif not display or "." not in display:
+            for cand, blob in self._files.items():
+                if blob is content and cand != key and "." in cand:
+                    display = cand
+                    break
+        filename = display or key
         detection = detect_format(filename, content=content)
         fmt = FileFormat(detection["format"])
         # Prefer the shared attachment pipeline (segments + head/tail).
@@ -286,7 +309,12 @@ class FileReadTool:
             profile_raw = payload.get("profile_id")
             project_raw = payload.get("project_id")
             return self.read(
-                str(payload.get("filename", "")),
+                str(payload.get("filename") or ""),
+                attachment_id=(
+                    str(payload.get("attachment_id"))
+                    if payload.get("attachment_id")
+                    else None
+                ),
                 run_id=UUID(str(run_raw)) if run_raw else None,
                 profile_id=UUID(str(profile_raw)) if profile_raw else None,
                 project_id=UUID(str(project_raw)) if project_raw else None,
