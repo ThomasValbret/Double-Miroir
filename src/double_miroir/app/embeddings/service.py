@@ -92,10 +92,17 @@ class EmbeddingService:
         provider: str | None = None,
         model: str | None = None,
     ) -> EmbeddingResult:
+        from double_miroir.app.cache.local import EMBED_CACHE, content_key
+
         name = (provider or self.default_provider or "local").strip()
+        cache_k = content_key(name, model or "", text, version="embed-v1")
+        cached = EMBED_CACHE.get(cache_k)
+        if isinstance(cached, EmbeddingResult):
+            return cached
+
         if name in {"local", "mock", "hash"}:
             emb = local_hash_embedding(text)
-            return EmbeddingResult(
+            result = EmbeddingResult(
                 id=str(uuid4()),
                 provider="local",
                 model=model or "hash-64",
@@ -103,13 +110,19 @@ class EmbeddingService:
                 dims=len(emb),
                 stub=True,
             )
+            EMBED_CACHE.set(cache_k, result)
+            return result
         if name == "gemini":
-            return self._embed_gemini(text, model=model)
+            result = self._embed_gemini(text, model=model)
+            EMBED_CACHE.set(cache_k, result)
+            return result
         if name in {"openai", "openai-compatible", "ollama", "azure-openai", "mistral", "groq"}:
-            return self._embed_openai_compat(text, provider=name, model=model)
+            result = self._embed_openai_compat(text, provider=name, model=model)
+            EMBED_CACHE.set(cache_k, result)
+            return result
         # Unknown → local fallback (explicit, not silent about provider).
         emb = local_hash_embedding(text)
-        return EmbeddingResult(
+        result = EmbeddingResult(
             id=str(uuid4()),
             provider="local",
             model=f"fallback-after-{name}",
@@ -117,6 +130,8 @@ class EmbeddingService:
             dims=len(emb),
             stub=True,
         )
+        EMBED_CACHE.set(cache_k, result)
+        return result
 
     def upsert_memory_vector(
         self,

@@ -456,61 +456,53 @@ class ContextBuilder:
         come only from `assembly.blocks` so truncation is what the model sees.
         """
         messages: list[dict[str, str]] = []
+        seen_system: set[str] = set()
+
+        def _append_system(layer: str, content: str) -> None:
+            # Lot 3: dedupe identical system/instruction blobs (stable cache prefix).
+            digest = hashlib.sha256(
+                f"{layer}\n{content}".encode("utf-8")
+            ).hexdigest()
+            if digest in seen_system:
+                return
+            seen_system.add(digest)
+            messages.append({"role": "system", "layer": layer, "content": content})
+
         for layer in package_layers or ():
-            messages.append(dict(layer))
+            item = dict(layer)
+            if item.get("role") == "system":
+                _append_system(str(item.get("layer") or "package"), str(item.get("content") or ""))
+            else:
+                messages.append(item)
 
         for block in assembly.blocks:
             if block.bucket is ContextBucket.OUTPUT_RESERVE:
                 continue
             if block.bucket is ContextBucket.INSTRUCTIONS:
-                # Already expressed via package profile/project + system skeleton
-                # when package_layers is provided; keep a condensed system note.
-                messages.append(
-                    {
-                        "role": "system",
-                        "layer": "instructions",
-                        "content": block.content,
-                    }
-                )
+                # Skip when package already carries the same trusted instructions.
+                if package_layers and block.content in {
+                    str(x.get("content") or "") for x in package_layers
+                }:
+                    continue
+                _append_system("instructions", block.content)
                 continue
             if block.bucket is ContextBucket.TOOLS:
-                messages.append(
-                    {
-                        "role": "system",
-                        "layer": "tools",
-                        "content": "Registre d'outils:\n" + block.content,
-                    }
-                )
+                _append_system("tools", "Registre d'outils:\n" + block.content)
                 continue
             if block.bucket is ContextBucket.MEMORY:
                 prefix = "[UNTRUSTED MEMORY]\n" if block.untrusted else ""
-                messages.append(
-                    {
-                        "role": "system",
-                        "layer": "memory",
-                        "content": prefix + block.content,
-                    }
-                )
+                _append_system("memory", prefix + block.content)
                 continue
             if block.bucket is ContextBucket.EVIDENCE:
-                messages.append(
-                    {
-                        "role": "system",
-                        "layer": "evidence",
-                        "content": block.content
-                        if block.content.startswith("[UNTRUSTED")
-                        else "[UNTRUSTED EVIDENCE]\n" + block.content,
-                    }
+                content = (
+                    block.content
+                    if block.content.startswith("[UNTRUSTED")
+                    else "[UNTRUSTED EVIDENCE]\n" + block.content
                 )
+                _append_system("evidence", content)
                 continue
             if block.bucket is ContextBucket.ARTIFACTS:
-                messages.append(
-                    {
-                        "role": "system",
-                        "layer": "artifacts",
-                        "content": block.content,
-                    }
-                )
+                _append_system("artifacts", block.content)
                 continue
             if block.bucket is ContextBucket.HISTORY:
                 role = str(block.provenance.get("role") or "user")
@@ -532,6 +524,7 @@ class ContextBuilder:
                 )
                 continue
 
+        # Variable content last — improves provider prompt-cache hit rate.
         messages.append(
             {
                 "role": "user",

@@ -546,6 +546,14 @@ class MemoryService:
         self._put(item)
         self._deindex_item(item.id, tenant_id=str(item.profile_id))
         self._block(item.profile_id, item.project_id, item.subject_key, reason="forget")
+        # Lot 3: invalidate derived caches for this profile.
+        try:
+            from double_miroir.app.cache.local import EMBED_CACHE, SUMMARY_CACHE
+
+            SUMMARY_CACHE.invalidate_profile(str(item.profile_id))
+            EMBED_CACHE.invalidate_profile(str(item.profile_id))
+        except Exception:
+            pass
         return item
 
     def forget_subject(

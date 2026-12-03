@@ -22,7 +22,15 @@ from double_miroir.adapters.providers.tool_dialect import (
     prepare_tools_for_pack,
 )
 from double_miroir.app.context.builder import ContextBuilder, token_budget_for_context_window
-from double_miroir.app.conversation.compaction import compact_history, split_history
+from double_miroir.app.cache.local import SUMMARY_CACHE
+from double_miroir.app.conversation.compaction import (
+    cached_summary_for,
+    compact_history,
+    local_title_from_exchange,
+    split_history,
+    store_summary,
+)
+from double_miroir.app.usage import apply_usage_to_budget, normalize_usage
 from double_miroir.app.conversation.debate import DebateTurn, moderate_debate
 from double_miroir.app.conversation.inference import ChatInferenceConfig, config_from_env
 from double_miroir.app.conversation.intake import IntentRoute, run_intake
@@ -134,6 +142,9 @@ class ConversationService:
         self._pending_attachments: dict[UUID, list[UUID]] = {}
         # run_id → model-bound provider (connection ≠ model)
         self._run_bound_providers: dict[UUID, Any] = {}
+        # conversation_id → last compaction summary (Lot 3 cache mirror)
+        self._compaction_by_conv: dict[UUID, str] = {}
+        self._usage_ledger: list[dict[str, Any]] = []
 
 
     def _ensure_memory_recall_tool(self) -> None:
@@ -747,9 +758,12 @@ class ConversationService:
             self.orchestrator.advance(run_id, target)
             yield self._latest_transition_event(run_id, target)
             if target is RunState.COMMIT_MEMORY:
-                yield self._queue_async_end_of_turn(run_id)
+                # Local title immediately; heavy aux after finalize (Lot 3).
+                yield self._queue_local_title(run_id)
 
         self._finalize_assistant_message(run_id)
+        # Aux extraction / suggestions / delta compaction — off critical path.
+        self._spawn_end_of_turn_aux(run_id)
 
     # --- intake / context / tools / synthesize -------------------------------
 
@@ -837,18 +851,30 @@ class ConversationService:
         enable_compaction = bool(
             locked.get("enable_compaction", self.inference.enable_compaction)
         )
+        after_commit = bool(
+            getattr(self.inference, "compaction_after_commit", True)
+        )
         summary = ""
         if enable_compaction and old:
-            aux = self.gateway.resolve_aux(
-                locked.get("aux_provider") or self.inference.aux_provider
-            )
-            summary = compact_history(
-                aux,
-                old_messages=old,
-                params=self.inference.compaction,
-                enabled=True,
-            )
-            working["aux_calls"] = int(working.get("aux_calls") or 0) + 1
+            # Critical path: reuse cached / prior summary — no aux LLM here when
+            # compaction_after_commit (Lot 3).
+            summary = cached_summary_for(
+                conversation_id=run.conversation_id, old_messages=old
+            ) or self._compaction_by_conv.get(run.conversation_id, "")
+            if not after_commit and not summary:
+                aux = self.gateway.resolve_aux(
+                    locked.get("aux_provider") or self.inference.aux_provider
+                )
+                summary = compact_history(
+                    aux,
+                    old_messages=old,
+                    params=self.inference.compaction,
+                    enabled=True,
+                    conversation_id=run.conversation_id,
+                    profile_id=run.profile_id,
+                )
+                working["aux_calls"] = int(working.get("aux_calls") or 0) + 1
+            working["compaction_pending_old_ids"] = [str(m.id) for m in old]
         working["compaction_summary"] = summary
 
         memory_query = str(working.get("rewritten_query") or run.goal)
@@ -1249,11 +1275,22 @@ class ConversationService:
                 finish_reason = chunk.finish_reason or finish_reason
                 usage = chunk.usage or usage
                 pending_tools = list(chunk.tool_calls or [])
+                transmitted = sum(len(str(m.get("content") or "")) for m in messages)
+                usage_entry = self._record_usage(
+                    run_id,
+                    raw=usage,
+                    kind="main",
+                    transmitted_chars=transmitted,
+                )
                 yield self.orchestrator.journal.append(
                     run_id,
                     "message.token_done",
                     state=RunState.SYNTHESIZE,
-                    payload={"usage": usage, "finish_reason": finish_reason},
+                    payload={
+                        "usage": usage,
+                        "usage_normalized": usage_entry,
+                        "finish_reason": finish_reason,
+                    },
                 )
                 break
             if chunk.tool_calls:
@@ -1353,14 +1390,49 @@ class ConversationService:
 
         self._stream_buffers[run_id] = "".join(parts)
 
-    def _queue_async_end_of_turn(self, run_id: UUID) -> RunEvent:
-        """Title/suggestions + memory extract — same process, async semantics."""
+    def _queue_local_title(self, run_id: UUID) -> RunEvent:
+        """Commit-time local title — no aux model on the critical path."""
+        run = self.orchestrator.get(run_id)
+        working = self.orchestrator.working_memory(run_id)
+        text = self._stream_buffers.get(run_id, "")
+        exchange = f"USER: {working.get('raw_user_message') or run.goal}\nASSISTANT: {text}"
+        title = local_title_from_exchange(exchange) if self.inference.local_title else ""
+        result = dict(self._postprocess.get(run_id) or {})
+        if title:
+            result["title"] = title
+            result["title_source"] = "local"
+        self._postprocess[run_id] = result
+        working["postprocess"] = result
+        return self.orchestrator.journal.append(
+            run_id,
+            "run.postprocess",
+            state=RunState.COMMIT_MEMORY,
+            payload={
+                "title": result.get("title"),
+                "title_source": result.get("title_source", "local"),
+                "deferred_aux": True,
+            },
+        )
+
+    def _spawn_end_of_turn_aux(self, run_id: UUID) -> None:
+        """Post-commit aux: suggestions, memory extract, delta compaction (Lot 3).
+
+        Runs after assistant finalize so the critical path stays a single main
+        stream. Failures never reopen the run.
+        """
+        try:
+            self._run_end_of_turn_aux(run_id)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _run_end_of_turn_aux(self, run_id: UUID) -> None:
         run = self.orchestrator.get(run_id)
         working = self.orchestrator.working_memory(run_id)
         text = self._stream_buffers.get(run_id, "")
         exchange = f"USER: {working.get('raw_user_message') or run.goal}\nASSISTANT: {text}"
         aux = self.gateway.resolve_aux(self.inference.aux_provider)
-        result: dict[str, Any] = {}
+        result = dict(self._postprocess.get(run_id) or {})
+        aux_calls = int(working.get("aux_calls") or 0)
 
         if self.inference.enable_async_postprocess:
             post = generate_title_and_suggestions(
@@ -1369,17 +1441,21 @@ class ConversationService:
                 params=self.inference.title_suggestions,
                 suggestion_count=self.inference.suggestion_count,
             )
-            result["title"] = post.title
+            if not self.inference.local_title or not result.get("title"):
+                result["title"] = post.title
+                result["title_source"] = "aux"
+                aux_calls += 1
             result["suggestions"] = post.suggestions
+            aux_calls += 1
 
         locked = working.get("locked_inference") or {}
         if locked.get("enable_async_memory", self.inference.enable_async_memory):
             user_text = str(working.get("raw_user_message") or run.goal)
-            # Extractor sees user text primarily (not assistant paraphrase as source).
             extract_exchange = f"USER: {user_text}\nASSISTANT: {text[:500]}"
             items = extract_memories(
                 aux, exchange=extract_exchange, params=self.inference.memory_extract
             )
+            aux_calls += 1
             uid = None
             try:
                 if run.user_message_id:
@@ -1409,18 +1485,101 @@ class ConversationService:
                 for w in writes
             ]
 
+        if self.inference.enable_compaction and self.inference.compaction_after_commit:
+            pending_ids = {
+                UUID(str(x))
+                for x in (working.get("compaction_pending_old_ids") or [])
+                if x
+            }
+            if pending_ids:
+                history = self.workspace.list_messages(
+                    run.conversation_id, actor=run.profile_id
+                )
+                old = [m for m in history if m.id in pending_ids]
+                if old:
+                    prior = self._compaction_by_conv.get(run.conversation_id, "")
+                    summary = compact_history(
+                        aux,
+                        old_messages=old,
+                        params=self.inference.compaction,
+                        enabled=True,
+                        prior_summary=prior,
+                        conversation_id=run.conversation_id,
+                        profile_id=run.profile_id,
+                    )
+                    aux_calls += 1
+                    if summary:
+                        self._compaction_by_conv[run.conversation_id] = summary
+                        result["compaction_refreshed"] = True
+
+        working["aux_calls"] = aux_calls
         self._postprocess[run_id] = result
         working["postprocess"] = result
-        return self.orchestrator.journal.append(
+        self.orchestrator.journal.append(
             run_id,
-            "run.postprocess",
-            state=RunState.COMMIT_MEMORY,
+            "run.aux_complete",
+            state=run.state,
             payload={
                 "title": result.get("title"),
                 "suggestions": result.get("suggestions") or [],
                 "memory_writes": len(result.get("memory_writes") or []),
+                "aux_calls": aux_calls,
+                "compaction_refreshed": bool(result.get("compaction_refreshed")),
             },
         )
+
+    def _record_usage(
+        self,
+        run_id: UUID,
+        *,
+        raw: dict[str, Any] | None,
+        kind: str = "main",
+        transmitted_chars: int | None = None,
+        latency_ms: float | None = None,
+        ttft_ms: float | None = None,
+    ) -> dict[str, Any]:
+        run = self.orchestrator.get(run_id)
+        working = self.orchestrator.working_memory(run_id)
+        pack = working.get("active_pack") or {}
+        cost_per_1k = 0.0
+        try:
+            prov = self._provider_for_run(run_id)
+            cost_per_1k = float(getattr(prov.pack, "cost_per_1k_tokens_usd", 0.0) or 0.0)
+        except Exception:
+            cost_per_1k = 0.0
+        usage = normalize_usage(
+            raw,
+            kind=kind,
+            provider=str(run.provider or pack.get("provider") or ""),
+            model=str(run.model or pack.get("model") or ""),
+            cost_per_1k=cost_per_1k,
+            transmitted_chars=transmitted_chars,
+            latency_ms=latency_ms,
+            ttft_ms=ttft_ms,
+        )
+        # Mocks often only report output_tokens — treat measured cost 0 as valid.
+        if usage.cost_usd is None and usage.output_tokens is not None:
+            usage.cost_usd = 0.0
+            usage.quality = usage.quality if usage.quality != "unknown" else "measured"
+        run = run.model_copy(update={"budget": apply_usage_to_budget(run.budget, usage)})
+        self.orchestrator.update_run(run)
+        entry = usage.to_dict()
+        ledger = list(working.get("usage_ledger") or [])
+        ledger.append(entry)
+        working["usage_ledger"] = ledger
+        working["usage_last"] = entry
+        self._usage_ledger.append(entry)
+        self.orchestrator.journal.append(
+            run_id,
+            "run.usage",
+            state=run.state,
+            payload=entry,
+        )
+        return entry
+
+    def _queue_async_end_of_turn(self, run_id: UUID) -> RunEvent:
+        """Compat: local title now; aux follows via _spawn_end_of_turn_aux."""
+        return self._queue_local_title(run_id)
 
     # --- shared helpers ------------------------------------------------------
 

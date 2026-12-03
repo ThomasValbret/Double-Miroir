@@ -52,13 +52,19 @@ class ChatInferenceConfig:
     compaction_trigger_turns: int = 12
     suggestion_count: int = 3
 
-    enable_rewrite: bool = True
-    enable_compaction: bool = True
+    # Lot 3 defaults: simple turn = one critical-path model call.
+    # Aux rewrite/classify only when explicitly enabled; title is local;
+    # extraction / suggestions / compaction refresh run after commit.
+    enable_rewrite: bool = False
+    enable_compaction: bool = True  # uses cached summary on critical path
     enable_async_memory: bool = True
     enable_async_postprocess: bool = True
     enable_debate: bool = False
     # When False, INTAKE uses heuristics only — no aux complete() calls.
-    enable_intake_aux: bool = True
+    enable_intake_aux: bool = False
+    # When True, compaction LLM runs after commit (delta), not before synthesize.
+    compaction_after_commit: bool = True
+    local_title: bool = True
     aux_provider: str | None = None
 
 
@@ -112,5 +118,9 @@ def config_from_env() -> ChatInferenceConfig:
         enable_async_postprocess=enable_async_postprocess,
         enable_debate=_env_flag("DM_ENABLE_DEBATE", False),
         enable_intake_aux=enable_intake_aux,
+        compaction_after_commit=_env_flag(
+            "DM_COMPACTION_AFTER_COMMIT", base.compaction_after_commit
+        ),
+        local_title=_env_flag("DM_LOCAL_TITLE", base.local_title),
         aux_provider=aux,
     )

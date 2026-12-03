@@ -171,6 +171,9 @@ class OpenAICompatibleProvider:
             body["parallel_tool_calls"] = True
         if response_format:
             body["response_format"] = response_format
+        # Lot 3: ask for usage on streaming endpoints that support it.
+        if stream:
+            body["stream_options"] = {"include_usage": True}
         return body
 
     def complete(self, request: CompletionRequest) -> CompletionResult:

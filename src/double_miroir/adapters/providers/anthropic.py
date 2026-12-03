@@ -245,7 +245,13 @@ class AnthropicProvider:
                         except json.JSONDecodeError:
                             continue
                         et = data.get("type")
-                        if et == "content_block_start":
+                        if et == "message_start":
+                            # Lot 3: aggregate opening usage (input / cache) with end.
+                            msg = data.get("message") or {}
+                            start_usage = dict(msg.get("usage") or data.get("usage") or {})
+                            if start_usage:
+                                usage = {**usage, **start_usage}
+                        elif et == "content_block_start":
                             block = data.get("content_block") or {}
                             if block.get("type") == "tool_use":
                                 current_tool_index += 1
@@ -270,7 +276,10 @@ class AnthropicProvider:
                             delta = data.get("delta") or {}
                             if delta.get("stop_reason") == "tool_use":
                                 finish_reason = "tool_calls"
-                            usage = dict(data.get("usage") or usage)
+                            end_usage = dict(data.get("usage") or {})
+                            if end_usage:
+                                # Merge without dropping input tokens from message_start.
+                                usage = {**usage, **end_usage}
                         elif et == "message_stop":
                             break
             except httpx.TimeoutException as exc:
