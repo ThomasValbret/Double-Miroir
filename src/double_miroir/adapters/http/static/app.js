@@ -20,6 +20,8 @@
     if (state.projectId) localStorage.setItem("dm_project_id", state.projectId);
     else localStorage.removeItem("dm_project_id");
     if (state.lastProvider) localStorage.setItem("dm_provider", state.lastProvider);
+    if (state.activeRunId) localStorage.setItem("dm_active_run_id", state.activeRunId);
+    else localStorage.removeItem("dm_active_run_id");
   }
 
   function setChatStatus(text) {
@@ -106,6 +108,35 @@
     await loadPrompts();
   }
 
+  async function reattachActiveRun() {
+    const runId = localStorage.getItem("dm_active_run_id") || state.activeRunId;
+    if (!runId || !state.conversationId) return;
+    try {
+      const run = await api(`/runs/${runId}`);
+      const terminal = ["COMPLETE", "FAILED", "CANCELLED", "BUDGET_EXCEEDED"];
+      if (!run || terminal.includes(String(run.state || "").toUpperCase())) {
+        state.activeRunId = null;
+        persistWorkspace();
+        return;
+      }
+      // UI resume ≠ inference resume: re-open SSE after last known seq if any.
+      const existing = [...document.querySelectorAll(".msg.assistant")].find(
+        (el) => el.dataset.runId === String(runId)
+      );
+      const cursor = Number(existing?.dataset.lastSeq || 0) || 0;
+      await followRunStream(
+        {
+          run,
+          stream_url: `/runs/${runId}/events`,
+        },
+        { cursor }
+      );
+    } catch {
+      state.activeRunId = null;
+      persistWorkspace();
+    }
+  }
+
   async function bootstrapWorkspace({ forceNew = false } = {}) {
     if (!forceNew && state.projectId && state.conversationId) {
       try {
@@ -113,6 +144,7 @@
         renderThread(msgs.messages || []);
         persistWorkspace();
         setChatStatus(`Fil ${state.conversationId.slice(0, 8)} · modèle sélectionné ci-dessous`);
+        await reattachActiveRun();
         return;
       } catch {
         state.conversationId = null;
@@ -150,6 +182,7 @@
         renderThread(msgs.messages || []);
         persistWorkspace();
         setChatStatus(`Fil ${state.conversationId.slice(0, 8)}`);
+        await reattachActiveRun();
         return;
       }
     }
@@ -583,6 +616,7 @@
     const provider = posted.run?.provider || $("#chat-provider").value || "mock-alpha";
     const runId = posted.run?.id;
     state.activeRunId = runId;
+    persistWorkspace();
     $("#btn-cancel-run").hidden = false;
     setChatStatus(
       `${opts.edited ? "Édition" : opts.regenerated ? "Régénération" : "Run"} ${String(runId || "").slice(0, 8)} · ${posted.run?.model || provider}`
@@ -595,28 +629,51 @@
       } catch {}
     }
 
-    let assistant = [...log.querySelectorAll(".msg.assistant")].pop();
-    if (!assistant || opts.regenerated || opts.edited) {
+    // One bubble per run — never rewrite a prior assistant bubble mid-stream.
+    const runKey = String(runId || "");
+    let assistant =
+      (runKey &&
+        [...log.querySelectorAll(".msg.assistant")].find(
+          (el) => el.dataset.runId === runKey
+        )) ||
+      null;
+    if (!assistant || opts.regenerated) {
       assistant = document.createElement("div");
       assistant.className = "msg assistant";
-      assistant.dataset.runId = runId || "";
+      assistant.dataset.runId = runKey;
+      assistant.dataset.partial = "1";
+      const seed = document.createElement("div");
+      seed.className = "msg-body";
+      assistant.appendChild(seed);
       log.appendChild(assistant);
     } else {
-      assistant.dataset.runId = runId || "";
+      assistant.dataset.runId = runKey;
+      assistant.dataset.partial = "1";
     }
+    // Freeze conversation id for this stream (reconnect / late events).
+    const conversationId = state.conversationId;
+    assistant.dataset.conversationId = conversationId || "";
 
     let streamed = "";
-    let lastEventId = 0;
+    let lastEventId = Number(opts.cursor || 0) || 0;
+    let completed = false;
     if (state.activeEs) {
       try { state.activeEs.close(); } catch {}
     }
-    const es = new EventSource(posted.stream_url + `?cursor=0`, { withCredentials: true });
+    const cursor = lastEventId > 0 ? lastEventId : 0;
+    const es = new EventSource(
+      posted.stream_url + `?cursor=${cursor}`,
+      { withCredentials: true }
+    );
     state.activeEs = es;
     es.onmessage = (ev) => {
       try {
         const data = JSON.parse(ev.data);
-        if (data.run_id && runId && data.run_id !== runId) return;
-        if (typeof data.seq === "number") lastEventId = data.seq;
+        if (data.run_id && runKey && data.run_id !== runKey) return;
+        if (state.conversationId && conversationId && state.conversationId !== conversationId) {
+          return;
+        }
+        if (typeof data.seq === "number") lastEventId = Math.max(lastEventId, data.seq);
         if (data.event_type === "message.token") {
           streamed += data.payload?.text || "";
           const body = assistant.querySelector(".msg-body") || (() => {
@@ -629,6 +686,7 @@
           log.scrollTop = log.scrollHeight;
         }
         if (data.event_type === "message.partial") {
+          assistant.dataset.partial = "1";
           setChatStatus("Résultat partiel (génération interrompue)");
         }
         const terminal = [
@@ -638,9 +696,12 @@
           "run.budget_exceeded",
         ];
         if (terminal.includes(data.event_type)) {
+          completed = true;
+          assistant.dataset.partial = data.event_type === "run.completed" ? "0" : "1";
           es.close();
           state.activeEs = null;
           state.activeRunId = null;
+          persistWorkspace();
           $("#btn-cancel-run").hidden = true;
           setChatStatus(
             data.event_type === "run.completed"
@@ -649,12 +710,12 @@
           );
           (async () => {
             try {
-              const msgs = await api(`/conversations/${state.conversationId}/messages`);
+              const msgs = await api(`/conversations/${conversationId}/messages`);
               renderThread(msgs.messages || []);
               const last = (msgs.messages || [])
                 .slice()
                 .reverse()
-                .find((m) => m.role === "assistant" && (!runId || m.run_id === runId));
+                .find((m) => m.role === "assistant" && (!runKey || m.run_id === runKey));
               if (last && (last.artifact_refs || []).length) {
                 const r = last.artifact_refs[0];
                 const c = await api(`/artifacts/${r.artifact_id}/content?version=${r.version}`);
@@ -673,15 +734,21 @@
       } catch {}
     };
     es.onerror = () => {
+      // SSE cut ≠ complete: keep partial bubble; do not treat as run.completed.
+      if (completed) return;
+      assistant.dataset.partial = "1";
+      assistant.dataset.lastSeq = String(lastEventId || 0);
       if (!streamed) {
         setChatError("Flux interrompu — la saisie a été conservée si l’envoi a échoué.");
       } else {
-        setChatStatus(`Flux coupé après seq ${lastEventId} — résultat partiel affiché`);
+        setChatStatus(
+          `Flux coupé après seq ${lastEventId} — résultat partiel (pas validé comme complet)`
+        );
       }
       try { es.close(); } catch {}
-      state.activeEs = null;
-      state.activeRunId = null;
-      $("#btn-cancel-run").hidden = true;
+      if (state.activeEs === es) state.activeEs = null;
+      // Keep activeRunId for cancel; UI resume re-attaches with ?cursor=lastSeq.
+      $("#btn-cancel-run").hidden = !state.activeRunId;
     };
   }
 

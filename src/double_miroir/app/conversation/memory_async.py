@@ -13,14 +13,21 @@ from uuid import UUID
 
 from double_miroir.adapters.providers.base import CompletionRequest, Provider
 from double_miroir.app.conversation.inference import InferenceParams
-from double_miroir.app.memory.service import MemoryService, MemoryWriteResult
+from double_miroir.app.memory.service import (
+    MemoryService,
+    MemoryWriteResult,
+    subject_from_extracted,
+    stable_subject_key,
+)
 from double_miroir.domain.entities import MemoryKind, PreferenceOrigin
 
 EXTRACT_PROMPT = """Extrais de l'échange suivant uniquement les informations durables :
 préférences, goûts, contraintes permanentes, projets, relations,
 identités, décisions définitives. Ignore les faits ponctuels,
 les opinions ponctuelles et les politesses. Sortie JSON :
-[{{"type": str, "contenu": str, "confiance": "haute|moyenne"}}].
+[{{"type": str, "entité": str, "attribut": str, "valeur": str,
+  "portée": "profile|project", "citation": str, "confiance": "haute|moyenne"}}].
+« citation » doit être un extrait exact du message UTILISATEUR.
 Liste vide si rien de durable.
 
 ECHANGE : {exchange}
@@ -33,6 +40,11 @@ class MemoryExtractItem:
     type: str
     contenu: str
     confiance: str = "moyenne"
+    entite: str = ""
+    attribut: str = ""
+    portee: str = "profile"
+    citation: str = ""
+    user_message_id: str = ""
 
 
 def _parse_items(text: str) -> list[MemoryExtractItem]:
@@ -54,17 +66,30 @@ def _parse_items(text: str) -> list[MemoryExtractItem]:
     for row in data:
         if not isinstance(row, dict):
             continue
-        contenu = str(row.get("contenu") or "").strip()
-        if not contenu:
+        valeur = str(row.get("valeur") or row.get("contenu") or "").strip()
+        if not valeur:
             continue
         conf = str(row.get("confiance") or "moyenne")
         if conf not in {"haute", "moyenne"}:
             conf = "moyenne"
+        typ = str(row.get("type") or "fait")
+        entite = str(row.get("entité") or row.get("entite") or typ).strip()
+        attribut = str(row.get("attribut") or "").strip()
+        if not attribut and ":" in valeur:
+            attribut = valeur.split(":", 1)[0].strip()
+        contenu = valeur if ":" in valeur or "=" in valeur else (
+            f"{attribut}: {valeur}" if attribut else valeur
+        )
         out.append(
             MemoryExtractItem(
-                type=str(row.get("type") or "fait"),
+                type=typ,
                 contenu=contenu,
                 confiance=conf,
+                entite=entite,
+                attribut=attribut,
+                portee=str(row.get("portée") or row.get("portee") or "profile"),
+                citation=str(row.get("citation") or "").strip(),
+                user_message_id=str(row.get("user_message_id") or "").strip(),
             )
         )
     return out
@@ -120,9 +145,32 @@ def commit_extracted(
     project_id: UUID | None,
     items: list[MemoryExtractItem],
     run_id: UUID | None = None,
+    user_message: str = "",
+    user_message_id: UUID | None = None,
 ) -> list[MemoryWriteResult]:
     results: list[MemoryWriteResult] = []
+    user_text = user_message or ""
     for item in items:
+        # Citation must appear in the user message when one is provided.
+        citation = item.citation or item.contenu
+        if user_text and citation and citation.strip() not in user_text:
+            # Try attribute:value form or raw value alone.
+            raw_val = item.contenu.split(":", 1)[-1].strip() if ":" in item.contenu else item.contenu
+            if raw_val and raw_val not in user_text:
+                continue
+            citation = raw_val or citation
+
+        if item.entite and item.attribut:
+            subject = stable_subject_key(
+                entity=item.entite,
+                attribute=item.attribut,
+                scope=item.portee or "profile",
+                namespace="inferred",
+            )
+        else:
+            subject = subject_from_extracted(
+                typ=item.type, contenu=item.contenu, scope=item.portee or "profile"
+            )
         confidence = 0.9 if item.confiance == "haute" else 0.6
         write = memory.write(
             actor=actor,
@@ -132,18 +180,29 @@ def commit_extracted(
             content=f"[{item.type}] {item.contenu}",
             preference_origin=PreferenceOrigin.INFERRED,
             confidence=confidence,
-            # Subject key is type-scoped (value-independent) so corrections collide.
-            subject_key=f"inferred:{item.type}",
+            subject_key=subject,
+            scope=item.portee or "profile",
+            source_message_id=user_message_id,
+            source_span=citation[:240],
             provenance={
                 "source": "async_extract",
                 "run_id": str(run_id) if run_id else None,
                 "confiance": item.confiance,
-                "source_span": item.contenu[:120],
+                "entity": item.entite,
+                "attribute": item.attribut,
             },
         )
+        if write.blocked:
+            continue
         results.append(write)
-        # Auto-resolve when the new version clearly continues the same subject
-        # and confidence is haute — otherwise leave PENDING_RESOLUTION.
-        if write.pending_resolution and item.confiance == "haute":
+        # Model confidence alone never auto-resolves over an explicit prior —
+        # MemoryService.write already refuses inferred vs explicit overwrite.
+        # Only auto-resolve pending inferred↔inferred with haute confiance.
+        if (
+            write.pending_resolution
+            and item.confiance == "haute"
+            and write.contradicted is not None
+            and write.contradicted.preference_origin != PreferenceOrigin.EXPLICIT
+        ):
             memory.resolve_contradiction(actor=actor, winner_id=write.item.id)
     return results

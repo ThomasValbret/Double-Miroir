@@ -14,6 +14,7 @@ Invariants:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Sequence
@@ -32,21 +33,82 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+_TOKEN_RE = re.compile(r"[A-Za-zÀ-ÿ0-9_]{3,}")
+
+
+def stable_subject_key(
+    *,
+    entity: str,
+    attribute: str,
+    scope: str = "profile",
+    namespace: str = "pref",
+) -> str:
+    """Canonical subject identity: namespace:scope:entity:attribute."""
+    parts = [
+        (namespace or "pref").strip().lower() or "pref",
+        (scope or "profile").strip().lower() or "profile",
+        (entity or "").strip().lower(),
+        (attribute or "").strip().lower(),
+    ]
+    parts = [p.replace(" ", "_")[:48] for p in parts if p]
+    return ":".join(parts) if len(parts) >= 3 else ":".join(parts + ["value"])
+
+
+def subject_from_extracted(
+    *,
+    typ: str,
+    contenu: str,
+    scope: str = "profile",
+) -> str:
+    """Derive a stable key from extractor type + content LHS."""
+    text = " ".join((contenu or "").strip().split())
+    entity = (typ or "fait").strip().lower() or "fait"
+    attr = "value"
+    for sep in (":", "="):
+        if sep in text:
+            left = text.split(sep, 1)[0].strip().lower()
+            if left.startswith("[") and "]" in left:
+                left = left.split("]", 1)[-1].strip() or left
+            if left:
+                attr = left[:48]
+                break
+    if attr == "value":
+        # Use first meaningful token of content as attribute hint.
+        toks = _TOKEN_RE.findall(text.lower())
+        if toks:
+            attr = toks[0][:48]
+    return stable_subject_key(entity=entity, attribute=attr, scope=scope, namespace="inferred")
+
+
 @dataclass(frozen=True)
 class MemoryWriteResult:
     item: MemoryItem
     contradicted: MemoryItem | None = None
     pending_resolution: bool = False
     corrected: bool = False
+    blocked: bool = False
 
 
 class MemoryService:
-    """Process-local memory store with real profile/project isolation."""
+    """Memory store with profile/project isolation.
 
-    def __init__(self, *, embeddings: Any | None = None) -> None:
+    When ``store`` is set (PostgreSQL), rows and forget-blocks survive restart.
+    Process-local dict remains the fallback for tests without DATABASE_URL.
+    """
+
+    def __init__(
+        self,
+        *,
+        embeddings: Any | None = None,
+        store: Any | None = None,
+        relevance_min_overlap: float = 0.34,
+    ) -> None:
         self._items: dict[UUID, MemoryItem] = {}
+        self._blocks: set[tuple[str, str, str]] = set()  # profile, project|-, subject
+        self._store = store
         self._embeddings = embeddings  # EmbeddingService | None
         self._index_ops: int = 0  # observability for "no re-encode on search"
+        self.relevance_min_overlap = relevance_min_overlap
 
     # --- write path ----------------------------------------------------------
 
@@ -78,15 +140,34 @@ class MemoryService:
                 )
 
         subject = subject_key.strip() or self._default_subject(
-            kind, content, preference_origin=preference_origin
+            kind, content, preference_origin=preference_origin, scope=scope or "profile"
         )
+        explicit = preference_origin == PreferenceOrigin.EXPLICIT
+
+        # Durable forget: block auto/inferred re-import of the same subject.
+        if self._is_blocked(profile_id, project_id, subject) and not explicit:
+            return MemoryWriteResult(
+                item=MemoryItem(
+                    profile_id=profile_id,
+                    project_id=project_id,
+                    kind=kind,
+                    content=content,
+                    subject_key=subject,
+                    status=MemoryStatus.FORGOTTEN,
+                    preference_origin=preference_origin,
+                    provenance={"blocked_by_forget": True},
+                ),
+                blocked=True,
+            )
+        if explicit and self._is_blocked(profile_id, project_id, subject):
+            self._unblock(profile_id, project_id, subject)
+
         active = self._active_for_subject(
             profile_id=profile_id,
             project_id=project_id,
             subject_key=subject,
         )
 
-        explicit = preference_origin == PreferenceOrigin.EXPLICIT
         prov = dict(provenance or {})
         if scope:
             prov.setdefault("scope", scope)
@@ -113,7 +194,7 @@ class MemoryService:
                 subject_key=subject,
                 provenance=prov,
             )
-            self._items[item.id] = item
+            self._put(item)
             self._index_item(item)
             return MemoryWriteResult(item=item)
 
@@ -138,8 +219,15 @@ class MemoryService:
             )
 
         # Contradiction: version + mark pending — never overwrite in place.
+        # Inferred never auto-wins over an explicit active preference.
+        if (
+            active.preference_origin == PreferenceOrigin.EXPLICIT
+            and preference_origin == PreferenceOrigin.INFERRED
+        ):
+            return MemoryWriteResult(item=active, contradicted=None, pending_resolution=False)
+
         active.status = MemoryStatus.CONTRADICTED
-        self._items[active.id] = active
+        self._put(active)
         item = MemoryItem(
             profile_id=profile_id,
             project_id=project_id,
@@ -156,7 +244,7 @@ class MemoryService:
             subject_key=subject,
             provenance=prov,
         )
-        self._items[item.id] = item
+        self._put(item)
         self._index_item(item)
         return MemoryWriteResult(item=item, contradicted=active, pending_resolution=True)
 
@@ -240,7 +328,7 @@ class MemoryService:
         contradicted = None
         if prior is not None:
             prior.status = MemoryStatus.SUPERSEDED
-            self._items[prior.id] = prior
+            self._put(prior)
             # Superseded rows stay out of hybrid retrieval; drop derived vectors.
             self._deindex_item(prior.id, tenant_id=str(profile_id))
             version = prior.version + 1
@@ -263,7 +351,7 @@ class MemoryService:
             subject_key=subject,
             provenance=dict(provenance),
         )
-        self._items[item.id] = item
+        self._put(item)
         self._index_item(item)
         return MemoryWriteResult(
             item=item,
@@ -288,10 +376,10 @@ class MemoryService:
             if loser.subject_key != winner.subject_key:
                 raise PolicyDeniedError("Contradiction resolution requires same subject_key")
             loser.status = MemoryStatus.SUPERSEDED
-            self._items[loser.id] = loser
+            self._put(loser)
             self._deindex_item(loser.id, tenant_id=str(loser.profile_id))
         winner.status = MemoryStatus.ACTIVE
-        self._items[winner.id] = winner
+        self._put(winner)
         self._index_item(winner)
         return winner
 
@@ -322,8 +410,9 @@ class MemoryService:
         now = _utcnow()
         q = query.strip().lower()
         kind_set = set(kinds) if kinds else None
+        self._hydrate(profile_id)
         candidates: list[MemoryItem] = []
-        for item in self._items.values():
+        for item in self._iter_items(profile_id):
             if item.purged:
                 continue
             if item.profile_id != profile_id:
@@ -351,7 +440,7 @@ class MemoryService:
             if item.expires_at is not None and item.expires_at <= now:
                 if item.status == MemoryStatus.ACTIVE:
                     item.status = MemoryStatus.EXPIRED
-                    self._items[item.id] = item
+                    self._put(item)
                     self._deindex_item(item.id, tenant_id=str(profile_id))
                 if not include_history:
                     continue
@@ -369,12 +458,8 @@ class MemoryService:
             candidates.sort(key=lambda m: m.created_at, reverse=True)
             return candidates[: max(0, limit)]
 
-        # Lexical hits — autonomous, no embedding side effects.
-        lexical = [
-            m
-            for m in candidates
-            if q in m.content.lower() or q in m.subject_key.lower()
-        ]
+        # Lexical hits — autonomous, no embedding side effects. Require relevance.
+        lexical = [m for m in candidates if self._is_relevant(q, m)]
         if not hybrid or self._embeddings is None:
             lexical.sort(key=lambda m: m.created_at, reverse=True)
             return lexical[: max(0, limit)]
@@ -403,7 +488,14 @@ class MemoryService:
                 continue
             if mid in seen or mid not in by_id:
                 continue
-            ranked.append((float(hit.get("score") or 0.0), by_id[mid]))
+            mem = by_id[mid]
+            # Hash/vector fallback alone is not enough without lexical relevance.
+            score = float(hit.get("score") or 0.0)
+            if not self._is_relevant(q, mem) and score < 0.85:
+                continue
+            if not self._is_relevant(q, mem):
+                continue
+            ranked.append((score, mem))
             seen.add(mid)
         ranked.sort(key=lambda x: x[0], reverse=True)
         return [m for _, m in ranked[: max(0, limit)]]
@@ -442,7 +534,7 @@ class MemoryService:
             if item.expires_at is not None and item.expires_at <= stamp:
                 if item.status != MemoryStatus.EXPIRED:
                     item.status = MemoryStatus.EXPIRED
-                    self._items[item.id] = item
+                    self._put(item)
                     self._deindex_item(item.id, tenant_id=str(item.profile_id))
                     expired.append(item)
         return expired
@@ -451,8 +543,9 @@ class MemoryService:
         item = self._require(memory_id, actor=actor)
         item.status = MemoryStatus.FORGOTTEN
         item.forgotten_at = _utcnow()
-        self._items[item.id] = item
+        self._put(item)
         self._deindex_item(item.id, tenant_id=str(item.profile_id))
+        self._block(item.profile_id, item.project_id, item.subject_key, reason="forget")
         return item
 
     def forget_subject(
@@ -466,8 +559,9 @@ class MemoryService:
         """Forget every non-purged row for a subject (active + history)."""
         if actor != profile_id:
             raise IsolationError("Memory forget ACL: actor must equal profile_id")
+        self._hydrate(profile_id)
         forgotten: list[MemoryItem] = []
-        for item in list(self._items.values()):
+        for item in list(self._iter_items(profile_id)):
             if item.purged or item.profile_id != profile_id:
                 continue
             if item.project_id != project_id:
@@ -477,6 +571,7 @@ class MemoryService:
             if item.status == MemoryStatus.FORGOTTEN:
                 continue
             forgotten.append(self.forget(item.id, actor=actor))
+        self._block(profile_id, project_id, subject_key, reason="forget_subject")
         return forgotten
 
     def purge(self, memory_id: UUID, *, actor: UUID) -> None:
@@ -486,8 +581,9 @@ class MemoryService:
         item.forgotten_at = item.forgotten_at or _utcnow()
         item.purged = True
         item.content = ""
-        self._items[item.id] = item
+        self._put(item)
         self._deindex_item(item.id, tenant_id=str(item.profile_id))
+        self._block(item.profile_id, item.project_id, item.subject_key, reason="purge")
 
     def export(
         self,
@@ -573,10 +669,13 @@ class MemoryService:
     # --- internals -----------------------------------------------------------
 
     def _require(self, memory_id: UUID, *, actor: UUID) -> MemoryItem:
-        try:
-            item = self._items[memory_id]
-        except KeyError as exc:
-            raise NotFoundError(f"Unknown memory {memory_id}") from exc
+        item = self._items.get(memory_id)
+        if item is None and self._store is not None:
+            item = self._store.get_item(memory_id)
+            if item is not None:
+                self._items[item.id] = item
+        if item is None:
+            raise NotFoundError(f"Unknown memory {memory_id}")
         if item.purged:
             raise NotFoundError(f"Unknown memory {memory_id}")
         if item.profile_id != actor:
@@ -590,8 +689,9 @@ class MemoryService:
         project_id: UUID | None,
         subject_key: str,
     ) -> MemoryItem | None:
+        self._hydrate(profile_id)
         candidates: list[MemoryItem] = []
-        for item in self._items.values():
+        for item in self._iter_items(profile_id):
             if item.purged:
                 continue
             if item.profile_id != profile_id:
@@ -607,27 +707,132 @@ class MemoryService:
         candidates.sort(key=lambda m: m.version, reverse=True)
         return candidates[0]
 
+    def _put(self, item: MemoryItem) -> None:
+        self._items[item.id] = item
+        if self._store is not None:
+            self._store.upsert_item(item)
+
+    def _hydrate(self, profile_id: UUID) -> None:
+        if self._store is None:
+            return
+        for item in self._store.list_for_profile(profile_id=profile_id):
+            self._items[item.id] = item
+
+    def _iter_items(self, profile_id: UUID | None = None):
+        if profile_id is None:
+            return list(self._items.values())
+        return [m for m in self._items.values() if m.profile_id == profile_id]
+
+    def _block_key(
+        self, profile_id: UUID, project_id: UUID | None, subject_key: str
+    ) -> tuple[str, str, str]:
+        return (str(profile_id), str(project_id) if project_id else "-", subject_key)
+
+    def _is_blocked(
+        self, profile_id: UUID, project_id: UUID | None, subject_key: str
+    ) -> bool:
+        if self._store is not None:
+            try:
+                return bool(
+                    self._store.is_blocked(
+                        profile_id=profile_id,
+                        project_id=project_id,
+                        subject_key=subject_key,
+                    )
+                )
+            except Exception:
+                pass
+        return self._block_key(profile_id, project_id, subject_key) in self._blocks
+
+    def _block(
+        self,
+        profile_id: UUID,
+        project_id: UUID | None,
+        subject_key: str,
+        *,
+        reason: str = "forget",
+    ) -> None:
+        if not subject_key:
+            return
+        self._blocks.add(self._block_key(profile_id, project_id, subject_key))
+        if self._store is not None:
+            try:
+                self._store.block_subject(
+                    profile_id=profile_id,
+                    project_id=project_id,
+                    subject_key=subject_key,
+                    reason=reason,
+                )
+            except Exception:
+                pass
+
+    def _unblock(
+        self, profile_id: UUID, project_id: UUID | None, subject_key: str
+    ) -> None:
+        self._blocks.discard(self._block_key(profile_id, project_id, subject_key))
+        if self._store is not None:
+            try:
+                self._store.unblock_subject(
+                    profile_id=profile_id,
+                    project_id=project_id,
+                    subject_key=subject_key,
+                )
+            except Exception:
+                pass
+
+    def _is_relevant(self, query: str, item: MemoryItem) -> bool:
+        """Lexical relevance gate — empty result is normal for off-topic queries."""
+        q = (query or "").strip().lower()
+        if not q:
+            return True
+        blob = f"{item.content} {item.subject_key}".lower()
+        if q in blob:
+            return True
+        q_tokens = [t for t in _TOKEN_RE.findall(q) if len(t) >= 3]
+        if not q_tokens:
+            return False
+        hits = sum(1 for t in q_tokens if t in blob)
+        return (hits / float(len(q_tokens))) >= float(self.relevance_min_overlap)
+
     @staticmethod
     def _default_subject(
         kind: MemoryKind,
         content: str,
         *,
         preference_origin: PreferenceOrigin = PreferenceOrigin.NONE,
+        scope: str = "profile",
     ) -> str:
-        """Stable subject key — left-hand side of ':'/'=' keeps the key value-independent."""
+        """Stable subject — namespace:scope:entity:attribute (value-independent)."""
         text = " ".join(content.strip().split())
+        entity = kind.value
+        attr = "value"
+        # Strip wrappers like "[préférence] thème: sombre"
+        body = text
+        if body.startswith("[") and "]" in body:
+            inside = body[1 : body.index("]")]
+            rest = body[body.index("]") + 1 :].strip()
+            if inside:
+                entity = inside.lower().replace(" ", "_")[:48]
+            body = rest or body
         prefer_lhs = preference_origin in {
             PreferenceOrigin.EXPLICIT,
             PreferenceOrigin.INFERRED,
         } or kind == MemoryKind.SEMANTIC
         if prefer_lhs:
             for sep in (":", "="):
-                if sep in text:
-                    left = text.split(sep, 1)[0].strip().lower()
-                    # Strip common preference wrappers like "[préférence] couleur"
-                    if left.startswith("[") and "]" in left:
-                        left = left.split("]", 1)[-1].strip() or left
+                if sep in body:
+                    left = body.split(sep, 1)[0].strip().lower()
                     if left:
-                        return f"{kind.value}:{left[:64]}"
-        snippet = text[:64].lower()
-        return f"{kind.value}:{snippet}"
+                        attr = left[:48]
+                        break
+        if attr == "value":
+            toks = _TOKEN_RE.findall(body.lower())
+            attr = (toks[0] if toks else body[:48].lower()) or "value"
+        ns = (
+            "inferred"
+            if preference_origin == PreferenceOrigin.INFERRED
+            else ("explicit" if preference_origin == PreferenceOrigin.EXPLICIT else kind.value)
+        )
+        return stable_subject_key(
+            entity=entity, attribute=attr, scope=scope or "profile", namespace=ns
+        )

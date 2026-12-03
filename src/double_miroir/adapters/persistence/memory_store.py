@@ -1,0 +1,259 @@
+"""Durable memory rows + subject-level forget blocks (PostgreSQL)."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID
+
+from double_miroir.adapters.persistence.postgres import Postgres
+from double_miroir.domain.entities import (
+    MemoryItem,
+    MemoryKind,
+    MemoryStatus,
+    PreferenceOrigin,
+)
+
+_NIL = UUID("00000000-0000-0000-0000-000000000000")
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _project_key(project_id: UUID | None) -> UUID:
+    return project_id if project_id is not None else _NIL
+
+
+class PostgresMemoryStore:
+    """CRUD for memory_items + memory_subject_blocks."""
+
+    def __init__(self, pg: Postgres) -> None:
+        self.pg = pg
+
+    def upsert_item(self, item: MemoryItem) -> None:
+        self.pg.execute(
+            """
+            INSERT INTO memory_items (
+              id, profile_id, project_id, kind, content, explicit, preference_origin,
+              confidence, expires_at, version, parent_id, status, contradiction_of,
+              subject_key, provenance, created_at, forgotten_at, purged
+            ) VALUES (
+              %s, %s, %s, %s, %s, %s, %s,
+              %s, %s, %s, %s, %s, %s,
+              %s, %s::jsonb, %s, %s, %s
+            )
+            ON CONFLICT (id) DO UPDATE SET
+              content = EXCLUDED.content,
+              explicit = EXCLUDED.explicit,
+              preference_origin = EXCLUDED.preference_origin,
+              confidence = EXCLUDED.confidence,
+              expires_at = EXCLUDED.expires_at,
+              version = EXCLUDED.version,
+              parent_id = EXCLUDED.parent_id,
+              status = EXCLUDED.status,
+              contradiction_of = EXCLUDED.contradiction_of,
+              subject_key = EXCLUDED.subject_key,
+              provenance = EXCLUDED.provenance,
+              forgotten_at = EXCLUDED.forgotten_at,
+              purged = EXCLUDED.purged
+            """,
+            (
+                str(item.id),
+                str(item.profile_id),
+                str(item.project_id) if item.project_id else None,
+                item.kind.value,
+                item.content,
+                bool(item.explicit),
+                item.preference_origin.value,
+                float(item.confidence),
+                item.expires_at,
+                int(item.version),
+                str(item.parent_id) if item.parent_id else None,
+                item.status.value,
+                str(item.contradiction_of) if item.contradiction_of else None,
+                item.subject_key,
+                json.dumps(item.provenance or {}),
+                item.created_at,
+                item.forgotten_at,
+                bool(item.purged),
+            ),
+        )
+
+    def get_item(self, memory_id: UUID) -> MemoryItem | None:
+        rows = self.pg.fetchall(
+            """
+            SELECT id, profile_id, project_id, kind, content, explicit, preference_origin,
+                   confidence, expires_at, version, parent_id, status, contradiction_of,
+                   subject_key, provenance, created_at, forgotten_at, purged
+            FROM memory_items WHERE id = %s
+            """,
+            (str(memory_id),),
+        )
+        if not rows:
+            return None
+        return self._row_to_item(rows[0])
+
+    def list_for_profile(
+        self,
+        *,
+        profile_id: UUID,
+        project_id: UUID | None = None,
+        include_purged: bool = False,
+    ) -> list[MemoryItem]:
+        if project_id is None:
+            rows = self.pg.fetchall(
+                """
+                SELECT id, profile_id, project_id, kind, content, explicit, preference_origin,
+                       confidence, expires_at, version, parent_id, status, contradiction_of,
+                       subject_key, provenance, created_at, forgotten_at, purged
+                FROM memory_items
+                WHERE profile_id = %s
+                ORDER BY created_at DESC
+                """,
+                (str(profile_id),),
+            )
+        else:
+            rows = self.pg.fetchall(
+                """
+                SELECT id, profile_id, project_id, kind, content, explicit, preference_origin,
+                       confidence, expires_at, version, parent_id, status, contradiction_of,
+                       subject_key, provenance, created_at, forgotten_at, purged
+                FROM memory_items
+                WHERE profile_id = %s AND (project_id IS NULL OR project_id = %s)
+                ORDER BY created_at DESC
+                """,
+                (str(profile_id), str(project_id)),
+            )
+        out: list[MemoryItem] = []
+        for row in rows:
+            item = self._row_to_item(row)
+            if item.purged and not include_purged:
+                continue
+            out.append(item)
+        return out
+
+    def lexical_search(
+        self,
+        *,
+        profile_id: UUID,
+        query: str,
+        limit: int = 32,
+    ) -> list[UUID]:
+        q = (query or "").strip()
+        if not q:
+            return []
+        # Prefer FTS when available; fall back to ILIKE.
+        try:
+            rows = self.pg.fetchall(
+                """
+                SELECT id FROM memory_items
+                WHERE profile_id = %s
+                  AND purged = false
+                  AND to_tsvector('simple', coalesce(content,'') || ' ' || coalesce(subject_key,''))
+                      @@ plainto_tsquery('simple', %s)
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                (str(profile_id), q, int(limit)),
+            )
+            if rows:
+                return [UUID(str(r[0])) for r in rows]
+        except Exception:
+            pass
+        rows = self.pg.fetchall(
+            """
+            SELECT id FROM memory_items
+            WHERE profile_id = %s
+              AND purged = false
+              AND (content ILIKE %s OR subject_key ILIKE %s)
+            ORDER BY created_at DESC
+            LIMIT %s
+            """,
+            (str(profile_id), f"%{q}%", f"%{q}%", int(limit)),
+        )
+        return [UUID(str(r[0])) for r in rows]
+
+    def block_subject(
+        self,
+        *,
+        profile_id: UUID,
+        subject_key: str,
+        project_id: UUID | None = None,
+        reason: str = "forget",
+    ) -> None:
+        pk = _project_key(project_id)
+        self.pg.execute(
+            """
+            INSERT INTO memory_subject_blocks (profile_id, project_id, subject_key, reason)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (profile_id, project_id, subject_key) DO UPDATE SET
+              blocked_at = now(),
+              reason = EXCLUDED.reason
+            """,
+            (str(profile_id), str(pk), subject_key, reason),
+        )
+
+    def unblock_subject(
+        self,
+        *,
+        profile_id: UUID,
+        subject_key: str,
+        project_id: UUID | None = None,
+    ) -> None:
+        pk = _project_key(project_id)
+        self.pg.execute(
+            """
+            DELETE FROM memory_subject_blocks
+            WHERE profile_id = %s AND project_id = %s AND subject_key = %s
+            """,
+            (str(profile_id), str(pk), subject_key),
+        )
+
+    def is_blocked(
+        self,
+        *,
+        profile_id: UUID,
+        subject_key: str,
+        project_id: UUID | None = None,
+    ) -> bool:
+        pk = _project_key(project_id)
+        rows = self.pg.fetchall(
+            """
+            SELECT 1 FROM memory_subject_blocks
+            WHERE profile_id = %s AND project_id = %s AND subject_key = %s
+            LIMIT 1
+            """,
+            (str(profile_id), str(pk), subject_key),
+        )
+        return bool(rows)
+
+    @staticmethod
+    def _row_to_item(row: tuple[Any, ...]) -> MemoryItem:
+        prov = row[14] or {}
+        if isinstance(prov, str):
+            try:
+                prov = json.loads(prov)
+            except json.JSONDecodeError:
+                prov = {}
+        return MemoryItem(
+            id=UUID(str(row[0])),
+            profile_id=UUID(str(row[1])),
+            project_id=UUID(str(row[2])) if row[2] else None,
+            kind=MemoryKind(str(row[3])),
+            content=str(row[4] or ""),
+            explicit=bool(row[5]),
+            preference_origin=PreferenceOrigin(str(row[6] or "none")),
+            confidence=float(row[7] or 1.0),
+            expires_at=row[8],
+            version=int(row[9] or 1),
+            parent_id=UUID(str(row[10])) if row[10] else None,
+            status=MemoryStatus(str(row[11] or "active")),
+            contradiction_of=UUID(str(row[12])) if row[12] else None,
+            subject_key=str(row[13] or ""),
+            provenance=dict(prov) if isinstance(prov, dict) else {},
+            created_at=row[15] or _utcnow(),
+            forgotten_at=row[16],
+            purged=bool(row[17]),
+        )

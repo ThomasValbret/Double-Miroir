@@ -426,6 +426,21 @@ class ConversationService:
         working["raw_user_message"] = content
         working["history_count"] = len(history)
         working["idempotency_key"] = key
+        # Freeze transcript revision at POST so a later concurrent message B
+        # cannot enter run A's context assembly.
+        snap_ids = [str(m.id) for m in history] + [str(user_msg.id)]
+        working["transcript_snapshot"] = {
+            "message_ids": snap_ids,
+            "user_message_id": str(user_msg.id),
+            "content": content,
+            "history_count": len(history),
+            "attachment_ids": [str(a) for a in att_ids],
+            "prompt_package_id": str(package.id),
+            "instruction_versions": versions,
+            "provider": pack.provider,
+            "model": pack.model,
+            "context_tokens": int(pack.capabilities.context_tokens or 8192),
+        }
         if parent_run_id:
             working["parent_run_id"] = str(parent_run_id)
         working["active_pack"] = {
@@ -436,6 +451,13 @@ class ConversationService:
             "context_tokens": pack.capabilities.context_tokens,
         }
         # Lock inference knobs for the lifetime of this run.
+        # Cap output to the model window (fixture 2048 must not get max_tokens=4096).
+        ctx_tokens = int(pack.capabilities.context_tokens or 8192)
+        capped_out = min(
+            int(self.inference.main.max_tokens),
+            max(64, ctx_tokens // 4),
+            max(64, ctx_tokens - 256),
+        )
         working["locked_inference"] = {
             "enable_rewrite": self.inference.enable_rewrite,
             "enable_intake_aux": self.inference.enable_intake_aux,
@@ -444,8 +466,9 @@ class ConversationService:
             "enable_async_postprocess": self.inference.enable_async_postprocess,
             "aux_provider": self.inference.aux_provider,
             "main_temperature": self.inference.main.temperature,
-            "main_max_tokens": self.inference.main.max_tokens,
+            "main_max_tokens": capped_out,
             "recent_turns_keep": self.inference.recent_turns_keep,
+            "context_tokens": ctx_tokens,
         }
         if debate_providers:
             working["debate_providers"] = list(debate_providers)
@@ -543,6 +566,7 @@ class ConversationService:
         if run.cancel_requested:
             yield from self._cancel_now(run_id)
             return
+        # Keep package available across resume; prefer frozen snapshot package id.
         if run.state is RunState.CONTEXTUALIZE and "context_assembly_hash" not in working:
             yield from self._contextualize(run_id, package)
         elif (
@@ -696,11 +720,22 @@ class ConversationService:
             if run.project_id
             else None
         )
-        history = [
-            m
-            for m in self.workspace.list_messages(run.conversation_id, actor=run.profile_id)
-            if m.id != run.user_message_id
-        ]
+        # Use POST-frozen transcript so concurrent message B cannot leak in.
+        snap = working.get("transcript_snapshot") or {}
+        snap_ids = {
+            UUID(str(x)) for x in (snap.get("message_ids") or []) if x
+        }
+        all_msgs = self.workspace.list_messages(
+            run.conversation_id, actor=run.profile_id
+        )
+        if snap_ids:
+            history = [
+                m
+                for m in all_msgs
+                if m.id in snap_ids and m.id != run.user_message_id
+            ]
+        else:
+            history = [m for m in all_msgs if m.id != run.user_message_id]
         locked = working.get("locked_inference") or {}
         recent_keep = int(locked.get("recent_turns_keep") or self.inference.recent_turns_keep)
         old, recent = split_history(
@@ -764,8 +799,13 @@ class ConversationService:
                 )
             )
 
-        # Budget from the locked provider context window.
-        pack_ctx = int((working.get("active_pack") or {}).get("context_tokens") or 8192)
+        # Budget from the locked provider context window (POST snapshot preferred).
+        pack_ctx = int(
+            (working.get("transcript_snapshot") or {}).get("context_tokens")
+            or (working.get("active_pack") or {}).get("context_tokens")
+            or (working.get("locked_inference") or {}).get("context_tokens")
+            or 8192
+        )
         self.context_builder.token_budget = token_budget_for_context_window(pack_ctx)
 
         # Canvas pins from a prior edit — inject chosen version + diff this turn.
@@ -1015,6 +1055,14 @@ class ConversationService:
         if not messages:
             messages = PromptCompiler.render_for_provider(package)
 
+        locked = working.get("locked_inference") or {}
+        main_temperature = float(
+            locked.get("main_temperature", self.inference.main.temperature)
+        )
+        main_max_tokens = int(
+            locked.get("main_max_tokens", self.inference.main.max_tokens)
+        )
+
         # Optional light debate: collect peer replies then moderate (§9).
         debate_providers = list(working.get("debate_providers") or [])
         if self.inference.enable_debate and debate_providers:
@@ -1026,8 +1074,8 @@ class ConversationService:
                 text_parts: list[str] = []
                 for chunk in peer.stream(
                     messages,
-                    temperature=self.inference.main.temperature,
-                    max_tokens=self.inference.main.max_tokens,
+                    temperature=main_temperature,
+                    max_tokens=main_max_tokens,
                 ):
                     if chunk.done or chunk.internal or chunk.tool_calls:
                         continue
@@ -1090,8 +1138,8 @@ class ConversationService:
         for chunk in provider.stream(
             messages,
             cancel_check=lambda: self.orchestrator.get(run_id).cancel_requested,
-            temperature=self.inference.main.temperature,
-            max_tokens=self.inference.main.max_tokens,
+            temperature=main_temperature,
+            max_tokens=main_max_tokens,
             tools=tools_payload or None,
             tool_choice="auto" if tools_payload else None,
         ):
@@ -1180,8 +1228,8 @@ class ConversationService:
             for chunk in provider.stream(
                 messages,
                 cancel_check=lambda: self.orchestrator.get(run_id).cancel_requested,
-                temperature=self.inference.main.temperature,
-                max_tokens=self.inference.main.max_tokens,
+                temperature=main_temperature,
+                max_tokens=main_max_tokens,
             ):
                 if follow_done:
                     break
@@ -1233,10 +1281,22 @@ class ConversationService:
             result["title"] = post.title
             result["suggestions"] = post.suggestions
 
-        if self.inference.enable_async_memory:
+        locked = working.get("locked_inference") or {}
+        if locked.get("enable_async_memory", self.inference.enable_async_memory):
+            user_text = str(working.get("raw_user_message") or run.goal)
+            # Extractor sees user text primarily (not assistant paraphrase as source).
+            extract_exchange = f"USER: {user_text}\nASSISTANT: {text[:500]}"
             items = extract_memories(
-                aux, exchange=exchange, params=self.inference.memory_extract
+                aux, exchange=extract_exchange, params=self.inference.memory_extract
             )
+            uid = None
+            try:
+                if run.user_message_id:
+                    uid = run.user_message_id
+                elif (working.get("transcript_snapshot") or {}).get("user_message_id"):
+                    uid = UUID(str(working["transcript_snapshot"]["user_message_id"]))
+            except ValueError:
+                uid = None
             writes = commit_extracted(
                 self.memory,
                 actor=run.profile_id,
@@ -1244,12 +1304,16 @@ class ConversationService:
                 project_id=run.project_id,
                 items=items,
                 run_id=run_id,
+                user_message=user_text,
+                user_message_id=uid,
             )
             result["memory_writes"] = [
                 {
                     "id": str(w.item.id),
                     "pending": w.pending_resolution,
                     "content": w.item.content[:120],
+                    "subject_key": w.item.subject_key,
+                    "blocked": bool(getattr(w, "blocked", False)),
                 }
                 for w in writes
             ]
