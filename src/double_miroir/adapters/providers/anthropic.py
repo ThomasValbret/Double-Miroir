@@ -26,7 +26,9 @@ from double_miroir.adapters.providers.finish import normalize_finish_reason
 
 def _to_anthropic_messages(
     messages: list[dict[str, str]],
-) -> tuple[str, list[dict[str, Any]]]:
+    *,
+    cache_prefix: bool = False,
+) -> tuple[str | list[dict[str, Any]], list[dict[str, Any]]]:
     system_parts: list[str] = []
     out: list[dict[str, Any]] = []
     for msg in messages:
@@ -53,7 +55,22 @@ def _to_anthropic_messages(
             out.append({"role": "assistant", "content": content})
         else:
             out.append({"role": "user", "content": content})
-    return "\n\n".join(system_parts), out
+    system_text = "\n\n".join(system_parts)
+    if not system_text:
+        return "", out
+    # Lot 2: provider prompt cache when the pack supports cache_prefix.
+    if cache_prefix:
+        return (
+            [
+                {
+                    "type": "text",
+                    "text": system_text,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+            out,
+        )
+    return system_text, out
 
 
 def _normalize_anthropic_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -125,7 +142,12 @@ class AnthropicProvider:
         options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         opts = dict(options or {})
-        system, anth_messages = _to_anthropic_messages(messages)
+        use_cache = bool(
+            opts.get("cache_prefix", self._pack.capabilities.cache_prefix)
+        )
+        system, anth_messages = _to_anthropic_messages(
+            messages, cache_prefix=use_cache
+        )
         body: dict[str, Any] = {
             "model": self._pack.model,
             "messages": anth_messages,

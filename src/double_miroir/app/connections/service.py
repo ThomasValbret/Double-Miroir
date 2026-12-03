@@ -2,13 +2,13 @@
 
 Env vars remain a bootstrap path. UI-managed connections never return raw secrets.
 Status distinguishes configured / authenticated / inference_ok / verified caps.
+Durable store (Postgres or memory) survives process restart when wired.
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import os
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -18,7 +18,7 @@ from uuid import UUID, uuid4
 from cryptography.fernet import Fernet, InvalidToken
 
 from double_miroir.app.auth.crypto import ensure_fernet_key
-from double_miroir.domain.errors import DomainError, NotFoundError, PolicyDeniedError
+from double_miroir.domain.errors import DomainError, IsolationError, NotFoundError, PolicyDeniedError
 
 # Custom endpoints must be explicitly allowed (localhost / private / https).
 _BLOCKED_HOST_SUFFIXES = (".onion",)
@@ -67,7 +67,7 @@ class ProviderConnection:
     base_url: str = ""
     enabled: bool = True
     revision: int = 1
-    source: str = "ui"  # ui | env
+    source: str = "ui"  # ui | env | legacy
     # Lifecycle qualification (Lot 2).
     configured: bool = False
     authenticated: bool = False
@@ -94,12 +94,68 @@ class ProviderConnection:
             "authenticated": self.authenticated,
             "inference_ok": self.inference_ok,
             "verified_capabilities": dict(self.verified_capabilities),
+            "effective_capabilities": effective_capabilities(self),
             "efforts": list(self.efforts),
             "has_secret": bool(self.api_key_sealed),
+            "profile_id": str(self.profile_id) if self.profile_id else None,
             "wire_ids": [f"{self.kind}::{m}" for m in self.models],
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
         }
+
+    def identity_freeze(self, *, model: str = "") -> dict[str, Any]:
+        """Snapshot frozen for a turn (identity + revision + endpoint + model)."""
+        wire_model = (model or (self.models[0] if self.models else "")).strip()
+        return {
+            "connection_id": str(self.id),
+            "kind": self.kind,
+            "label": self.label,
+            "revision": int(self.revision),
+            "endpoint": self.base_url,
+            "model": wire_model,
+            "wire_id": f"{self.kind}::{wire_model}" if wire_model else self.kind,
+            "source": self.source,
+            "profile_id": str(self.profile_id) if self.profile_id else None,
+        }
+
+
+def effective_capabilities(
+    conn: ProviderConnection,
+    *,
+    declared: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Declared pack caps refined by verified inference probe when present."""
+    base = dict(declared or {})
+    if not base:
+        base = {
+            "streaming": True,
+            "tools": True,
+            "structured_json": True,
+            "vision": False,
+            "cache_prefix": False,
+            "context_tokens": 8192,
+        }
+    verified = dict(conn.verified_capabilities or {})
+    if not verified:
+        return {**base, "source": "declared", "inference_ok": bool(conn.inference_ok)}
+    out = dict(base)
+    for key in ("streaming", "tools", "structured_json", "vision", "cache_prefix", "cited_search", "code_exec"):
+        if key in verified:
+            # Effective = AND of declared and verified when both bools.
+            if isinstance(out.get(key), bool) and isinstance(verified[key], bool):
+                out[key] = bool(out[key]) and bool(verified[key])
+            else:
+                out[key] = verified[key]
+    if "context_tokens" in verified:
+        try:
+            declared_ctx = int(out.get("context_tokens") or 8192)
+            verified_ctx = int(verified["context_tokens"])
+            out["context_tokens"] = min(declared_ctx, verified_ctx) if verified_ctx > 0 else declared_ctx
+        except (TypeError, ValueError):
+            pass
+    out["source"] = "verified"
+    out["inference_ok"] = bool(conn.inference_ok)
+    return out
 
 
 def validate_endpoint_policy(*, kind: str, base_url: str) -> None:
@@ -140,12 +196,23 @@ KNOWN_KINDS = (
 
 
 class ConnectionService:
-    """In-process connection registry (+ optional durable store)."""
+    """Connection registry with optional durable store + owner ACL."""
 
     def __init__(self, *, store: Any | None = None, box: SecretBox | None = None) -> None:
         self._items: dict[UUID, ProviderConnection] = {}
         self._store = store
         self._box = box or SecretBox()
+        if self._store is not None:
+            self._reload_from_store()
+
+    def _reload_from_store(self) -> None:
+        if self._store is None:
+            return
+        try:
+            rows = self._store.list_all()
+        except Exception:
+            return
+        self._items = {c.id: c for c in rows}
 
     def bootstrap_from_env(self) -> list[ProviderConnection]:
         """Materialize env-based connections without requiring all four."""
@@ -255,14 +322,39 @@ class ConnectionService:
             rows = [c for c in rows if c.profile_id in (None, profile_id)]
         if not include_disabled:
             rows = [c for c in rows if c.enabled]
-        rows.sort(key=lambda c: (c.source != "env", c.label.lower()))
+        rows.sort(key=lambda c: (c.source != "env", c.label.lower(), str(c.id)))
         return rows
 
     def get(self, connection_id: UUID) -> ProviderConnection:
         item = self._items.get(connection_id)
+        if item is None and self._store is not None:
+            try:
+                loaded = self._store.get(connection_id)
+            except Exception:
+                loaded = None
+            if loaded is not None:
+                self._items[loaded.id] = loaded
+                item = loaded
         if item is None:
             raise NotFoundError(f"Unknown connection {connection_id}")
         return item
+
+    def require_owner(
+        self,
+        connection_id: UUID,
+        *,
+        profile_id: UUID | None,
+        allow_shared: bool = False,
+    ) -> ProviderConnection:
+        """Owner check on every mutate / reveal op."""
+        conn = self.get(connection_id)
+        if conn.profile_id is None:
+            if allow_shared or conn.source in {"env", "legacy"}:
+                return conn
+            raise IsolationError("connexion sans propriétaire")
+        if profile_id is None or conn.profile_id != profile_id:
+            raise IsolationError("connexion d'un autre profil")
+        return conn
 
     def add(
         self,
@@ -307,8 +399,12 @@ class ConnectionService:
         base_url: str | None = None,
         models: list[str] | None = None,
         enabled: bool | None = None,
+        actor: UUID | None = None,
     ) -> ProviderConnection:
-        conn = self.get(connection_id)
+        if actor is not None:
+            conn = self.require_owner(connection_id, profile_id=actor, allow_shared=True)
+        else:
+            conn = self.get(connection_id)
         if base_url is not None:
             validate_endpoint_policy(kind=conn.kind, base_url=base_url)
             conn.base_url = base_url.strip()
@@ -336,15 +432,30 @@ class ConnectionService:
         self._put(conn)
         return conn
 
-    def disable(self, connection_id: UUID) -> ProviderConnection:
-        return self.replace(connection_id, enabled=False)
+    def disable(self, connection_id: UUID, *, actor: UUID | None = None) -> ProviderConnection:
+        return self.replace(connection_id, enabled=False, actor=actor)
 
-    def enable(self, connection_id: UUID) -> ProviderConnection:
-        return self.replace(connection_id, enabled=True)
+    def enable(self, connection_id: UUID, *, actor: UUID | None = None) -> ProviderConnection:
+        return self.replace(connection_id, enabled=True, actor=actor)
 
-    def reveal_secret(self, connection_id: UUID) -> str:
+    def renew_key(
+        self,
+        connection_id: UUID,
+        api_key: str,
+        *,
+        actor: UUID | None = None,
+    ) -> ProviderConnection:
+        """Rotate secret — bumps revision and clears inference_ok."""
+        if not (api_key or "").strip():
+            raise DomainError("api_key requis pour renouveler")
+        return self.replace(connection_id, api_key=api_key.strip(), actor=actor)
+
+    def reveal_secret(self, connection_id: UUID, *, actor: UUID | None = None) -> str:
         """Server-only — never put in HTTP responses."""
-        conn = self.get(connection_id)
+        if actor is not None:
+            conn = self.require_owner(connection_id, profile_id=actor, allow_shared=True)
+        else:
+            conn = self.get(connection_id)
         return self._box.open(conn.api_key_sealed) if conn.api_key_sealed else ""
 
     def mark_inference(
@@ -353,8 +464,12 @@ class ConnectionService:
         *,
         ok: bool,
         capabilities: dict[str, Any] | None = None,
+        actor: UUID | None = None,
     ) -> ProviderConnection:
-        conn = self.get(connection_id)
+        if actor is not None:
+            conn = self.require_owner(connection_id, profile_id=actor, allow_shared=True)
+        else:
+            conn = self.get(connection_id)
         conn.inference_ok = bool(ok)
         if ok and capabilities is not None:
             conn.verified_capabilities = dict(capabilities)
@@ -363,17 +478,24 @@ class ConnectionService:
         return conn
 
     def resolve_wire(
-        self, *, provider: str, model: str = "", connection_id: UUID | None = None
+        self,
+        *,
+        provider: str,
+        model: str = "",
+        connection_id: UUID | None = None,
+        profile_id: UUID | None = None,
     ) -> tuple[ProviderConnection | None, str, str]:
-        """Return (connection|None, provider_kind, wire_model)."""
+        """Return (connection|None, provider_kind, wire_model).
+
+        When connection_id is set, that endpoint/secret wins (A≠B).
+        """
         if connection_id is not None:
             conn = self.get(connection_id)
+            if profile_id is not None and conn.profile_id not in (None, profile_id):
+                raise IsolationError("connexion d'un autre profil")
             if not conn.enabled:
                 raise DomainError(f"connexion désactivée: {conn.label}")
             wire_model = (model or (conn.models[0] if conn.models else "")).strip()
-            if wire_model and wire_model not in conn.models:
-                # Manual gateway ID allowed.
-                pass
             return conn, conn.kind, wire_model or _default_model(conn.kind)
 
         # Wire form provider::model
@@ -381,8 +503,14 @@ class ConnectionService:
         wire_model = model
         if "::" in provider and not model:
             kind, wire_model = provider.split("::", 1)
-        matches = [c for c in self.list(include_disabled=False) if c.kind == kind]
-        conn = matches[0] if matches else None
+        matches = [
+            c
+            for c in self.list(include_disabled=False, profile_id=profile_id)
+            if c.kind == kind
+        ]
+        conn = matches[0] if len(matches) == 1 else (matches[0] if matches else None)
+        # Ambiguous same-kind connections without connection_id: still pick first
+        # but callers should pass connection_id (composer does).
         if not wire_model and conn and conn.models:
             wire_model = conn.models[0]
         if not wire_model:
@@ -395,6 +523,7 @@ class ConnectionService:
             try:
                 self._store.upsert(conn)
             except Exception:
+                # Keep in-memory truth; durable write failures surface on next reload.
                 pass
 
 

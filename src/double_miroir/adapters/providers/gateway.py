@@ -29,6 +29,11 @@ class ProviderGateway:
     def register(self, provider: Provider) -> None:
         self._providers[provider.pack.provider] = provider
 
+    def register_alias(self, alias: str, provider: Provider) -> None:
+        """Register under an explicit key (e.g. conn:<uuid>) without changing pack.provider."""
+        self._providers[alias] = provider
+        self._unavailable.discard(alias)
+
     def unregister(self, name: str) -> None:
         self._providers.pop(name, None)
         self._unavailable.discard(name)

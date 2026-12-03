@@ -191,6 +191,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         """Inference test — ok only after an actual completion response.
 
         Never logs secrets. Missing config → clear invalid state (not success).
+        When connection_id is set, materialize that connection (A≠B).
         """
         from double_miroir.adapters.providers.base import CompletionRequest
         from double_miroir.adapters.providers.required import describe_missing, missing_env_for
@@ -202,9 +203,23 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         name = str((body or {}).get("provider") or "").strip()
         model = str((body or {}).get("model") or "").strip()
         connection_id = body.get("connection_id")
+        actor = None
+        try:
+            sess = _require_session(request, svc)
+            actor = sess.profile_id
+        except DomainError:
+            actor = None
+        conn = None
         if connection_id:
             try:
-                conn = svc.connections.get(UUID(str(connection_id)))
+                if actor is not None:
+                    conn = svc.connections.require_owner(
+                        UUID(str(connection_id)),
+                        profile_id=actor,
+                        allow_shared=True,
+                    )
+                else:
+                    conn = svc.connections.get(UUID(str(connection_id)))
                 name = conn.kind
                 if not model and conn.models:
                     model = conn.models[0]
@@ -217,7 +232,16 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             return _json_error(DomainError("provider required"), 400)
         missing = missing_env_for(name)
         try:
-            prov = svc.gateway.resolve(name, model=model) if model else svc.gateway.get(name)
+            if conn is not None:
+                from double_miroir.app.connections.materialize import materialize_provider
+
+                prov = materialize_provider(svc.connections, conn, model=model)
+            else:
+                prov = (
+                    svc.gateway.resolve(name, model=model)
+                    if model
+                    else svc.gateway.get(name)
+                )
         except DomainError as exc:
             msg = describe_missing(name) if missing else str(exc)
             return JSONResponse(
@@ -247,7 +271,9 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         except Exception as exc:  # noqa: BLE001 — surface clear invalid state
             if connection_id:
                 try:
-                    svc.connections.mark_inference(UUID(str(connection_id)), ok=False)
+                    svc.connections.mark_inference(
+                        UUID(str(connection_id)), ok=False, actor=actor
+                    )
                 except DomainError:
                     pass
             return JSONResponse(
@@ -256,6 +282,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     "provider": pack.provider,
                     "model": pack.model,
                     "wire_id": f"{pack.provider}::{pack.model}",
+                    "endpoint": getattr(prov, "base_url", "") or (conn.base_url if conn else ""),
                     "registered": True,
                     "inference": False,
                     "error": f"Inférence échouée: {exc}",
@@ -266,12 +293,17 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             "streaming": pack.capabilities.streaming,
             "tools": pack.capabilities.tools,
             "structured_json": pack.capabilities.structured_json,
+            "vision": pack.capabilities.vision,
+            "cache_prefix": pack.capabilities.cache_prefix,
             "context_tokens": pack.capabilities.context_tokens,
         }
         if connection_id:
             try:
                 svc.connections.mark_inference(
-                    UUID(str(connection_id)), ok=True, capabilities=caps
+                    UUID(str(connection_id)),
+                    ok=True,
+                    capabilities=caps,
+                    actor=actor,
                 )
             except DomainError:
                 pass
@@ -281,6 +313,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 "provider": pack.provider,
                 "model": pack.model,
                 "wire_id": f"{pack.provider}::{pack.model}",
+                "endpoint": getattr(prov, "base_url", "") or (conn.base_url if conn else ""),
+                "connection_id": str(connection_id) if connection_id else None,
                 "registered": True,
                 "inference": True,
                 "missing_env": list(missing),
@@ -342,12 +376,12 @@ def create_app(service: ConversationService | None = None) -> Starlette:
     async def update_connection(request: Request) -> Response:
         connection_id = UUID(request.path_params["connection_id"])
         try:
-            _require_session(request, svc)
+            sess = _require_session(request, svc)
             body = await request.json()
             models = body.get("models")
             if isinstance(models, str):
                 models = [m.strip() for m in models.split(",") if m.strip()]
-            kwargs: dict[str, Any] = {}
+            kwargs: dict[str, Any] = {"actor": sess.profile_id}
             if "label" in body:
                 kwargs["label"] = str(body.get("label") or "")
             if "base_url" in body:
@@ -364,7 +398,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             if conn.enabled:
                 sync_connection_to_gateway(svc.gateway, svc.connections, conn)
             else:
-                # Keep mocks; only drop if no other enabled connection of same kind.
+                # Keep mocks; only drop kind slot if no other enabled of same kind.
                 others = [
                     c
                     for c in svc.connections.list(include_disabled=False)
@@ -375,17 +409,59 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     "mock-beta",
                     "mock-gamma",
                 }:
-                    svc.gateway.mark_unavailable(conn.kind)
+                    try:
+                        svc.gateway.mark_unavailable(conn.kind)
+                    except DomainError:
+                        pass
+                from double_miroir.app.connections.materialize import connection_alias
+
+                try:
+                    svc.gateway.unregister(connection_alias(conn.id))
+                except Exception:
+                    pass
         except (KeyError, ValueError, DomainError) as exc:
-            status = 404 if isinstance(exc, NotFoundError) else 400
+            from double_miroir.domain.errors import IsolationError as _Iso
+
+            if isinstance(exc, _Iso):
+                status = 403
+            elif isinstance(exc, NotFoundError):
+                status = 404
+            else:
+                status = 400
+            return _json_error(exc, status)
+        return JSONResponse({"connection": conn.public_dict()})
+
+    async def renew_connection_key(request: Request) -> Response:
+        connection_id = UUID(request.path_params["connection_id"])
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            conn = svc.connections.renew_key(
+                connection_id,
+                str(body.get("api_key") or ""),
+                actor=sess.profile_id,
+            )
+            from double_miroir.app.connections.materialize import sync_connection_to_gateway
+
+            if conn.enabled:
+                sync_connection_to_gateway(svc.gateway, svc.connections, conn)
+        except (KeyError, ValueError, DomainError) as exc:
+            from double_miroir.domain.errors import IsolationError as _Iso
+
+            if isinstance(exc, _Iso):
+                status = 403
+            elif isinstance(exc, NotFoundError):
+                status = 404
+            else:
+                status = 400
             return _json_error(exc, status)
         return JSONResponse({"connection": conn.public_dict()})
 
     async def disable_connection(request: Request) -> Response:
         connection_id = UUID(request.path_params["connection_id"])
         try:
-            _require_session(request, svc)
-            conn = svc.connections.disable(connection_id)
+            sess = _require_session(request, svc)
+            conn = svc.connections.disable(connection_id, actor=sess.profile_id)
             others = [
                 c
                 for c in svc.connections.list(include_disabled=False)
@@ -396,8 +472,21 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     svc.gateway.mark_unavailable(conn.kind)
                 except DomainError:
                     pass
+            from double_miroir.app.connections.materialize import connection_alias
+
+            try:
+                svc.gateway.unregister(connection_alias(conn.id))
+            except Exception:
+                pass
         except DomainError as exc:
-            status = 404 if isinstance(exc, NotFoundError) else 400
+            from double_miroir.domain.errors import IsolationError as _Iso
+
+            if isinstance(exc, _Iso):
+                status = 403
+            elif isinstance(exc, NotFoundError):
+                status = 404
+            else:
+                status = 400
             return _json_error(exc, status)
         return JSONResponse({"connection": conn.public_dict()})
 
@@ -1235,6 +1324,11 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/connections", list_connections, methods=["GET"]),
         Route("/connections", create_connection, methods=["POST"]),
         Route("/connections/{connection_id}", update_connection, methods=["PATCH"]),
+        Route(
+            "/connections/{connection_id}/renew-key",
+            renew_connection_key,
+            methods=["POST"],
+        ),
         Route(
             "/connections/{connection_id}/disable",
             disable_connection,

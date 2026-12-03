@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from uuid import UUID
 
 from double_miroir.adapters.providers.openai_compatible import OpenAICompatibleProvider
 from double_miroir.adapters.providers.packs import (
@@ -14,6 +15,11 @@ from double_miroir.adapters.providers.packs import (
 )
 from double_miroir.app.connections.service import ConnectionService, ProviderConnection
 from double_miroir.domain.errors import DomainError
+
+
+def connection_alias(connection_id: UUID) -> str:
+    """Gateway alias unique per connection (A≠B even for same kind)."""
+    return f"conn:{connection_id}"
 
 
 def materialize_provider(
@@ -92,11 +98,37 @@ def materialize_provider(
 def sync_connection_to_gateway(
     gateway: Any, connections: ConnectionService, conn: ProviderConnection
 ) -> None:
-    """Register/replace the gateway entry for this connection's kind."""
+    """Register connection under a unique alias; kind slot only if sole enabled.
+
+    Multiple openai-compatible (or same-kind) connections must not overwrite
+    each other on the kind key — the turn path materializes by connection_id.
+    """
     if not conn.enabled:
+        try:
+            gateway.unregister(connection_alias(conn.id))
+        except Exception:
+            pass
         return
     try:
         prov = materialize_provider(connections, conn)
     except Exception:
         return
-    gateway.register(prov)
+    # Always keep a connection-scoped alias so A≠B after restart / re-sync.
+    if hasattr(gateway, "register_alias"):
+        gateway.register_alias(connection_alias(conn.id), prov)
+    else:
+        # Fallback: stash on providers dict under alias if present.
+        gateway.register(prov)
+        try:
+            gateway._providers[connection_alias(conn.id)] = prov  # noqa: SLF001
+        except Exception:
+            pass
+
+    # Kind-level slot: only when this is the unique enabled connection of that kind.
+    others = [
+        c
+        for c in connections.list(include_disabled=False)
+        if c.kind == conn.kind and c.id != conn.id
+    ]
+    if not others:
+        gateway.register(prov)

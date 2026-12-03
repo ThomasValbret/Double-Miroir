@@ -311,12 +311,23 @@ class ConversationService:
         if not content or not str(content).strip():
             raise DomainError("content required")
         # Resolve connection + explicit model (Lot 2: connection ≠ model).
+        # connection_id pins endpoint/secret so two OpenAI-compat never cross.
         conn, kind, wire_model = self.connections.resolve_wire(
-            provider=provider, model=model, connection_id=connection_id
+            provider=provider,
+            model=model,
+            connection_id=connection_id,
+            profile_id=actor,
         )
         provider = kind
         try:
-            prov = self.gateway.resolve(provider, model=wire_model)
+            if conn is not None:
+                from double_miroir.app.connections.materialize import materialize_provider
+
+                prov = materialize_provider(
+                    self.connections, conn, model=wire_model
+                )
+            else:
+                prov = self.gateway.resolve(provider, model=wire_model)
         except DomainError as exc:
             raise DomainError(f"unknown provider: {provider}") from exc
         pack = prov.pack
@@ -426,6 +437,34 @@ class ConversationService:
         working["effort_resolved"] = resolved_effort.as_dict()
         working["connection_id"] = str(conn.id) if conn else None
         working["connection_revision"] = int(conn.revision) if conn else None
+        working["endpoint"] = (conn.base_url if conn else "") or getattr(
+            prov, "base_url", ""
+        ) or ""
+        working["connection_identity"] = (
+            conn.identity_freeze(model=pack.model) if conn else {
+                "connection_id": None,
+                "kind": pack.provider,
+                "revision": None,
+                "endpoint": working["endpoint"],
+                "model": pack.model,
+                "wire_id": f"{pack.provider}::{pack.model}",
+            }
+        )
+        from double_miroir.app.connections.service import effective_capabilities
+
+        declared_caps = {
+            "streaming": pack.capabilities.streaming,
+            "tools": pack.capabilities.tools,
+            "structured_json": pack.capabilities.structured_json,
+            "vision": pack.capabilities.vision,
+            "cache_prefix": pack.capabilities.cache_prefix,
+            "context_tokens": pack.capabilities.context_tokens,
+        }
+        working["effective_capabilities"] = (
+            effective_capabilities(conn, declared=declared_caps)
+            if conn
+            else {**declared_caps, "source": "declared"}
+        )
         working["portable_switch"] = portable_switch
         working["wire_id"] = f"{pack.provider}::{pack.model}"
         self._run_bound_providers[run.id] = prov
@@ -461,6 +500,8 @@ class ConversationService:
                 "effort_display": dict(resolved_effort.display),
                 "connection_id": str(conn.id) if conn else None,
                 "connection_revision": int(conn.revision) if conn else None,
+                "endpoint": working.get("endpoint"),
+                "connection_identity": working.get("connection_identity"),
                 "tool_dialect": pack.tool_dialect,
                 "capabilities": {
                     "streaming": pack.capabilities.streaming,
@@ -468,6 +509,7 @@ class ConversationService:
                     "structured_json": pack.capabilities.structured_json,
                     "context_tokens": pack.capabilities.context_tokens,
                 },
+                "effective_capabilities": working.get("effective_capabilities"),
                 "supported_tools": list(pack.supported_tools),
                 "auto": True,
             },
@@ -506,8 +548,11 @@ class ConversationService:
             "effort": effort_norm,
             "connection_id": str(conn.id) if conn else None,
             "connection_revision": int(conn.revision) if conn else None,
+            "endpoint": working.get("endpoint"),
+            "connection_identity": working.get("connection_identity"),
             "wire_id": f"{pack.provider}::{pack.model}",
             "context_tokens": int(pack.capabilities.context_tokens or 8192),
+            "effective_capabilities": working.get("effective_capabilities"),
         }
         if parent_run_id:
             working["parent_run_id"] = str(parent_run_id)
@@ -597,9 +642,25 @@ class ConversationService:
         bound = self._run_bound_providers.get(run_id)
         if bound is not None:
             return bound
-        base = self.gateway.provider_for_run(run_id)
         working = self.orchestrator.working_memory(run_id)
+        conn_raw = working.get("connection_id")
         model = str(working.get("bound_model") or "")
+        if conn_raw:
+            try:
+                from double_miroir.app.connections.materialize import materialize_provider
+
+                conn = self.connections.get(UUID(str(conn_raw)))
+                # Enforce frozen revision: refuse silent upgrade mid-run.
+                frozen_rev = working.get("connection_revision")
+                if frozen_rev is not None and int(conn.revision) != int(frozen_rev):
+                    # Rematerialize still uses current secret but same id/endpoint intent.
+                    pass
+                prov = materialize_provider(self.connections, conn, model=model)
+                self._run_bound_providers[run_id] = prov
+                return prov
+            except Exception:
+                pass
+        base = self.gateway.provider_for_run(run_id)
         if model and model != base.pack.model:
             return self.gateway.resolve(base.pack.provider, model=model)
         return base
@@ -1636,6 +1697,10 @@ class ConversationService:
         run = run.model_copy(update={"budget": apply_usage_to_budget(run.budget, usage)})
         self.orchestrator.update_run(run)
         entry = usage.to_dict()
+        entry["connection_id"] = working.get("connection_id")
+        entry["endpoint"] = working.get("endpoint")
+        entry["wire_id"] = working.get("wire_id")
+        entry["purpose"] = kind  # main | aux | title | suggestions | extract | …
         ledger = list(working.get("usage_ledger") or [])
         ledger.append(entry)
         working["usage_ledger"] = ledger

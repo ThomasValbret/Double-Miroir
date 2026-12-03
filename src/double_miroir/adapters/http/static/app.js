@@ -367,9 +367,17 @@
 
     const emptyHint = $("#chat-empty-providers");
     const live = Number(data.live_count || 0);
-    if (emptyHint) emptyHint.hidden = live > 0;
+    const connCount = (data.connections || []).filter((c) => c.enabled).length;
+    if (emptyHint) {
+      emptyHint.hidden = live > 0 || connCount > 0;
+      if (!emptyHint.hidden && !emptyHint.dataset.bound) {
+        emptyHint.dataset.bound = "1";
+        emptyHint.style.cursor = "pointer";
+        emptyHint.addEventListener("click", () => activateTab("settings"));
+      }
+    }
 
-    // Composer options: prefer connection wire_ids, else gateway packs.
+    // Composer options: prefer connections (value keyed by connection_id so A≠B).
     const options = [];
     for (const c of data.connections || []) {
       if (!c.enabled) continue;
@@ -380,6 +388,7 @@
           connection_id: c.id,
           label: `${c.label || c.kind} / ${m}`,
           wire_id: `${c.kind}::${m}`,
+          value: `conn:${c.id}::${m}`,
         });
       }
     }
@@ -392,12 +401,13 @@
           connection_id: null,
           label: `${p.provider} / ${p.model}`,
           wire_id: p.wire_id || `${p.provider}::${p.model}`,
+          value: p.wire_id || `${p.provider}::${p.model}`,
         });
       }
     }
     for (const o of options) {
       const opt = document.createElement("option");
-      opt.value = o.wire_id;
+      opt.value = o.value || o.wire_id;
       opt.textContent = o.label;
       opt.dataset.provider = o.provider;
       opt.dataset.model = o.model;
@@ -424,13 +434,16 @@
           c.authenticated ? "auth" : "sans clé",
           c.inference_ok ? "inférence OK" : "inférence non vérifiée",
         ].join(" · ");
+        const endpoint = c.base_url ? `<br/>endpoint: ${escapeHtml(c.base_url)}` : "";
         card.innerHTML = `<h3>${escapeHtml(c.label || c.kind)}</h3>
-          <p>${escapeHtml(c.kind)} · rév. ${c.revision}<br/>
+          <p>${escapeHtml(c.kind)} · rév. ${c.revision}${endpoint}<br/>
           modèles: ${escapeHtml((c.models || []).join(", ") || "—")}<br/>
           <span class="hint">${escapeHtml(status)}</span>
           ${c.source === "env" ? '<br/><span class="hint">bootstrap env</span>' : ""}</p>
           <div class="row">
             <button type="button" data-test-conn="${escapeHtml(c.id)}">Tester l’inférence</button>
+            <button type="button" class="ghost" data-edit-conn="${escapeHtml(c.id)}">Modifier</button>
+            <button type="button" class="ghost" data-renew-conn="${escapeHtml(c.id)}">Renouveler clé</button>
             <button type="button" class="ghost" data-disable-conn="${escapeHtml(c.id)}">${
               c.enabled ? "Désactiver" : "Réactiver"
             }</button>
@@ -449,6 +462,43 @@
           if (!c) return;
           if (c.enabled) await api(`/connections/${id}/disable`, { method: "POST" });
           else await api(`/connections/${id}`, { method: "PATCH", json: { enabled: true } });
+          await refreshProviders();
+        });
+      });
+      box.querySelectorAll("[data-edit-conn]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-edit-conn");
+          const c = (data.connections || []).find((x) => x.id === id);
+          if (!c) return;
+          const label = window.prompt("Libellé", c.label || c.kind);
+          if (label === null) return;
+          const models = window.prompt(
+            "Modèles (virgules)",
+            (c.models || []).join(", ")
+          );
+          if (models === null) return;
+          const base_url = window.prompt("Base URL", c.base_url || "");
+          if (base_url === null) return;
+          await api(`/connections/${id}`, {
+            method: "PATCH",
+            json: {
+              label,
+              models: models.split(",").map((s) => s.trim()).filter(Boolean),
+              base_url,
+            },
+          });
+          await refreshProviders();
+        });
+      });
+      box.querySelectorAll("[data-renew-conn]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-renew-conn");
+          const api_key = window.prompt("Nouvelle clé API (ne sera jamais affichée)");
+          if (!api_key) return;
+          await api(`/connections/${id}/renew-key`, {
+            method: "POST",
+            json: { api_key },
+          });
           await refreshProviders();
         });
       });
@@ -472,11 +522,18 @@
     modelSel.innerHTML = "";
     if (!opt) return;
     const provider = opt.dataset.provider || "";
+    const connectionId = opt.dataset.connectionId || null;
     const models = new Set();
     if (opt.dataset.model) models.add(opt.dataset.model);
     const catalog = state.providerCatalog || {};
     for (const c of catalog.connections || []) {
-      if (c.kind === provider && c.enabled) (c.models || []).forEach((m) => models.add(m));
+      if (!c.enabled) continue;
+      if (connectionId) {
+        if (c.id !== connectionId) continue;
+      } else if (c.kind !== provider) {
+        continue;
+      }
+      (c.models || []).forEach((m) => models.add(m));
     }
     if (!models.size) {
       for (const p of catalog.providers || []) {

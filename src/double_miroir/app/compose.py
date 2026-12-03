@@ -35,6 +35,9 @@ def compose_service(
     from double_miroir.app.run.journal import EventJournal, PostgresJournalStore
     from double_miroir.app.run.orchestrator import RunOrchestrator
 
+    from double_miroir.adapters.persistence.connection_store import PostgresConnectionStore
+    from double_miroir.app.connections.materialize import sync_connection_to_gateway
+
     pg = Postgres(dsn)
     store = PostgresChatStore(pg)
     memory_store = PostgresMemoryStore(pg)
@@ -42,7 +45,7 @@ def compose_service(
     workspace = WorkspaceStore(chat_store=store)
     journal = EventJournal(store=PostgresJournalStore(store))
     orchestrator = RunOrchestrator(journal=journal, chat_store=store)
-    connections = ConnectionService()
+    connections = ConnectionService(store=PostgresConnectionStore(pg))
     connections.bootstrap_from_env()
     kwargs = {
         "auth": auth,
@@ -54,4 +57,8 @@ def compose_service(
     }
     if gateway is not None:
         kwargs["gateway"] = gateway
-    return ConversationService(**kwargs)
+    svc = ConversationService(**kwargs)
+    # Re-materialize durable connections into the gateway (A≠B aliases).
+    for conn in connections.list(include_disabled=False):
+        sync_connection_to_gateway(svc.gateway, connections, conn)
+    return svc
