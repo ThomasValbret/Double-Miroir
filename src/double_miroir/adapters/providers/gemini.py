@@ -23,6 +23,7 @@ from double_miroir.adapters.providers.errors import (
     map_http_error,
 )
 from double_miroir.adapters.providers.finish import normalize_finish_reason
+from double_miroir.app.tools.execution_allowlist import CHAT_SUPPORTED_TOOLS
 
 
 def _openai_multimodal_to_gemini_parts(content: Any) -> list[dict[str, Any]]:
@@ -391,7 +392,7 @@ def from_env() -> GeminiProvider | None:
         risk_score=0.35,
         data_residency="us",
         tool_dialect="gemini-tools",
-        supported_tools=("search.cited", "files.read", "code.exec", "memory.recall"),
+        supported_tools=CHAT_SUPPORTED_TOOLS,
         error_rate=0.02,
         available=True,
     )

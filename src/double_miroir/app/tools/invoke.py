@@ -5,6 +5,7 @@ Observation payloads are checked as untrusted and cannot escalate privileges.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -12,7 +13,9 @@ from double_miroir.app.tools.policy import ToolPolicy
 from double_miroir.app.tools.receipts import ReceiptLedger
 from double_miroir.app.tools.registry import ToolRegistry
 from double_miroir.domain.entities import ToolInvocation
+from double_miroir.domain.errors import PolicyDeniedError
 from double_miroir.domain.permissions import assert_untrusted_payload
+from double_miroir.domain.receipts import EffectClass
 
 
 class ToolInvoker:
@@ -36,9 +39,42 @@ class ToolInvoker:
         *,
         run_id: UUID | None = None,
         idempotency_key: str | None = None,
+        allowed_tools: Collection[str] | None = None,
     ) -> ToolInvocation:
-        definition = self.policy.authorize(tool_name)
         key = idempotency_key or f"{tool_name}:{uuid4()}"
+        try:
+            definition = self.registry.get(tool_name)
+        except KeyError:
+            # Attest unknown-tool refusal (not in registry ⇒ not announced).
+            receipt = self.ledger.begin(
+                idempotency_key=key,
+                tool_name=tool_name,
+                effect_class=EffectClass.READ,
+                payload=payload if isinstance(payload, dict) else {"value": payload},
+                tool_version="0",
+            )
+            refused = {
+                "ok": False,
+                "untrusted": True,
+                "refused": True,
+                "error": f"Unknown tool '{tool_name}'",
+                "reason": "unknown_tool",
+                "announced": sorted(allowed_tools) if allowed_tools is not None else None,
+            }
+            completed = self.ledger.complete(key, response=refused, failed=True)
+            invocation = ToolInvocation(
+                run_id=run_id or uuid4(),
+                tool_name=tool_name,
+                tool_version="0",
+                input=payload if isinstance(payload, dict) else {"value": payload},
+                output=refused,
+                untrusted_output=True,
+                idempotency_key=key,
+                receipt_id=completed.id,
+            )
+            self._invocations.append(invocation)
+            return invocation
+
         receipt = self.ledger.begin(
             idempotency_key=key,
             tool_name=definition.name,
@@ -67,6 +103,25 @@ class ToolInvoker:
                 "tool": tool_name,
                 "prior_status": prior.status if prior else "duplicate",
             }
+            self._invocations.append(invocation)
+            return invocation
+
+        try:
+            self.policy.authorize(tool_name, allowed=allowed_tools)
+        except PolicyDeniedError as exc:
+            refused = {
+                "ok": False,
+                "untrusted": True,
+                "refused": True,
+                "error": str(exc),
+                "reason": "not_in_announced_allowlist"
+                if "not_in_announced_allowlist" in str(exc)
+                else "policy_denied",
+                "announced": sorted(allowed_tools) if allowed_tools is not None else None,
+            }
+            completed = self.ledger.complete(key, response=refused, failed=True)
+            invocation.output = refused
+            invocation.receipt_id = completed.id
             self._invocations.append(invocation)
             return invocation
 

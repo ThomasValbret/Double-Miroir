@@ -1201,6 +1201,7 @@ class ConversationService:
             "conversationnelle": intent.conversationnelle,
             "urgence_outils": intent.urgence_outils,
             "tools": intent.tool_names(),
+            "announced_tools": intent.announced_tool_names(),
         }
         working["rewritten_query"] = rewritten
         working["aux_provider"] = aux_name
@@ -1860,22 +1861,50 @@ class ConversationService:
                 payload={"filenames": seeded, "count": len(seeded)},
             )
 
+    def _resolve_announced_tools(
+        self, intent: IntentRoute, *, pack: Any | None = None
+    ) -> list[str]:
+        """Announced ∩ pack.supported_tools (when pack lists any)."""
+        announced = list(intent.announced_tool_names())
+        if pack is not None:
+            supported = list(getattr(pack, "supported_tools", ()) or ())
+            if supported:
+                allowed = set(supported)
+                announced = [n for n in announced if n in allowed]
+        return announced
+
     def _tool_loop(self, run_id: UUID, intent: IntentRoute) -> Iterator[RunEvent]:
         """One ReAct tool cycle: SELECT → AUTHORIZE → ACT (parallel) → OBSERVE → VERIFY."""
         run = self.orchestrator.get(run_id)
         working = self.orchestrator.working_memory(run_id)
         self._seed_attachment_files(run_id)
         tool_names = intent.tool_names()[: self.inference.max_tool_iterations]
+        provider = self._provider_for_run(run_id)
+        pack = getattr(provider, "pack", None)
+        announced = self._resolve_announced_tools(intent, pack=pack)
+        # Auto-run tools must also be announced (no silent extras).
+        tool_names = [n for n in tool_names if n in set(announced) or not announced]
+        if not announced:
+            announced = list(tool_names)
         working["selected_tools"] = tool_names
+        working["announced_tools"] = announced
+        allowed = frozenset(announced)
 
         self.orchestrator.advance(run_id, RunState.SELECT_TOOL, reason="intent_tools")
         yield self._latest_transition_event(run_id, RunState.SELECT_TOOL)
         self.orchestrator.advance(run_id, RunState.AUTHORIZE, reason="auth_batch")
         yield self._latest_transition_event(run_id, RunState.AUTHORIZE)
+        self.orchestrator.journal.append(
+            run_id,
+            "tools.announced",
+            state=RunState.AUTHORIZE,
+            payload={"announced": announced, "auto_run": tool_names},
+        )
         self.orchestrator.advance(run_id, RunState.ACT, reason="act_parallel")
         yield self._latest_transition_event(run_id, RunState.ACT)
 
         observations: list[dict[str, Any]] = []
+        attestations: list[dict[str, Any]] = []
         for i, name in enumerate(tool_names):
             call_id = f"{run_id}:{name}:{i+1}"
             payload: dict[str, Any] = {
@@ -1916,14 +1945,22 @@ class ConversationService:
                     payload["files"] = seeded_files
             try:
                 invocation = self.tools.invoker.invoke(
-                    name, payload, run_id=run_id, idempotency_key=call_id
+                    name,
+                    payload,
+                    run_id=run_id,
+                    idempotency_key=call_id,
+                    allowed_tools=allowed,
                 )
+                out = invocation.output or {}
+                refused = bool(out.get("refused"))
                 obs = {
                     "tool": name,
                     "call_id": call_id,
-                    "ok": True,
-                    "output": invocation.output,
+                    "ok": bool(out.get("ok", True)) and not refused,
+                    "output": out,
                     "untrusted": True,
+                    "receipt_id": str(invocation.receipt_id) if invocation.receipt_id else None,
+                    "refused": refused,
                 }
             except Exception as exc:
                 obs = {
@@ -1932,8 +1969,21 @@ class ConversationService:
                     "ok": False,
                     "error": str(exc),
                     "untrusted": True,
+                    "refused": False,
                 }
             observations.append(obs)
+            attestations.append(
+                {
+                    "tool": name,
+                    "call_id": call_id,
+                    "announced": True,
+                    "authorized": not bool(obs.get("refused")),
+                    "executed": bool(obs.get("ok")) and not bool(obs.get("refused")),
+                    "attested": bool(obs.get("receipt_id")),
+                    "receipt_id": obs.get("receipt_id"),
+                    "ok": obs.get("ok"),
+                }
+            )
             self.orchestrator.journal.append(
                 run_id,
                 "tool.observation",
@@ -1947,6 +1997,7 @@ class ConversationService:
         yield self._latest_transition_event(run_id, RunState.VERIFY)
 
         working["tool_observations"] = observations
+        working["tool_attestations"] = attestations
         messages = list(working.get("provider_messages") or [])
         for obs in observations:
             messages.append(
@@ -2032,9 +2083,14 @@ class ConversationService:
         intent = self._intent_from_working(working)
         tools_payload = None
         pack = provider.pack
+        announced = self._resolve_announced_tools(intent, pack=pack)
+        if not announced and working.get("announced_tools"):
+            announced = list(working.get("announced_tools") or [])
+        working["announced_tools"] = announced
+        allowed = frozenset(announced)
         if intent.needs_tools and pack.capabilities.tools:
             tool_defs: list[tuple[str, str, dict[str, Any]]] = []
-            for name in intent.tool_names():
+            for name in announced:
                 try:
                     definition = self.tools.registry.get(name)
                 except KeyError:
@@ -2144,6 +2200,7 @@ class ConversationService:
                 break
 
             observations: list[dict[str, Any]] = []
+            attestations = list(working.get("tool_attestations") or [])
             for tc in pending_tools[: self.inference.max_tool_iterations]:
                 call_id = (tc.id or "").strip() or f"call_{tc.name}_{len(observations)+1}"
                 try:
@@ -2162,13 +2219,20 @@ class ConversationService:
                         args if isinstance(args, dict) else {"value": args},
                         run_id=run_id,
                         idempotency_key=f"{run_id}:{call_id}",
+                        allowed_tools=allowed,
                     )
+                    out = invocation.output or {}
+                    refused = bool(out.get("refused"))
                     obs = {
                         "tool": tc.name,
                         "call_id": call_id,
-                        "ok": True,
-                        "output": invocation.output,
+                        "ok": bool(out.get("ok", True)) and not refused,
+                        "output": out,
                         "untrusted": True,
+                        "receipt_id": str(invocation.receipt_id)
+                        if invocation.receipt_id
+                        else None,
+                        "refused": refused,
                     }
                 except Exception as exc:
                     obs = {
@@ -2177,14 +2241,28 @@ class ConversationService:
                         "ok": False,
                         "error": str(exc),
                         "untrusted": True,
+                        "refused": False,
                     }
                 observations.append(obs)
+                attestations.append(
+                    {
+                        "tool": tc.name,
+                        "call_id": call_id,
+                        "announced": tc.name in allowed,
+                        "authorized": not bool(obs.get("refused")),
+                        "executed": bool(obs.get("ok")) and not bool(obs.get("refused")),
+                        "attested": bool(obs.get("receipt_id")),
+                        "receipt_id": obs.get("receipt_id"),
+                        "ok": obs.get("ok"),
+                    }
+                )
                 self.orchestrator.journal.append(
                     run_id,
                     "tool.observation",
                     state=RunState.SYNTHESIZE,
                     payload=obs,
                 )
+            working["tool_attestations"] = attestations
             # Dialect-correct continuation: assistant tool-call block THEN results,
             # matched by call id (two same-tool calls ≠ last observation twice).
             stamped = [

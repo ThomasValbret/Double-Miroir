@@ -38,7 +38,10 @@ def test_router_respects_required_tools_policy():
     decision = router.route(
         RoutingPreference(prefer_quality=0.0, require_tools=["code.exec"], max_risk=1.0)
     )
-    assert decision.provider == "mock-beta"
+    # Contre-audit lot 6: mock-alpha also announces code.exec; prefer_quality=0
+    # picks the cheaper eligible pack (alpha), not only beta.
+    assert "code.exec" in decision.pack.supported_tools
+    assert decision.provider in {"mock-alpha", "mock-beta"}
     with pytest.raises(PolicyDeniedError):
         router.route(
             RoutingPreference(

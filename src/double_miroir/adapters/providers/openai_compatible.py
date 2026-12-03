@@ -27,6 +27,7 @@ from double_miroir.adapters.providers.errors import (
     map_http_error,
 )
 from double_miroir.adapters.providers.finish import normalize_finish_reason
+from double_miroir.app.tools.execution_allowlist import CHAT_SUPPORTED_TOOLS
 
 
 def _env(name: str, default: str = "") -> str:
@@ -64,7 +65,7 @@ def default_openai_compat_pack(
         risk_score=risk_score,
         data_residency=data_residency,
         tool_dialect=tool_dialect,
-        supported_tools=("search.cited", "files.read", "code.exec", "memory.recall"),
+        supported_tools=CHAT_SUPPORTED_TOOLS,
         error_rate=0.02,
         available=True,
     )
