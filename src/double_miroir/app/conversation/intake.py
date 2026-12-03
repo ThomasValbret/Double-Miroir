@@ -6,6 +6,7 @@ Called from ConversationService while advancing the existing ReAct machine
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Sequence
 
