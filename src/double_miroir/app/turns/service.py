@@ -71,7 +71,8 @@ class TurnService:
             vision_capable=vision_capable,
         )
 
-        # Idempotence before creating a new thread: same key+command → prior receipt.
+        # Idempotence before creating a new thread: same key → replay without
+        # double conversation creation. Fingerprint conflict still raised in send.
         if idempotency_key and conversation_id is None:
             prior = self.svc._commands.get_command(idempotency_key)  # noqa: SLF001
             if prior is not None:
@@ -89,7 +90,7 @@ class TurnService:
             if project_id and conv.project_id and conv.project_id != project_id:
                 raise DomainError("conversation does not belong to project_id")
 
-        # Lot 5: source_ids go through send_message so assemble admits corpus passages.
+        # Shared ConversationService admission (verbatim text + typed parts).
         # Start executor only after vision_* is stashed — otherwise SYNTHESIZE can
         # race ahead of create_turn and miss native image parts (CI flake).
         run, user_msg = self.svc.send_message(
@@ -105,6 +106,7 @@ class TurnService:
             attachment_ids=plan.attachment_ids or None,
             source_ids=source_ids or None,
             max_output_tokens=max_output_tokens,
+            route="turn",
         )
         working = self.svc.orchestrator.working_memory(run.id)
         working["modality_plan"] = plan.to_dict()
