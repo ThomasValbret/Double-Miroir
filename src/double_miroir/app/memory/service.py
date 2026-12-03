@@ -9,13 +9,15 @@ Invariants:
 - Indexation happens on write; search never re-encodes the whole corpus.
 - Forgotten / expired / purged rows are excluded from default retrieval and
   removed from the vector index so they cannot reappear.
+- Tombstones cover identity + validated aliases (forget / correct / write).
 - Procedural memories are never auto-created from a single success.
+- SQL lexical search is filtered (actor/project/status/limit) when a store exists.
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Sequence
 from uuid import UUID
@@ -82,6 +84,31 @@ def subject_from_extracted(
     return stable_subject_key(entity=entity, attribute=attr, scope=scope, namespace="inferred")
 
 
+def subject_identity_key(subject_key: str) -> str:
+    """Namespace-agnostic identity: scope:entity:attribute (last 3 parts)."""
+    parts = [p for p in (subject_key or "").split(":") if p]
+    if len(parts) >= 3:
+        return ":".join(parts[-3:])
+    return (subject_key or "").strip().lower()
+
+
+def subject_aliases(subject_key: str) -> list[str]:
+    """Validated aliases for a subject — same identity under known namespaces."""
+    key = (subject_key or "").strip()
+    if not key:
+        return []
+    parts = [p for p in key.split(":") if p]
+    aliases = {key}
+    if len(parts) >= 3:
+        scope, entity, attr = parts[-3], parts[-2], parts[-1]
+        for ns in ("inferred", "explicit", "pref", "semantic", "episodic"):
+            aliases.add(stable_subject_key(entity=entity, attribute=attr, scope=scope, namespace=ns))
+        # Bare identity without namespace (legacy).
+        aliases.add(f"{scope}:{entity}:{attr}")
+        aliases.add(f"{entity}:{attr}")
+    return sorted(aliases)
+
+
 @dataclass(frozen=True)
 class MemoryWriteResult:
     item: MemoryItem
@@ -89,6 +116,19 @@ class MemoryWriteResult:
     pending_resolution: bool = False
     corrected: bool = False
     blocked: bool = False
+    forgotten: bool = False
+    proposal_only: bool = False
+
+
+@dataclass
+class MemoryOpResult:
+    """Unified result for correct / forget / explicit write."""
+
+    op: str
+    write: MemoryWriteResult | None = None
+    forgotten: list[MemoryItem] = field(default_factory=list)
+    tombstones: list[str] = field(default_factory=list)
+    aliases: list[str] = field(default_factory=list)
 
 
 class MemoryService:
@@ -107,10 +147,20 @@ class MemoryService:
     ) -> None:
         self._items: dict[UUID, MemoryItem] = {}
         self._blocks: set[tuple[str, str, str]] = set()  # profile, project|-, subject
+        self._alias_map: dict[str, set[str]] = {}  # identity → subject keys
+        self._proposals: list[Any] = []
         self._store = store
         self._embeddings = embeddings  # EmbeddingService | None
         self._index_ops: int = 0  # observability for "no re-encode on search"
+        self._sql_search_calls: int = 0
         self.relevance_min_overlap = relevance_min_overlap
+
+    def record_proposal(self, proposal: Any) -> None:
+        """Keep non-active / doubtful candidates traceable outside ACTIVE memory."""
+        self._proposals.append(proposal)
+
+    def list_proposals(self) -> list[Any]:
+        return list(self._proposals)
 
     # --- write path ----------------------------------------------------------
 
@@ -166,7 +216,10 @@ class MemoryService:
         )
         passage_text = (passage or source_span or "").strip()
 
-        # Durable forget: block auto/inferred re-import of the same subject.
+        # Register identity aliases so forget covers variants.
+        self._register_aliases(subject)
+
+        # Durable forget: tombstone consulted on write (identity + aliases).
         if self._is_blocked(profile_id, project_id, subject) and not explicit:
             return MemoryWriteResult(
                 item=MemoryItem(
@@ -182,7 +235,7 @@ class MemoryService:
                     scope=scope_enum,
                     origin=origin_text,
                     passage=passage_text,
-                    provenance={"blocked_by_forget": True},
+                    provenance={"blocked_by_forget": True, "tombstone": True},
                 ),
                 blocked=True,
             )
@@ -527,14 +580,18 @@ class MemoryService:
         kinds: Sequence[MemoryKind] | None = None,
         include_inferred: bool = True,
         include_history: bool = False,
+        include_profile: bool = True,
+        include_project: bool = True,
         limit: int = 20,
         hybrid: bool = True,
         embedding_provider: str | None = None,
+        statuses: Sequence[str] | None = None,
     ) -> list[MemoryItem]:
         """Hybrid retrieval (lexical + embeddings) with mandatory ACL filters.
 
-        Lexical / SQL search runs first. Vectors only add hits when they gain
-        something the lexical pass missed. Never re-upserts the corpus.
+        When a durable store is present, filtered SQL lexical search runs first
+        (actor/project/status/limit) — no full-table hydrate for a turn query.
+        Vectors only add hits when they gain something the lexical pass missed.
         """
         if actor != profile_id:
             raise IsolationError("Memory search ACL: actor must equal profile_id")
@@ -542,18 +599,68 @@ class MemoryService:
         now = _utcnow()
         q = query.strip().lower()
         kind_set = set(kinds) if kinds else None
-        self._hydrate(profile_id)
+        status_filter = {
+            MemoryStatus.ACTIVE,
+            MemoryStatus.PENDING_RESOLUTION,
+        }
+        if include_history:
+            status_filter = set(MemoryStatus)
+        if statuses:
+            status_filter = {MemoryStatus(s) for s in statuses}
+
+        # Prefer filtered SQL when querying — avoid loading every row.
+        sql_ids: list[UUID] | None = None
+        if self._store is not None and q and hasattr(self._store, "lexical_search"):
+            try:
+                status_values = [s.value for s in status_filter] if not include_history else None
+                sql_ids = list(
+                    self._store.lexical_search(
+                        profile_id=profile_id,
+                        query=query,
+                        project_id=project_id,
+                        statuses=status_values,
+                        limit=max(limit, 32),
+                        include_profile_rows=include_profile,
+                        include_project_rows=include_project,
+                    )
+                )
+                self._sql_search_calls += 1
+                for mid in sql_ids:
+                    if mid not in self._items:
+                        got = self._store.get_item(mid)
+                        if got is not None:
+                            self._items[got.id] = got
+            except TypeError:
+                # Older store signature — fall through to hydrate.
+                sql_ids = None
+            except Exception:
+                sql_ids = None
+
+        if sql_ids is None:
+            self._hydrate(profile_id)
+
+        source_items: list[MemoryItem]
+        if sql_ids is not None:
+            source_items = [self._items[i] for i in sql_ids if i in self._items]
+        else:
+            source_items = list(self._iter_items(profile_id))
+
         candidates: list[MemoryItem] = []
-        for item in self._iter_items(profile_id):
+        for item in source_items:
             if item.purged:
                 continue
             if item.profile_id != profile_id:
                 continue
             if item.project_id is not None:
+                if not include_project:
+                    continue
                 if project_id is None or item.project_id != project_id:
                     continue
-            elif project_id is not None and item.kind == MemoryKind.PROJECT:
-                continue
+            else:
+                if not include_profile:
+                    continue
+                if project_id is not None and item.kind == MemoryKind.PROJECT:
+                    continue
 
             # Scope gates: thread rows only in their conversation; temp always
             # checked via expires_at below.
@@ -564,26 +671,15 @@ class MemoryService:
             if scope is MemoryScope.PROJECT and project_id is None:
                 continue
 
-            if not include_history:
-                if item.status in {
-                    MemoryStatus.FORGOTTEN,
-                    MemoryStatus.SUPERSEDED,
-                    MemoryStatus.EXPIRED,
-                    MemoryStatus.CONTRADICTED,
-                }:
-                    continue
-                if item.status not in {
-                    MemoryStatus.ACTIVE,
-                    MemoryStatus.PENDING_RESOLUTION,
-                }:
-                    continue
+            if item.status not in status_filter:
+                continue
 
             if item.expires_at is not None and item.expires_at <= now:
                 if item.status == MemoryStatus.ACTIVE:
                     item.status = MemoryStatus.EXPIRED
                     self._put(item)
                     self._deindex_item(item.id, tenant_id=str(profile_id))
-                if not include_history:
+                if MemoryStatus.EXPIRED not in status_filter:
                     continue
 
             if kind_set is not None and item.kind not in kind_set:
@@ -596,12 +692,30 @@ class MemoryService:
             candidates.append(item)
 
         if not q:
-            candidates.sort(key=lambda m: m.created_at, reverse=True)
+            # Empty query: hydrate + list recent actives (bounded).
+            if sql_ids is None and self._store is not None:
+                self._hydrate(profile_id)
+                candidates = []
+                for item in self._iter_items(profile_id):
+                    if item.purged or item.profile_id != profile_id:
+                        continue
+                    if item.project_id is not None:
+                        if not include_project:
+                            continue
+                        if project_id is not None and item.project_id != project_id:
+                            continue
+                    elif not include_profile:
+                        continue
+                    if item.status not in status_filter:
+                        continue
+                    candidates.append(item)
+            candidates.sort(key=lambda m: (m.version, m.created_at), reverse=True)
             return candidates[: max(0, limit)]
 
-        # SQL / lexical first (Lot 1). Vectors only when they add unseen hits.
+        # SQL / lexical first. Vectors only when they add unseen hits.
         lexical = [m for m in candidates if self._is_relevant(q, m)]
-        lexical.sort(key=lambda m: m.created_at, reverse=True)
+        # Recent corrections (higher version) win over older summaries.
+        lexical.sort(key=lambda m: (m.version, m.created_at), reverse=True)
         if not hybrid or self._embeddings is None or len(lexical) >= limit:
             return lexical[: max(0, limit)]
 
@@ -690,15 +804,15 @@ class MemoryService:
         item.forgotten_at = _utcnow()
         self._put(item)
         self._deindex_item(item.id, tenant_id=str(item.profile_id))
-        self._block(item.profile_id, item.project_id, item.subject_key, reason="forget")
-        # Lot 3: invalidate derived caches for this profile.
-        try:
-            from double_miroir.app.cache.local import EMBED_CACHE, SUMMARY_CACHE
-
-            SUMMARY_CACHE.invalidate_profile(str(item.profile_id))
-            EMBED_CACHE.invalidate_profile(str(item.profile_id))
-        except Exception:
-            pass
+        aliases = self._block_with_aliases(
+            item.profile_id, item.project_id, item.subject_key, reason="forget"
+        )
+        item.provenance = {
+            **(item.provenance or {}),
+            "tombstone_aliases": aliases,
+        }
+        self._put(item)
+        self._invalidate_caches(item.profile_id)
         return item
 
     def forget_subject(
@@ -709,23 +823,114 @@ class MemoryService:
         subject_key: str,
         project_id: UUID | None = None,
     ) -> list[MemoryItem]:
-        """Forget every non-purged row for a subject (active + history)."""
+        """Forget every non-purged row for a subject + aliases (active + history)."""
         if actor != profile_id:
             raise IsolationError("Memory forget ACL: actor must equal profile_id")
         self._hydrate(profile_id)
+        alias_set = set(subject_aliases(subject_key))
         forgotten: list[MemoryItem] = []
         for item in list(self._iter_items(profile_id)):
             if item.purged or item.profile_id != profile_id:
                 continue
             if item.project_id != project_id:
                 continue
-            if item.subject_key != subject_key:
-                continue
+            if item.subject_key not in alias_set and item.subject_key != subject_key:
+                # Also match by identity key.
+                if subject_identity_key(item.subject_key) != subject_identity_key(
+                    subject_key
+                ):
+                    continue
             if item.status == MemoryStatus.FORGOTTEN:
                 continue
             forgotten.append(self.forget(item.id, actor=actor))
-        self._block(profile_id, project_id, subject_key, reason="forget_subject")
+        self._block_with_aliases(
+            profile_id, project_id, subject_key, reason="forget_subject"
+        )
         return forgotten
+
+    def apply_op(
+        self,
+        *,
+        op: str,
+        actor: UUID,
+        profile_id: UUID,
+        subject_key: str = "",
+        content: str = "",
+        memory_id: UUID | None = None,
+        project_id: UUID | None = None,
+        scope: str = "profile",
+        provenance: dict[str, Any] | None = None,
+    ) -> MemoryOpResult:
+        """Unified correct / forget / explicit write with versioned result."""
+        name = (op or "").strip().lower()
+        if name in {"forget", "oublier"}:
+            if memory_id is not None:
+                item = self.forget(memory_id, actor=actor)
+                aliases = subject_aliases(item.subject_key)
+                return MemoryOpResult(
+                    op="forget",
+                    write=MemoryWriteResult(item=item, forgotten=True),
+                    forgotten=[item],
+                    tombstones=aliases,
+                    aliases=aliases,
+                )
+            rows = self.forget_subject(
+                actor=actor,
+                profile_id=profile_id,
+                subject_key=subject_key,
+                project_id=project_id,
+            )
+            aliases = subject_aliases(subject_key)
+            return MemoryOpResult(
+                op="forget",
+                forgotten=rows,
+                tombstones=aliases,
+                aliases=aliases,
+            )
+        if name in {"correct", "corriger"}:
+            write = self.correct(
+                actor=actor,
+                profile_id=profile_id,
+                subject_key=subject_key,
+                content=content,
+                project_id=project_id,
+                scope=scope,
+                provenance=provenance,
+            )
+            return MemoryOpResult(
+                op="correct",
+                write=write,
+                aliases=subject_aliases(subject_key),
+            )
+        if name in {"write", "explicit", "retenir", "remember"}:
+            write = self.write(
+                actor=actor,
+                profile_id=profile_id,
+                kind=MemoryKind.SEMANTIC,
+                content=content,
+                project_id=project_id,
+                preference_origin=PreferenceOrigin.EXPLICIT,
+                claim_type=MemoryClaimType.ASSERTION,
+                subject_key=subject_key,
+                scope=scope,
+                provenance=provenance,
+            )
+            return MemoryOpResult(
+                op="write",
+                write=write,
+                aliases=subject_aliases(write.item.subject_key),
+            )
+        raise PolicyDeniedError(f"Unknown memory op '{op}'")
+
+    @staticmethod
+    def _invalidate_caches(profile_id: UUID) -> None:
+        try:
+            from double_miroir.app.cache.local import EMBED_CACHE, SUMMARY_CACHE
+
+            SUMMARY_CACHE.invalidate_profile(str(profile_id))
+            EMBED_CACHE.invalidate_profile(str(profile_id))
+        except Exception:
+            pass
 
     def purge(self, memory_id: UUID, *, actor: UUID) -> None:
         """Hard suppression for isolation / deletion demos."""
@@ -881,21 +1086,40 @@ class MemoryService:
     ) -> tuple[str, str, str]:
         return (str(profile_id), str(project_id) if project_id else "-", subject_key)
 
+    def _register_aliases(self, subject_key: str) -> None:
+        if not subject_key:
+            return
+        ident = subject_identity_key(subject_key)
+        bucket = self._alias_map.setdefault(ident, set())
+        for alias in subject_aliases(subject_key):
+            bucket.add(alias)
+
+    def _aliases_for(self, subject_key: str) -> list[str]:
+        self._register_aliases(subject_key)
+        ident = subject_identity_key(subject_key)
+        known = set(subject_aliases(subject_key))
+        known |= self._alias_map.get(ident, set())
+        return sorted(known)
+
     def _is_blocked(
         self, profile_id: UUID, project_id: UUID | None, subject_key: str
     ) -> bool:
-        if self._store is not None:
-            try:
-                return bool(
-                    self._store.is_blocked(
-                        profile_id=profile_id,
-                        project_id=project_id,
-                        subject_key=subject_key,
-                    )
-                )
-            except Exception:
-                pass
-        return self._block_key(profile_id, project_id, subject_key) in self._blocks
+        for alias in self._aliases_for(subject_key):
+            if self._store is not None:
+                try:
+                    if bool(
+                        self._store.is_blocked(
+                            profile_id=profile_id,
+                            project_id=project_id,
+                            subject_key=alias,
+                        )
+                    ):
+                        return True
+                except Exception:
+                    pass
+            if self._block_key(profile_id, project_id, alias) in self._blocks:
+                return True
+        return False
 
     def _block(
         self,
@@ -919,19 +1143,33 @@ class MemoryService:
             except Exception:
                 pass
 
+    def _block_with_aliases(
+        self,
+        profile_id: UUID,
+        project_id: UUID | None,
+        subject_key: str,
+        *,
+        reason: str = "forget",
+    ) -> list[str]:
+        aliases = self._aliases_for(subject_key)
+        for alias in aliases:
+            self._block(profile_id, project_id, alias, reason=reason)
+        return aliases
+
     def _unblock(
         self, profile_id: UUID, project_id: UUID | None, subject_key: str
     ) -> None:
-        self._blocks.discard(self._block_key(profile_id, project_id, subject_key))
-        if self._store is not None:
-            try:
-                self._store.unblock_subject(
-                    profile_id=profile_id,
-                    project_id=project_id,
-                    subject_key=subject_key,
-                )
-            except Exception:
-                pass
+        for alias in self._aliases_for(subject_key):
+            self._blocks.discard(self._block_key(profile_id, project_id, alias))
+            if self._store is not None:
+                try:
+                    self._store.unblock_subject(
+                        profile_id=profile_id,
+                        project_id=project_id,
+                        subject_key=alias,
+                    )
+                except Exception:
+                    pass
 
     def _is_relevant(self, query: str, item: MemoryItem) -> bool:
         """Lexical relevance gate — empty result is normal for off-topic queries."""

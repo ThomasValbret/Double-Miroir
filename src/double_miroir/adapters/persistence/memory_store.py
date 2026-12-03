@@ -158,38 +158,65 @@ class PostgresMemoryStore:
         profile_id: UUID,
         query: str,
         limit: int = 32,
+        project_id: UUID | None = None,
+        statuses: list[str] | None = None,
+        include_profile_rows: bool = True,
+        include_project_rows: bool = True,
     ) -> list[UUID]:
+        """Filtered lexical SQL — actor/project/status/limit, no full scan."""
         q = (query or "").strip()
         if not q:
             return []
+
+        clauses = ["profile_id = %s", "purged = false"]
+        params: list[Any] = [str(profile_id)]
+
+        if statuses:
+            clauses.append("status = ANY(%s)")
+            params.append(list(statuses))
+
+        scope_bits: list[str] = []
+        if include_profile_rows:
+            scope_bits.append("project_id IS NULL")
+        if include_project_rows and project_id is not None:
+            scope_bits.append("project_id = %s")
+            params.append(str(project_id))
+        elif include_project_rows and project_id is None:
+            # No project context: still allow project rows only if caller wants
+            # them without a filter (rare); default keep profile-only.
+            pass
+        if scope_bits:
+            clauses.append("(" + " OR ".join(scope_bits) + ")")
+        elif not include_profile_rows and not include_project_rows:
+            return []
+
+        where = " AND ".join(clauses)
         # Prefer FTS when available; fall back to ILIKE.
         try:
             rows = self.pg.fetchall(
-                """
+                f"""
                 SELECT id FROM memory_items
-                WHERE profile_id = %s
-                  AND purged = false
+                WHERE {where}
                   AND to_tsvector('simple', coalesce(content,'') || ' ' || coalesce(subject_key,''))
                       @@ plainto_tsquery('simple', %s)
-                ORDER BY created_at DESC
+                ORDER BY version DESC, created_at DESC
                 LIMIT %s
                 """,
-                (str(profile_id), q, int(limit)),
+                (*params, q, int(limit)),
             )
             if rows:
                 return [UUID(str(r[0])) for r in rows]
         except Exception:
             pass
         rows = self.pg.fetchall(
-            """
+            f"""
             SELECT id FROM memory_items
-            WHERE profile_id = %s
-              AND purged = false
+            WHERE {where}
               AND (content ILIKE %s OR subject_key ILIKE %s)
-            ORDER BY created_at DESC
+            ORDER BY version DESC, created_at DESC
             LIMIT %s
             """,
-            (str(profile_id), f"%{q}%", f"%{q}%", int(limit)),
+            (*params, f"%{q}%", f"%{q}%", int(limit)),
         )
         return [UUID(str(r[0])) for r in rows]
 
