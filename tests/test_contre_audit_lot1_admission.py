@@ -1,4 +1,9 @@
-"""Contre-audit lot 1 — admission commune + connexions UI sans bootstrap."""
+"""Contre-audit lot 1 — admission commune + connexions UI sans bootstrap.
+
+Prérequis transport (Partie IV §13) : endpoints A/B sur 127.0.0.1 échouent si un
+HTTP(S)_PROXY hérité capture la boucle locale. Isoler avec NO_PROXY=127.0.0.1,localhost
+et proxies vides (voir job CI `transport` + conftest soft-default).
+"""
 
 from __future__ import annotations
 
@@ -112,8 +117,21 @@ def test_ui_only_single_connection_without_bootstrap():
         server.shutdown()
 
 
-def test_recipe_a_then_b_restart_disable_no_residual():
+def test_recipe_a_then_b_restart_disable_no_residual(monkeypatch):
     """A puis B sur boucle locale, redémarrage store, désactivation sans résidu."""
+    # Isolate from inherited corporate proxies (witness: A/B failed then passed direct).
+    for key in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost,::1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost,::1")
+
     srv_a, base_a, ha = _start_loopback("A")
     srv_b, base_b, hb = _start_loopback("B")
     store = MemoryConnectionStore()

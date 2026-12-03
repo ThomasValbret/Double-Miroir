@@ -2,6 +2,10 @@
 
 Partie I §5: generated-code stays unavailable without a proven OS backend.
 Test recipes that exercise code.exec are explicit demos (DM_EXEC_DEMO).
+
+Partie IV §13: loopback providers A/B need NO_PROXY / cleared HTTP(S)_PROXY
+when an inherited corporate proxy would intercept 127.0.0.1. The transport CI
+job sets this explicitly; local suites get a soft default for 127.0.0.1.
 """
 
 from __future__ import annotations
@@ -10,3 +14,9 @@ import os
 
 # Label the suite as an explicit demo path for reinforced-subprocess recipes.
 os.environ.setdefault("DM_EXEC_DEMO", "1")
+
+# Soft default so local A/B loopback is not captured by a host HTTP_PROXY.
+_loop = "127.0.0.1,localhost,::1"
+if "NO_PROXY" not in os.environ and "no_proxy" not in os.environ:
+    os.environ["NO_PROXY"] = _loop
+    os.environ["no_proxy"] = _loop
