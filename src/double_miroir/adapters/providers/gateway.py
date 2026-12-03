@@ -29,6 +29,19 @@ class ProviderGateway:
     def register(self, provider: Provider) -> None:
         self._providers[provider.pack.provider] = provider
 
+    def unregister(self, name: str) -> None:
+        self._providers.pop(name, None)
+        self._unavailable.discard(name)
+
+    def resolve(self, name: str, *, model: str = "") -> Provider:
+        """Get provider and optionally bind an explicit wire model id."""
+        from double_miroir.adapters.providers.model_bind import bind_provider_model
+
+        provider = self.get(name)
+        if model and model != provider.pack.model:
+            return bind_provider_model(provider, model)
+        return provider
+
     def list_packs(self) -> list[CompatibilityPack]:
         packs: list[CompatibilityPack] = []
         for name, provider in self._providers.items():

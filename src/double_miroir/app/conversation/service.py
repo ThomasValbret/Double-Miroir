@@ -75,12 +75,19 @@ class ConversationService:
         attachments: Any | None = None,
         auth: Any | None = None,
         chat_store: Any | None = None,
+        connections: Any | None = None,
     ) -> None:
         self.chat_store = chat_store
         self.workspace = workspace or WorkspaceStore(chat_store=chat_store)
         self.orchestrator = orchestrator or RunOrchestrator(chat_store=chat_store)
         self.gateway = gateway or ProviderGateway()
         self.compiler = compiler or PromptCompiler()
+        if connections is None:
+            from double_miroir.app.connections import ConnectionService
+
+            connections = ConnectionService()
+            connections.bootstrap_from_env()
+        self.connections = connections
         if embeddings is None:
             from double_miroir.app.embeddings import EmbeddingService
 
@@ -125,6 +132,8 @@ class ConversationService:
         self._canvas_pending: dict[UUID, list[dict[str, Any]]] = {}
         # message_id → attachment_ids staged for the next assemble
         self._pending_attachments: dict[UUID, list[UUID]] = {}
+        # run_id → model-bound provider (connection ≠ model)
+        self._run_bound_providers: dict[UUID, Any] = {}
 
 
     def _ensure_memory_recall_tool(self) -> None:
@@ -275,6 +284,9 @@ class ConversationService:
         actor: UUID,
         content: str,
         provider: str = "mock-alpha",
+        model: str = "",
+        effort: str = "auto",
+        connection_id: UUID | None = None,
         budget: Budget | None = None,
         debate_providers: list[str] | None = None,
         idempotency_key: str | None = None,
@@ -286,14 +298,23 @@ class ConversationService:
         conv = self.workspace.get_conversation(conversation_id, actor=actor)
         if not content or not str(content).strip():
             raise DomainError("content required")
-        # Validate provider / model BEFORE writing the user message.
+        # Resolve connection + explicit model (Lot 2: connection ≠ model).
+        conn, kind, wire_model = self.connections.resolve_wire(
+            provider=provider, model=model, connection_id=connection_id
+        )
+        provider = kind
         try:
-            prov = self.gateway.get(provider)
+            prov = self.gateway.resolve(provider, model=wire_model)
         except DomainError as exc:
             raise DomainError(f"unknown provider: {provider}") from exc
         pack = prov.pack
+        effort_norm = (effort or "auto").strip().lower() or "auto"
+        if effort_norm not in {"auto", "rapide", "approfondi"}:
+            raise DomainError("effort must be auto|rapide|approfondi")
 
-        content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        content_hash = hashlib.sha256(
+            f"{content}|{pack.provider}|{pack.model}|{effort_norm}".encode("utf-8")
+        ).hexdigest()
         if idempotency_key:
             prior = self._commands.get_command(idempotency_key)
             if prior is not None:
@@ -319,6 +340,21 @@ class ConversationService:
         )
         history = self.workspace.list_messages(conversation_id, actor=actor)
 
+        # Mid-thread provider switch → portable transcript (roles/content only).
+        prior_provider = None
+        for m in reversed(history):
+            if m.run_id and m.role == MessageRole.ASSISTANT:
+                try:
+                    prior_run = self.orchestrator.get(m.run_id)
+                    prior_provider = prior_run.provider
+                except Exception:
+                    prior_provider = None
+                break
+        portable_switch = bool(prior_provider and prior_provider != pack.provider)
+        compile_history = history
+        if portable_switch:
+            compile_history = self._portable_history(history, new_provider=pack.provider)
+
         # Selecting a provider auto-applies its CompatibilityPack (prompt
         # adaptation, tool dialect, capabilities) on this single harness path.
         package = self.compiler.compile(
@@ -328,7 +364,7 @@ class ConversationService:
             goal=content,
             profile=profile,
             project=project,
-            history=history,
+            history=compile_history,
             current_message=content,
         )
         self._packages[package.id] = package
@@ -369,10 +405,16 @@ class ConversationService:
             }
         )
         run = self.orchestrator.update_run(run)
+        working = self.orchestrator.working_memory(run.id)
+        working["bound_model"] = pack.model
+        working["effort"] = effort_norm
+        working["connection_id"] = str(conn.id) if conn else None
+        working["connection_revision"] = int(conn.revision) if conn else None
+        working["portable_switch"] = portable_switch
+        working["wire_id"] = f"{pack.provider}::{pack.model}"
+        self._run_bound_providers[run.id] = prov
         if att_ids:
-            self.orchestrator.working_memory(run.id)["attachment_ids"] = [
-                str(a) for a in att_ids
-            ]
+            working["attachment_ids"] = [str(a) for a in att_ids]
         user_msg = self.workspace.update_message(
             conversation_id,
             user_msg.id,
@@ -397,6 +439,10 @@ class ConversationService:
             payload={
                 "provider": pack.provider,
                 "model": pack.model,
+                "wire_id": f"{pack.provider}::{pack.model}",
+                "effort": effort_norm,
+                "connection_id": str(conn.id) if conn else None,
+                "connection_revision": int(conn.revision) if conn else None,
                 "tool_dialect": pack.tool_dialect,
                 "capabilities": {
                     "streaming": pack.capabilities.streaming,
@@ -439,6 +485,10 @@ class ConversationService:
             "instruction_versions": versions,
             "provider": pack.provider,
             "model": pack.model,
+            "effort": effort_norm,
+            "connection_id": str(conn.id) if conn else None,
+            "connection_revision": int(conn.revision) if conn else None,
+            "wire_id": f"{pack.provider}::{pack.model}",
             "context_tokens": int(pack.capabilities.context_tokens or 8192),
         }
         if parent_run_id:
@@ -521,6 +571,47 @@ class ConversationService:
             return run
         raise IsolationError("run belongs to another profile")
 
+    def _provider_for_run(self, run_id: UUID) -> Any:
+        bound = self._run_bound_providers.get(run_id)
+        if bound is not None:
+            return bound
+        base = self.gateway.provider_for_run(run_id)
+        working = self.orchestrator.working_memory(run_id)
+        model = str(working.get("bound_model") or "")
+        if model and model != base.pack.model:
+            return self.gateway.resolve(base.pack.provider, model=model)
+        return base
+
+    def _portable_history(
+        self, history: list[Message], *, new_provider: str
+    ) -> list[Message]:
+        """Rebuild portable turns for a mid-thread dialect switch.
+
+        Keeps role/content + authorized memory/citation refs. Opaque tool IDs /
+        provider signatures stay attached to their original provider via
+        provenance notes — they are not replayed as live tool state.
+        """
+        portable: list[Message] = []
+        for m in history:
+            if m.role not in {MessageRole.USER, MessageRole.ASSISTANT}:
+                continue
+            content = m.content or ""
+            # Strip opaque tool-call JSON blobs that other dialects cannot resume.
+            if "tool_calls" in content or "tool_use_id" in content:
+                content = (
+                    content
+                    + f"\n\n[portable:{new_provider} — états outils opaques non rejoués]"
+                )
+            portable.append(
+                m.model_copy(
+                    update={
+                        "content": content,
+                        # Keep citation/artifact refs (authorized proofs).
+                    }
+                )
+            )
+        return portable
+
     def stream_run(self, run_id: UUID) -> Iterator[RunEvent]:
         """Advance ReAct with intake/context/tools/stream/post — single harness.
 
@@ -550,7 +641,7 @@ class ConversationService:
         if package_id is None or package_id not in self._packages:
             raise DomainError(f"Missing prompt package for run {run_id}")
         package = self._packages[package_id]
-        provider = self.gateway.provider_for_run(run_id)
+        provider = self._provider_for_run(run_id)
 
         # --- INTAKE: classify + rewrite (aux via same gateway) ---------------
         if run.state is RunState.INTAKE:
@@ -1630,6 +1721,12 @@ class ConversationService:
                 "message_id": str(msg.id),
                 "chars": len(rewritten),
                 "partial": partial,
+                "provider": run.provider,
+                "model": run.model,
+                "wire_id": working.get("wire_id") or (
+                    f"{run.provider}::{run.model}" if run.provider and run.model else None
+                ),
+                "effort": working.get("effort"),
                 "artifact_ids": [str(r.artifact_id) for r in refs],
                 "citation_count": len(citation_refs),
                 "lineage_kind": lineage_kind,

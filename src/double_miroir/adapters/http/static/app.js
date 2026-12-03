@@ -273,6 +273,12 @@
     if (m.run_id) el.dataset.runId = m.run_id;
     if (m.role === "assistant") {
       renderAssistantContent(el, m.content, m.artifact_refs || [], m.citation_refs || [], m);
+      if (m.model || m.provider) {
+        const meta = document.createElement("div");
+        meta.className = "msg-model";
+        meta.textContent = [m.provider, m.model].filter(Boolean).join(" / ");
+        el.appendChild(meta);
+      }
     } else {
       renderUserContent(el, m);
     }
@@ -352,68 +358,154 @@
 
   async function refreshProviders() {
     const data = await api("/providers");
+    state.providerCatalog = data;
     const sel = $("#chat-provider");
+    const modelSel = $("#chat-model");
     sel.innerHTML = "";
-    const box = $("#providers-list");
-    box.innerHTML = "";
-    const reqBox = $("#required-providers");
-    if (reqBox) reqBox.innerHTML = "";
     const policy = $("#providers-policy");
     if (policy && data.pack_policy) policy.textContent = data.pack_policy;
 
-    for (const p of data.providers || []) {
+    const emptyHint = $("#chat-empty-providers");
+    const live = Number(data.live_count || 0);
+    if (emptyHint) emptyHint.hidden = live > 0;
+
+    // Composer options: prefer connection wire_ids, else gateway packs.
+    const options = [];
+    for (const c of data.connections || []) {
+      if (!c.enabled) continue;
+      for (const m of c.models || []) {
+        options.push({
+          provider: c.kind,
+          model: m,
+          connection_id: c.id,
+          label: `${c.label || c.kind} / ${m}`,
+          wire_id: `${c.kind}::${m}`,
+        });
+      }
+    }
+    if (!options.length) {
+      for (const p of data.providers || []) {
+        if (!p.available) continue;
+        options.push({
+          provider: p.provider,
+          model: p.model,
+          connection_id: null,
+          label: `${p.provider} / ${p.model}`,
+          wire_id: p.wire_id || `${p.provider}::${p.model}`,
+        });
+      }
+    }
+    for (const o of options) {
       const opt = document.createElement("option");
-      opt.value = p.provider;
-      opt.textContent = `${p.provider} / ${p.model}`;
+      opt.value = o.wire_id;
+      opt.textContent = o.label;
+      opt.dataset.provider = o.provider;
+      opt.dataset.model = o.model;
+      if (o.connection_id) opt.dataset.connectionId = o.connection_id;
       sel.appendChild(opt);
-      const card = document.createElement("div");
-      card.className = "card";
-      card.innerHTML = `<h3>${escapeHtml(p.provider)}</h3>
-        <p>${escapeHtml(p.model)}<br/>
-        dialecte=${escapeHtml(p.tool_dialect || "?")} ·
-        tools=${p.capabilities.tools} · stream=${p.capabilities.streaming}<br/>
-        <span class="hint">pack auto</span></p>`;
-      box.appendChild(card);
+    }
+    rebuildModelSelect();
+    sel.onchange = () => rebuildModelSelect();
+
+    // Settings connections cards
+    const box = $("#connections-list");
+    if (box) {
+      box.innerHTML = "";
+      const conns = data.connections || [];
+      if (!conns.length) {
+        box.innerHTML = `<div class="card card-warn"><h3>Aucune connexion</h3>
+          <p>Ajoutez-en une ci-dessous — zéro connexion live est autorisé.</p></div>`;
+      }
+      for (const c of conns) {
+        const card = document.createElement("div");
+        card.className = "card" + (c.enabled ? "" : " card-warn");
+        const status = [
+          c.configured ? "configuré" : "incomplet",
+          c.authenticated ? "auth" : "sans clé",
+          c.inference_ok ? "inférence OK" : "inférence non vérifiée",
+        ].join(" · ");
+        card.innerHTML = `<h3>${escapeHtml(c.label || c.kind)}</h3>
+          <p>${escapeHtml(c.kind)} · rév. ${c.revision}<br/>
+          modèles: ${escapeHtml((c.models || []).join(", ") || "—")}<br/>
+          <span class="hint">${escapeHtml(status)}</span>
+          ${c.source === "env" ? '<br/><span class="hint">bootstrap env</span>' : ""}</p>
+          <div class="row">
+            <button type="button" data-test-conn="${escapeHtml(c.id)}">Tester l’inférence</button>
+            <button type="button" class="ghost" data-disable-conn="${escapeHtml(c.id)}">${
+              c.enabled ? "Désactiver" : "Réactiver"
+            }</button>
+          </div>`;
+        box.appendChild(card);
+      }
+      box.querySelectorAll("[data-test-conn]").forEach((btn) => {
+        btn.addEventListener("click", () =>
+          testProviderPack(null, btn.getAttribute("data-test-conn"))
+        );
+      });
+      box.querySelectorAll("[data-disable-conn]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-disable-conn");
+          const c = (data.connections || []).find((x) => x.id === id);
+          if (!c) return;
+          if (c.enabled) await api(`/connections/${id}/disable`, { method: "POST" });
+          else await api(`/connections/${id}`, { method: "PATCH", json: { enabled: true } });
+          await refreshProviders();
+        });
+      });
     }
 
-    for (const r of data.required_live || []) {
-      const card = document.createElement("div");
-      card.className = "card" + (r.ready ? "" : " card-warn");
-      const envLine = (r.env_vars || [])
-        .map((v) => {
-          const miss = (r.missing_env || []).includes(v);
-          return `<code class="${miss ? "missing" : "ok"}">${escapeHtml(v)}</code>`;
-        })
-        .join(" ");
-      card.innerHTML = `<h3>${escapeHtml(r.provider)}</h3>
-        <p>${r.ready ? "prêt" : "incomplet"} · ${escapeHtml(r.model || "—")}<br/>
-        ${envLine}<br/>
-        <span class="hint">${escapeHtml(r.message || "")}</span></p>
-        <button type="button" data-test-provider="${escapeHtml(r.provider)}">Tester le pack</button>`;
-      reqBox.appendChild(card);
-    }
-
-    reqBox.querySelectorAll("[data-test-provider]").forEach((btn) => {
-      btn.addEventListener("click", () => testProviderPack(btn.getAttribute("data-test-provider")));
-    });
     if (state.lastProvider) {
-      const opt = [...sel.options].find((o) => o.value === state.lastProvider);
-      if (opt) sel.value = state.lastProvider;
+      const opt = [...sel.options].find(
+        (o) => o.value === state.lastProvider || o.dataset.provider === state.lastProvider
+      );
+      if (opt) sel.value = opt.value;
     }
     state.lastProvider = sel.value || state.lastProvider;
     persistWorkspace();
   }
 
-  async function testProviderPack(name) {
+  function rebuildModelSelect() {
+    const sel = $("#chat-provider");
+    const modelSel = $("#chat-model");
+    if (!sel || !modelSel) return;
+    const opt = sel.selectedOptions[0];
+    modelSel.innerHTML = "";
+    if (!opt) return;
+    const provider = opt.dataset.provider || "";
+    const models = new Set();
+    if (opt.dataset.model) models.add(opt.dataset.model);
+    const catalog = state.providerCatalog || {};
+    for (const c of catalog.connections || []) {
+      if (c.kind === provider && c.enabled) (c.models || []).forEach((m) => models.add(m));
+    }
+    if (!models.size) {
+      for (const p of catalog.providers || []) {
+        if (p.provider === provider) models.add(p.model);
+      }
+    }
+    for (const m of models) {
+      const o = document.createElement("option");
+      o.value = m;
+      o.textContent = m;
+      modelSel.appendChild(o);
+    }
+    if (opt.dataset.model) modelSel.value = opt.dataset.model;
+  }
+
+  async function testProviderPack(name, connectionId) {
     const out = $("#provider-test-result");
     out.hidden = false;
     try {
+      const payload = {};
+      if (connectionId) payload.connection_id = connectionId;
+      if (name) payload.provider = name;
       const data = await api("/providers/test", {
         method: "POST",
-        json: { provider: name },
+        json: payload,
       });
       out.textContent = data.message || JSON.stringify(data);
-      out.className = data.ok ? "hint" : "error";
+      out.className = data.ok && data.inference ? "hint" : "error";
+      if (data.ok) await refreshProviders();
     } catch (ex) {
       out.textContent = String(ex.message || ex);
       out.className = "error";
@@ -650,6 +742,15 @@
       assistant.dataset.runId = runKey;
       assistant.dataset.partial = "1";
     }
+    if (posted.run?.model || posted.run?.provider) {
+      let meta = assistant.querySelector(".msg-model");
+      if (!meta) {
+        meta = document.createElement("div");
+        meta.className = "msg-model";
+        assistant.appendChild(meta);
+      }
+      meta.textContent = [posted.run.provider, posted.run.model].filter(Boolean).join(" / ");
+    }
     // Freeze conversation id for this stream (reconnect / late events).
     const conversationId = state.conversationId;
     assistant.dataset.conversationId = conversationId || "";
@@ -757,16 +858,22 @@
     $("#prompts-form [name=profile_instructions]").value = data.profile_instructions || "";
   }
 
-  // Tabs
-  $$("nav [data-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      $$("nav [data-tab]").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      $$("[data-panel]").forEach((p) => {
-        p.hidden = p.getAttribute("data-panel") !== btn.dataset.tab;
-      });
-      if (btn.dataset.tab === "capabilities") refreshCapabilities();
+  // Tabs (+ gear → Réglages)
+  function activateTab(name) {
+    $$("nav [data-tab], #btn-settings").forEach((b) => b.classList.remove("active"));
+    const btn = document.querySelector(`[data-tab="${name}"]`);
+    if (btn) btn.classList.add("active");
+    $$("[data-panel]").forEach((p) => {
+      p.hidden = p.getAttribute("data-panel") !== name;
     });
+    if (name === "capabilities") refreshCapabilities();
+    if (name === "settings") {
+      refreshProviders();
+      refreshMemories();
+    }
+  }
+  $$("nav [data-tab], #btn-settings").forEach((btn) => {
+    btn.addEventListener("click", () => activateTab(btn.dataset.tab));
   });
 
   $("#login-form").addEventListener("submit", async (e) => {
@@ -850,14 +957,24 @@
     if (panel) panel.hidden = true;
   });
 
+  function composerSelection() {
+    const sel = $("#chat-provider");
+    const opt = sel?.selectedOptions?.[0];
+    const provider = opt?.dataset?.provider || sel?.value || "mock-alpha";
+    const model = $("#chat-model")?.value || opt?.dataset?.model || "";
+    const effort = $("#chat-effort")?.value || "auto";
+    const connection_id = opt?.dataset?.connectionId || null;
+    return { provider, model, effort, connection_id };
+  }
+
   $("#chat-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const input = $("#chat-input");
     const content = input.value.trim();
     if (!content || !state.conversationId) return;
     setChatError("");
-    const provider = $("#chat-provider").value || "mock-alpha";
-    state.lastProvider = provider;
+    const sel = composerSelection();
+    state.lastProvider = sel.provider;
     persistWorkspace();
     const idempotencyKey =
       (window.crypto && crypto.randomUUID && crypto.randomUUID()) ||
@@ -881,7 +998,14 @@
     try {
       posted = await api(`/conversations/${state.conversationId}/messages`, {
         method: "POST",
-        json: { content, provider, idempotency_key: idempotencyKey },
+        json: {
+          content,
+          provider: sel.provider,
+          model: sel.model,
+          effort: sel.effort,
+          connection_id: sel.connection_id,
+          idempotency_key: idempotencyKey,
+        },
       });
     } catch (ex) {
       input.value = content;
@@ -1015,6 +1139,132 @@
       method: "POST",
       json: { profile_instructions: fd.get("profile_instructions") },
     });
+  });
+
+  $("#connection-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const out = $("#provider-test-result");
+    try {
+      await api("/connections", {
+        method: "POST",
+        json: {
+          kind: fd.get("kind"),
+          label: fd.get("label"),
+          api_key: fd.get("api_key"),
+          base_url: fd.get("base_url"),
+          models: String(fd.get("models") || ""),
+        },
+      });
+      e.target.reset();
+      if (out) {
+        out.hidden = false;
+        out.className = "hint";
+        out.textContent = "Connexion enregistrée (secret conservé côté serveur).";
+      }
+      await refreshProviders();
+    } catch (ex) {
+      if (out) {
+        out.hidden = false;
+        out.className = "error";
+        out.textContent = String(ex.message || ex);
+      }
+    }
+  });
+
+  async function refreshThreads(q = "") {
+    const ul = $("#threads-list");
+    if (!ul) return;
+    ul.innerHTML = "";
+    try {
+      let rows = [];
+      if (q) {
+        const data = await api(`/conversations/search?q=${encodeURIComponent(q)}`);
+        rows = data.hits || [];
+      } else {
+        const data = await api("/conversations");
+        rows = (data.conversations || []).map((c) => ({
+          id: c.id,
+          title: c.title || "Sans titre",
+          project_id: c.project_id,
+        }));
+      }
+      for (const c of rows) {
+        const li = document.createElement("li");
+        const id = c.conversation_id || c.id;
+        li.innerHTML = `<button type="button" class="ghost">${escapeHtml(c.title || id.slice(0, 8))}</button>`;
+        li.querySelector("button").addEventListener("click", async () => {
+          state.conversationId = id;
+          if (c.project_id) state.projectId = c.project_id;
+          persistWorkspace();
+          const msgs = await api(`/conversations/${id}/messages`);
+          renderThread(msgs.messages || []);
+          setChatStatus(`Fil ${String(id).slice(0, 8)}`);
+        });
+        ul.appendChild(li);
+      }
+    } catch (ex) {
+      ul.innerHTML = `<li class="error">${escapeHtml(String(ex.message || ex))}</li>`;
+    }
+  }
+
+  function toggleThreadsRail(force) {
+    const rail = $("#threads-rail");
+    const layout = document.querySelector(".chat-layout");
+    if (!rail || !layout) return;
+    const open = force === undefined ? rail.hidden : !!force;
+    rail.hidden = !open;
+    layout.classList.toggle("with-threads", open);
+    if (open) refreshThreads($("#threads-search")?.value || "");
+  }
+
+  $("#btn-toggle-threads")?.addEventListener("click", () => toggleThreadsRail());
+  $("#threads-rail-close")?.addEventListener("click", () => toggleThreadsRail(false));
+  $("#threads-search")?.addEventListener("input", (e) => {
+    refreshThreads(e.target.value.trim());
+  });
+
+  async function refreshMemories() {
+    const ul = $("#memory-list");
+    if (!ul) return;
+    ul.innerHTML = "";
+    const q = $("#memory-query")?.value || "";
+    try {
+      const data = await api(`/memories?q=${encodeURIComponent(q)}&limit=40`);
+      for (const m of data.memories || []) {
+        const li = document.createElement("li");
+        li.innerHTML = `<strong>${escapeHtml(m.subject_key || "")}</strong>
+          <div>${escapeHtml((m.content || "").slice(0, 160))}</div>
+          <span class="hint">${escapeHtml(m.status || "")} · ${escapeHtml(m.preference_origin || "")}</span>
+          <button type="button" class="ghost" data-forget="${escapeHtml(m.id)}">Oublier</button>`;
+        li.querySelector("[data-forget]")?.addEventListener("click", async () => {
+          await api(`/memories/${m.id}/forget`, { method: "POST" });
+          await refreshMemories();
+        });
+        ul.appendChild(li);
+      }
+      if (!(data.memories || []).length) {
+        ul.innerHTML = `<li class="hint">Aucun souvenir actif</li>`;
+      }
+    } catch (ex) {
+      ul.innerHTML = `<li class="error">${escapeHtml(String(ex.message || ex))}</li>`;
+    }
+  }
+
+  $("#btn-memory-refresh")?.addEventListener("click", () => refreshMemories());
+  $("#memory-query")?.addEventListener("change", () => refreshMemories());
+  $("#memory-correct-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api("/memories/correct", {
+      method: "POST",
+      json: {
+        subject_key: fd.get("subject_key"),
+        content: fd.get("content"),
+      },
+    });
+    e.target.reset();
+    await refreshMemories();
   });
 
   $("#upload-form").addEventListener("submit", async (e) => {

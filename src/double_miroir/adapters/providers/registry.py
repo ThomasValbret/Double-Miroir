@@ -23,8 +23,7 @@ def register_http_providers(gateway: ProviderGateway) -> list[str]:
     """Load real HTTP adapters when credentials / base URLs are present.
 
     Mocks remain registered. Returns names of HTTP providers that were added.
-    In production mode (DM_PRODUCTION / DM_REQUIRE_LIVE_PROVIDERS), raises if
-    any of the four required live providers is missing.
+    Live providers are optional (Lot 2) — zero connections is a valid startup.
     """
     from double_miroir.adapters.providers import (
         anthropic,
@@ -63,7 +62,7 @@ def register_http_providers(gateway: ProviderGateway) -> list[str]:
 
 
 def required_provider_report(gateway: ProviderGateway) -> list[dict]:
-    """UI/API snapshot for the four obligatory live providers."""
+    """UI/API snapshot for optional catalog live providers (Lot 2)."""
     registered = {p.provider for p in gateway.list_packs()}
     rows = []
     for status in required_statuses(registered=registered):

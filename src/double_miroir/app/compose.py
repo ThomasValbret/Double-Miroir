@@ -30,6 +30,7 @@ def compose_service(
     from double_miroir.adapters.persistence.postgres import Postgres
     from double_miroir.adapters.persistence.workspace import WorkspaceStore
     from double_miroir.app.auth import AuthService
+    from double_miroir.app.connections import ConnectionService
     from double_miroir.app.memory.service import MemoryService
     from double_miroir.app.run.journal import EventJournal, PostgresJournalStore
     from double_miroir.app.run.orchestrator import RunOrchestrator
@@ -41,12 +42,15 @@ def compose_service(
     workspace = WorkspaceStore(chat_store=store)
     journal = EventJournal(store=PostgresJournalStore(store))
     orchestrator = RunOrchestrator(journal=journal, chat_store=store)
+    connections = ConnectionService()
+    connections.bootstrap_from_env()
     kwargs = {
         "auth": auth,
         "workspace": workspace,
         "orchestrator": orchestrator,
         "chat_store": store,
         "memory": MemoryService(store=memory_store),
+        "connections": connections,
     }
     if gateway is not None:
         kwargs["gateway"] = gateway

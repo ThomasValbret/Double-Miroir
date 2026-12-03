@@ -251,8 +251,34 @@ code.ok { color: var(--accent2); }
 code.missing { color: var(--danger); }
 h2 { font-family: var(--font-display); font-size: 1.15rem; margin: 1.25rem 0 0.6rem; font-weight: 500; }
 
+.gear { font-size: 1.15rem; min-width: 2.4rem; padding: 0.45rem 0.55rem; }
+.composer { display: grid; gap: 0.55rem; }
+.composer-controls select { max-width: 11rem; }
+.threads-rail {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 0.75rem;
+  background: rgba(0,0,0,0.18);
+  max-height: 60vh;
+  overflow: auto;
+}
+.chat-layout.with-threads {
+  grid-template-columns: minmax(180px, 240px) minmax(0, 1fr);
+}
+.chat-layout.with-threads.with-rail {
+  grid-template-columns: minmax(160px, 220px) minmax(0, 1fr) minmax(220px, 32%);
+}
+.msg-model {
+  color: var(--muted);
+  font-size: 0.75rem;
+  margin-top: 0.25rem;
+}
+#memory-list button { font-size: 0.78rem; padding: 0.25rem 0.5rem; margin-left: 0.35rem; }
+
 @media (max-width: 900px) {
   .chat-layout.with-rail,
+  .chat-layout.with-threads,
+  .chat-layout.with-threads.with-rail,
   .canvas-layout { grid-template-columns: 1fr; }
 }
 @media (max-width: 720px) {

@@ -50,18 +50,22 @@ dm smoke-gemini   # utilise GEMINI_API_KEY / GOOGLE_API_KEY de l'env (jamais log
 pytest -q
 ```
 
-## Providers live obligatoires
+## Connexions facultatives
 
-Pour un setup **production** (`DM_PRODUCTION=1` ou `DM_REQUIRE_LIVE_PROVIDERS=1`), ces quatre adapters doivent être configurés :
+Aucune connexion live n’est obligatoire au démarrage. Zéro connexion : l’UI ouvre Réglages (roue ⚙) pour en ajouter une. Une seule connexion suffit pour chatter. Les variables d’environnement restent un bootstrap optionnel.
 
-| Provider | Variables | Pack (auto à la sélection) |
+| Provider | Variables (optionnelles) | Pack (auto à la sélection) |
 | --- | --- | --- |
 | OpenAI | `OPENAI_API_KEY` | `openai-tools` + adaptation prompts OpenAI |
 | Anthropic | `ANTHROPIC_API_KEY` | `anthropic-tools` (Messages API) |
 | Mistral | `MISTRAL_API_KEY` | `mistral-tools` (wire OpenAI-shaped) |
 | OpenAI-compatible | `OPENAI_COMPAT_BASE_URL` + `OPENAI_COMPAT_API_KEY` | base configurable `openai-tools` |
+| Ollama (local) | `OLLAMA_ENABLED=1` / `OLLAMA_BASE_URL` | `ollama-tools` |
+| Gemini | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | `gemini-tools` |
 
-Choisir un provider (UI chat ou API) **applique automatiquement** son `CompatibilityPack` sur le harness ReAct unique — compilateur de prompts, dialecte d’outils, capacités — sans étape manuelle. Les mocks restent pour le CI. Les clefs ne sont jamais loggées ; messages d’erreur explicites si une variable manque.
+Secrets : stockés côté serveur (Fernet), jamais renvoyés dans les réponses ni les journaux. Le test d’inférence n’est marqué réussi qu’après une réponse modèle réelle. Connexion ≠ modèle : le compositeur envoie `provider` + `model` + `effort` ; le run fige le wire id.
+
+Choisir un provider (UI chat ou API) **applique automatiquement** son `CompatibilityPack` sur le harness ReAct unique. Les mocks restent pour le CI.
 
 ## UI (auth au démarrage)
 
@@ -69,8 +73,8 @@ Pages servies par le backend (`/` + assets) :
 
 - **Overview** — chat SSE + rail canvas (références d’artefacts, sans dupliquer le code)
 - **Canvas** — espace de code type ChatGPT (Artifact/ArtifactVersion : édition, versions, diff, aperçu HTML)
-- **Réglages** — changement de mot de passe (chiffré RSA), création de compte, prompts profil
-- **Providers / API** — live obligatoires (OpenAI, Anthropic, Mistral, OpenAI-compat) + Ollama (pack adapté local) + mocks ; sélection = pack auto
+- **Réglages (⚙)** — connexions (ajouter / tester / désactiver), mémoire (consulter / corriger / oublier), mot de passe, prompts profil
+- **Compositeur** — sélection connexion, modèle, effort ; rail fils repliable
 - **Bibliothèque** — upload fichiers + liste des artefacts code versionnés
 
 Le mot de passe est chiffré côté client (RSA) avant l’envoi ; en TLS local le canal est aussi chiffré. Jamais de mot de passe en clair en transit quand l’UI est utilisée.

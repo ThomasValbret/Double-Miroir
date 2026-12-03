@@ -1,21 +1,23 @@
-"""Canonical capability packs for required live providers.
+"""Canonical capability packs for optional live providers.
 
 Selecting a provider in UI/config binds this pack automatically on the single
 ReAct harness path (prompt adaptation + tool dialect + capabilities) — no
-manual pack step.
+manual pack step. No provider is mandatory at startup (Lot 2).
 """
 
 from __future__ import annotations
 
 from double_miroir.adapters.providers.base import CompatibilityPack, ProviderCapabilities
 
-# Names used by install / UI / production checks.
+# Catalog of common live providers (bootstrap / docs). None are mandatory.
 REQUIRED_LIVE_PROVIDERS: tuple[str, ...] = (
     "openai",
     "anthropic",
     "mistral",
     "openai-compatible",
 )
+# Alias — Lot 2 naming.
+OPTIONAL_LIVE_PROVIDERS = REQUIRED_LIVE_PROVIDERS
 
 # Env vars required for a production setup of each provider (names only).
 REQUIRED_ENV: dict[str, tuple[str, ...]] = {

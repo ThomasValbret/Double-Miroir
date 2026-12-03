@@ -37,9 +37,8 @@ set +a
 export DM_ALLOW_PLAIN_PASSWORD="${DM_ALLOW_PLAIN_PASSWORD:-1}"
 export DATABASE_URL="${DATABASE_URL:-postgresql://double_miroir:double_miroir@localhost:5432/double_miroir}"
 
-echo "==> Providers live obligatoires (OpenAI, Anthropic, Mistral, OpenAI-compat)"
-_missing=0
-_check_req() {
+echo "==> Connexions live (facultatives — zéro OK)"
+_check_opt() {
   local name="$1"
   shift
   local miss=()
@@ -50,25 +49,16 @@ _check_req() {
     fi
   done
   if ((${#miss[@]})); then
-    echo "    ✗ $name — manquant: ${miss[*]}"
-    _missing=1
+    echo "    · $name — non configuré (${miss[*]}) — ajoutable dans Réglages"
   else
-    echo "    ✓ $name — env présente (pack auto à la sélection)"
+    echo "    ✓ $name — env présente (bootstrap)"
   fi
 }
-_check_req "openai" OPENAI_API_KEY
-_check_req "anthropic" ANTHROPIC_API_KEY
-_check_req "mistral" MISTRAL_API_KEY
-_check_req "openai-compatible" OPENAI_COMPAT_BASE_URL OPENAI_COMPAT_API_KEY
-if [[ "${DM_PRODUCTION:-0}" == "1" || "${DM_REQUIRE_LIVE_PROVIDERS:-0}" == "1" ]]; then
-  if [[ "$_missing" == "1" ]]; then
-    echo "ERREUR: setup production incomplet — renseigner les variables ci-dessus dans .env" >&2
-    echo "  (jamais coller de valeurs dans le chat ; utiliser .env / secrets Cursor)" >&2
-    exit 1
-  fi
-elif [[ "$_missing" == "1" ]]; then
-  echo "    (dev OK: mocks restent disponibles ; DM_PRODUCTION=1 pour exiger les 4)"
-fi
+_check_opt "openai" OPENAI_API_KEY
+_check_opt "anthropic" ANTHROPIC_API_KEY
+_check_opt "mistral" MISTRAL_API_KEY
+_check_opt "openai-compatible" OPENAI_COMPAT_BASE_URL OPENAI_COMPAT_API_KEY
+echo "    (les secrets restent côté serveur ; jamais coller de valeurs dans le chat)"
 
 if command -v docker >/dev/null 2>&1; then
   echo "==> Starting Postgres (docker compose)"

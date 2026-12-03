@@ -20,7 +20,12 @@ from starlette.staticfiles import StaticFiles
 from double_miroir.adapters.http.sse import format_sse
 from double_miroir.app.compose import compose_service
 from double_miroir.app.conversation.service import ConversationService
-from double_miroir.domain.errors import DomainError, IsolationError, NotFoundError
+from double_miroir.domain.errors import (
+    DomainError,
+    IsolationError,
+    NotFoundError,
+    PolicyDeniedError,
+)
 from double_miroir.domain.states import TERMINAL_STATES
 
 
@@ -143,6 +148,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             {
                 "provider": p.provider,
                 "model": p.model,
+                "wire_id": f"{p.provider}::{p.model}",
                 "available": p.available,
                 "tool_dialect": p.tool_dialect,
                 "capabilities": {
@@ -157,29 +163,36 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 "quality_score": p.quality_score,
                 "risk_score": p.risk_score,
                 "auto_pack": True,
+                "efforts": ["auto", "rapide", "approfondi"],
             }
             for p in svc.gateway.list_packs()
         ]
-        required = required_provider_report(svc.gateway)
+        catalog = required_provider_report(svc.gateway)
+        connections = [c.public_dict() for c in svc.connections.list()]
+        live_count = sum(1 for p in packs if p["provider"] not in {"mock-alpha", "mock-beta", "mock-gamma"} and p["available"])
         return JSONResponse(
             {
                 "providers": packs,
-                "required_live": required,
+                "connections": connections,
+                "optional_live": catalog,
+                # Backward-compatible alias (Lot 2: nothing required).
+                "required_live": catalog,
+                "zero_ok": True,
+                "live_count": live_count,
                 "pack_policy": (
-                    "Selecting a provider auto-applies its CompatibilityPack "
-                    "(prompt adaptation, tool dialect, capabilities) on the "
-                    "single ReAct harness — no manual pack step."
+                    "Les connexions sont facultatives. Zéro connexion : ajoutez-en une "
+                    "dans Réglages. Une seule suffit pour chatter. Sélectionner un "
+                    "provider/modèle applique son CompatibilityPack sur le harnais unique."
                 ),
             }
         )
 
     async def test_provider(request: Request) -> Response:
-        """Validate pack registration / dialect for a provider. Never logs secrets.
+        """Inference test — ok only after an actual completion response.
 
-        Does not require a live network call when the key is absent: returns a
-        clear missing-env message. When the adapter is registered, reports pack
-        auto-bind details (CI-friendly).
+        Never logs secrets. Missing config → clear invalid state (not success).
         """
+        from double_miroir.adapters.providers.base import CompletionRequest
         from double_miroir.adapters.providers.required import describe_missing, missing_env_for
 
         try:
@@ -187,11 +200,24 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         except Exception:  # noqa: BLE001
             body = {}
         name = str((body or {}).get("provider") or "").strip()
+        model = str((body or {}).get("model") or "").strip()
+        connection_id = body.get("connection_id")
+        if connection_id:
+            try:
+                conn = svc.connections.get(UUID(str(connection_id)))
+                name = conn.kind
+                if not model and conn.models:
+                    model = conn.models[0]
+            except DomainError as exc:
+                return JSONResponse(
+                    {"ok": False, "error": str(exc), "inference": False},
+                    status_code=400,
+                )
         if not name:
             return _json_error(DomainError("provider required"), 400)
         missing = missing_env_for(name)
         try:
-            prov = svc.gateway.get(name)
+            prov = svc.gateway.resolve(name, model=model) if model else svc.gateway.get(name)
         except DomainError as exc:
             msg = describe_missing(name) if missing else str(exc)
             return JSONResponse(
@@ -200,32 +226,180 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     "provider": name,
                     "registered": False,
                     "missing_env": list(missing),
+                    "inference": False,
                     "error": msg,
                 },
                 status_code=400,
             )
         pack = prov.pack
+        # Require a real completion — pack presence alone is not success (Lot 2).
+        try:
+            result = prov.complete(
+                CompletionRequest(
+                    messages=[{"role": "user", "content": "ping"}],
+                    temperature=0.0,
+                    max_tokens=8,
+                )
+            )
+            text = (result.text or "").strip()
+            if not text and not result.finish_reason:
+                raise DomainError("réponse d'inférence vide")
+        except Exception as exc:  # noqa: BLE001 — surface clear invalid state
+            if connection_id:
+                try:
+                    svc.connections.mark_inference(UUID(str(connection_id)), ok=False)
+                except DomainError:
+                    pass
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "provider": pack.provider,
+                    "model": pack.model,
+                    "wire_id": f"{pack.provider}::{pack.model}",
+                    "registered": True,
+                    "inference": False,
+                    "error": f"Inférence échouée: {exc}",
+                },
+                status_code=400,
+            )
+        caps = {
+            "streaming": pack.capabilities.streaming,
+            "tools": pack.capabilities.tools,
+            "structured_json": pack.capabilities.structured_json,
+            "context_tokens": pack.capabilities.context_tokens,
+        }
+        if connection_id:
+            try:
+                svc.connections.mark_inference(
+                    UUID(str(connection_id)), ok=True, capabilities=caps
+                )
+            except DomainError:
+                pass
         return JSONResponse(
             {
                 "ok": True,
                 "provider": pack.provider,
                 "model": pack.model,
+                "wire_id": f"{pack.provider}::{pack.model}",
                 "registered": True,
+                "inference": True,
                 "missing_env": list(missing),
                 "tool_dialect": pack.tool_dialect,
-                "capabilities": {
-                    "streaming": pack.capabilities.streaming,
-                    "tools": pack.capabilities.tools,
-                    "structured_json": pack.capabilities.structured_json,
-                    "context_tokens": pack.capabilities.context_tokens,
-                },
+                "capabilities": caps,
+                "sample": text[:120],
                 "auto_pack": True,
                 "message": (
-                    f"Pack « {pack.provider}/{pack.model} » prêt — "
-                    f"dialecte {pack.tool_dialect} appliqué automatiquement à la sélection."
+                    f"Inférence OK « {pack.provider}/{pack.model} » — "
+                    f"dialecte {pack.tool_dialect}."
                 ),
             }
         )
+
+    async def list_connections(request: Request) -> Response:
+        try:
+            sess = _require_session(request, svc)
+        except DomainError as exc:
+            return _json_error(exc, 401)
+        rows = svc.connections.list(profile_id=sess.profile_id)
+        return JSONResponse(
+            {
+                "connections": [c.public_dict() for c in rows],
+                "kinds": [
+                    "openai",
+                    "anthropic",
+                    "mistral",
+                    "openai-compatible",
+                    "ollama",
+                    "gemini",
+                ],
+            }
+        )
+
+    async def create_connection(request: Request) -> Response:
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            models = body.get("models") or []
+            if isinstance(models, str):
+                models = [m.strip() for m in models.split(",") if m.strip()]
+            conn = svc.connections.add(
+                kind=str(body.get("kind") or ""),
+                label=str(body.get("label") or ""),
+                api_key=str(body.get("api_key") or ""),
+                base_url=str(body.get("base_url") or ""),
+                models=list(models),
+                profile_id=sess.profile_id,
+                enabled=bool(body.get("enabled", True)),
+            )
+            from double_miroir.app.connections.materialize import sync_connection_to_gateway
+
+            sync_connection_to_gateway(svc.gateway, svc.connections, conn)
+        except (KeyError, ValueError, DomainError) as exc:
+            status = 400
+            return _json_error(exc, status)
+        return JSONResponse({"connection": conn.public_dict()}, status_code=201)
+
+    async def update_connection(request: Request) -> Response:
+        connection_id = UUID(request.path_params["connection_id"])
+        try:
+            _require_session(request, svc)
+            body = await request.json()
+            models = body.get("models")
+            if isinstance(models, str):
+                models = [m.strip() for m in models.split(",") if m.strip()]
+            kwargs: dict[str, Any] = {}
+            if "label" in body:
+                kwargs["label"] = str(body.get("label") or "")
+            if "base_url" in body:
+                kwargs["base_url"] = str(body.get("base_url") or "")
+            if "api_key" in body and body.get("api_key") is not None:
+                kwargs["api_key"] = str(body.get("api_key") or "")
+            if models is not None:
+                kwargs["models"] = list(models)
+            if "enabled" in body:
+                kwargs["enabled"] = bool(body.get("enabled"))
+            conn = svc.connections.replace(connection_id, **kwargs)
+            from double_miroir.app.connections.materialize import sync_connection_to_gateway
+
+            if conn.enabled:
+                sync_connection_to_gateway(svc.gateway, svc.connections, conn)
+            else:
+                # Keep mocks; only drop if no other enabled connection of same kind.
+                others = [
+                    c
+                    for c in svc.connections.list(include_disabled=False)
+                    if c.kind == conn.kind and c.id != conn.id
+                ]
+                if not others and conn.kind not in {
+                    "mock-alpha",
+                    "mock-beta",
+                    "mock-gamma",
+                }:
+                    svc.gateway.mark_unavailable(conn.kind)
+        except (KeyError, ValueError, DomainError) as exc:
+            status = 404 if isinstance(exc, NotFoundError) else 400
+            return _json_error(exc, status)
+        return JSONResponse({"connection": conn.public_dict()})
+
+    async def disable_connection(request: Request) -> Response:
+        connection_id = UUID(request.path_params["connection_id"])
+        try:
+            _require_session(request, svc)
+            conn = svc.connections.disable(connection_id)
+            others = [
+                c
+                for c in svc.connections.list(include_disabled=False)
+                if c.kind == conn.kind
+            ]
+            if not others:
+                try:
+                    svc.gateway.mark_unavailable(conn.kind)
+                except DomainError:
+                    pass
+        except DomainError as exc:
+            status = 404 if isinstance(exc, NotFoundError) else 400
+            return _json_error(exc, status)
+        return JSONResponse({"connection": conn.public_dict()})
 
     async def create_profile(request: Request) -> Response:
         body = await request.json()
@@ -329,11 +503,15 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 content = content + "\n\n" + _format_attachment_composer(limits)
                 composer_note = limits
             parent_raw = body.get("parent_run_id")
+            conn_raw = body.get("connection_id")
             run, user_msg = svc.send_message(
                 conversation_id=conversation_id,
                 actor=sess.profile_id,
                 content=content,
                 provider=body.get("provider", "mock-alpha"),
+                model=str(body.get("model") or ""),
+                effort=str(body.get("effort") or "auto"),
+                connection_id=UUID(str(conn_raw)) if conn_raw else None,
                 idempotency_key=body.get("idempotency_key"),
                 parent_run_id=UUID(str(parent_raw)) if parent_raw else None,
                 start_executor=True,
@@ -1054,6 +1232,14 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/auth/password", auth_change_password, methods=["POST"]),
         Route("/providers", list_providers),
         Route("/providers/test", test_provider, methods=["POST"]),
+        Route("/connections", list_connections, methods=["GET"]),
+        Route("/connections", create_connection, methods=["POST"]),
+        Route("/connections/{connection_id}", update_connection, methods=["PATCH"]),
+        Route(
+            "/connections/{connection_id}/disable",
+            disable_connection,
+            methods=["POST"],
+        ),
         Route("/settings/prompts", settings_prompts, methods=["GET", "POST"]),
         Route("/profiles", create_profile, methods=["POST"]),
         Route("/projects", create_project, methods=["POST"]),

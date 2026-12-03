@@ -30,11 +30,12 @@
           <button data-tab="overview" class="active">Overview</button>
           <button data-tab="canvas">Canvas</button>
           <button data-tab="capabilities">Capacités</button>
-          <button data-tab="settings">Réglages</button>
-          <button data-tab="providers">Providers</button>
           <button data-tab="library">Bibliothèque</button>
         </nav>
-        <button id="btn-logout" class="ghost">Déconnexion</button>
+        <div class="row">
+          <button id="btn-settings" class="ghost gear" title="Réglages" type="button" data-tab="settings" aria-label="Réglages">⚙</button>
+          <button id="btn-logout" class="ghost">Déconnexion</button>
+        </div>
       </header>
 
       <main>
@@ -42,12 +43,25 @@
           <div class="row" style="justify-content:space-between;align-items:center">
             <h1>Chat</h1>
             <div class="row">
+              <button type="button" id="btn-toggle-threads" class="ghost">Fils</button>
               <button type="button" id="btn-new-chat" class="ghost">Nouveau chat</button>
               <button type="button" id="btn-cancel-run" class="ghost" hidden>Arrêter</button>
             </div>
           </div>
           <p id="chat-status" class="hint"></p>
+          <p id="chat-empty-providers" class="hint" hidden>
+            Aucune connexion configurée — ouvrez ⚙ Réglages pour en ajouter une.
+            Les mocks restent disponibles pour les essais locaux.
+          </p>
           <div class="chat-layout">
+            <aside id="threads-rail" class="threads-rail" hidden>
+              <div class="canvas-rail-head">
+                <strong>Fils</strong>
+                <button type="button" id="threads-rail-close" class="ghost">Fermer</button>
+              </div>
+              <input id="threads-search" placeholder="Rechercher un fil…" />
+              <ul id="threads-list" class="list"></ul>
+            </aside>
             <div class="chat-main">
               <div id="chat-log" class="chat-log"></div>
               <aside id="citation-panel" class="citation-panel" hidden>
@@ -57,10 +71,18 @@
                 </div>
                 <div id="citation-body" class="citation-body"></div>
               </aside>
-              <form id="chat-form" class="row">
+              <form id="chat-form" class="composer">
                 <input id="chat-input" placeholder="Message…" autocomplete="off" />
-                <select id="chat-provider"></select>
-                <button type="submit">Envoyer</button>
+                <div class="composer-controls row">
+                  <select id="chat-provider" title="Connexion"></select>
+                  <select id="chat-model" title="Modèle"></select>
+                  <select id="chat-effort" title="Effort">
+                    <option value="auto">Auto</option>
+                    <option value="rapide">Rapide</option>
+                    <option value="approfondi">Approfondi</option>
+                  </select>
+                  <button type="submit">Envoyer</button>
+                </div>
               </form>
               <p id="chat-error" class="error" hidden></p>
             </div>
@@ -125,6 +147,48 @@
 
         <section data-panel="settings" class="panel" hidden>
           <h1>Réglages</h1>
+          <p class="hint" id="providers-policy">
+            Les connexions sont facultatives. Les secrets restent côté serveur
+            (jamais renvoyés). L’env reste un bootstrap possible.
+          </p>
+
+          <h2>Connexions</h2>
+          <div id="connections-list" class="cards"></div>
+          <form id="connection-form" class="stack">
+            <h3>Ajouter une connexion</h3>
+            <label>Type
+              <select name="kind">
+                <option value="openai">OpenAI</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="mistral">Mistral</option>
+                <option value="openai-compatible">OpenAI-compatible</option>
+                <option value="ollama">Ollama (local)</option>
+                <option value="gemini">Gemini</option>
+              </select>
+            </label>
+            <label>Libellé <input name="label" placeholder="Mon OpenAI" /></label>
+            <label>Clé API <input name="api_key" type="password" autocomplete="off" /></label>
+            <label>Base URL <input name="base_url" placeholder="https://… ou http://localhost" /></label>
+            <label>Modèles (virgules) <input name="models" placeholder="gpt-4o, gpt-4o-mini" /></label>
+            <button type="submit">Enregistrer</button>
+          </form>
+          <p id="provider-test-result" class="hint" hidden></p>
+          <div id="providers-list" class="cards" hidden></div>
+          <div id="required-providers" class="cards" hidden></div>
+
+          <h2>Mémoire</h2>
+          <div class="row">
+            <input id="memory-query" placeholder="Rechercher…" />
+            <button type="button" id="btn-memory-refresh" class="ghost">Rafraîchir</button>
+          </div>
+          <ul id="memory-list" class="list"></ul>
+          <form id="memory-correct-form" class="stack">
+            <h3>Corriger un souvenir</h3>
+            <label>subject_key <input name="subject_key" required /></label>
+            <label>Nouveau contenu <input name="content" required /></label>
+            <button type="submit">Corriger</button>
+          </form>
+
           <form id="password-form" class="stack">
             <h2>Changer le mot de passe</h2>
             <label>Actuel <input name="current" type="password" required /></label>
@@ -143,19 +207,6 @@
             <textarea name="profile_instructions" rows="6"></textarea>
             <button type="submit">Enregistrer</button>
           </form>
-        </section>
-
-        <section data-panel="providers" class="panel" hidden>
-          <h1>Providers / API</h1>
-          <p class="hint" id="providers-policy">
-            Sélectionner un provider applique automatiquement son pack
-            (prompts, dialecte d’outils, capacités) — un seul chemin harness.
-          </p>
-          <h2>Live obligatoires</h2>
-          <div id="required-providers" class="cards"></div>
-          <h2>Tous les packs</h2>
-          <div id="providers-list" class="cards"></div>
-          <p id="provider-test-result" class="hint" hidden></p>
         </section>
 
         <section data-panel="library" class="panel" hidden>

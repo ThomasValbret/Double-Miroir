@@ -176,8 +176,13 @@ def test_production_require_clear_errors(monkeypatch):
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_COMPAT_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_COMPAT_API_KEY", raising=False)
+    monkeypatch.delenv("DM_STRICT_LIVE_PROVIDERS", raising=False)
     st = status_for("openai", registered=False)
     assert not st.ready
+    assert st.required is False  # Lot 2: optional
     assert "OPENAI_API_KEY" in st.message
-    with pytest.raises(RuntimeError, match="production incomplet"):
+    # Default: never blocks startup.
+    require_production_ready(registered=set())
+    monkeypatch.setenv("DM_STRICT_LIVE_PROVIDERS", "1")
+    with pytest.raises(RuntimeError, match="connexions live manquantes"):
         require_production_ready(registered=set())
