@@ -14,7 +14,8 @@ class ProviderCapabilities:
     vision: bool = False
     audio: bool = False
     context_tokens: int = 8192
-    # Soft max for Auto ceiling (completion tokens). None → Auto may use 32768+.
+    # Hard max for completion tokens (Auto *and* explicit ceilings).
+    # None → no model-side output cap beyond the context window.
     max_output_tokens: int | None = None
     streaming: bool = True
     cache_prefix: bool = False

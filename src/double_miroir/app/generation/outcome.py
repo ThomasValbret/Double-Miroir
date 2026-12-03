@@ -33,7 +33,14 @@ def outcome_from_finish(
         return CompletionOutcome.CANCEL
     if reason in {"length", "max_tokens"}:
         return CompletionOutcome.LIMIT
-    if reason in {"refusal", "content_filter", "content_filtered", "safety"}:
+    if reason in {
+        "refusal",
+        "content_filter",
+        "content_filtered",
+        "safety",
+        "context_overflow",
+        "input_exceeds_window",
+    }:
         return CompletionOutcome.REFUSE
     if reason in {"interrupted", "cancelled", "canceled"}:
         return CompletionOutcome.CANCEL

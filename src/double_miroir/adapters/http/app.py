@@ -654,6 +654,26 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             {"conversations": [c.model_dump(mode="json") for c in rows]}
         )
 
+    async def patch_conversation(request: Request) -> Response:
+        conversation_id = UUID(request.path_params["conversation_id"])
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            conv = svc.workspace.get_conversation(conversation_id, actor=sess.profile_id)
+            if "generation_ceiling" in body:
+                conv = svc.set_thread_ceiling(
+                    conversation_id, sess.profile_id, body.get("generation_ceiling")
+                )
+            if "title" in body:
+                conv.title = str(body.get("title") or "")
+                svc.workspace._conversations[conv.id] = conv
+            return JSONResponse(conv.model_dump(mode="json"))
+        except (ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            if isinstance(exc, NotFoundError):
+                status = 404
+            return _json_error(exc, status)
+
     async def search_conversations(request: Request) -> Response:
         try:
             sess = _require_session(request, svc)
@@ -713,6 +733,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 parent_run_id=UUID(str(parent_raw)) if parent_raw else None,
                 start_executor=True,
                 attachment_ids=attachment_ids or None,
+                max_output_tokens=body.get("max_output_tokens"),
             )
         except (KeyError, ValueError, DomainError) as exc:
             status = 403 if isinstance(exc, IsolationError) else 400
@@ -1593,9 +1614,17 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             sess = _require_session(request, svc)
             if request.method == "GET":
                 profile = svc.auth.get_profile(sess.profile_id)
+                try:
+                    ws_profile = svc.workspace.get_profile(sess.profile_id)
+                    ceiling = getattr(ws_profile, "generation_ceiling", None) or getattr(
+                        profile, "generation_ceiling", "auto"
+                    )
+                except DomainError:
+                    ceiling = getattr(profile, "generation_ceiling", "auto")
                 return JSONResponse(
                     {
                         "profile_instructions": profile.instructions,
+                        "generation_ceiling": ceiling or "auto",
                         "product_name": os.environ.get("DM_PRODUCT_NAME", "Double-Miroir"),
                         "aux_provider": os.environ.get("DM_AUX_PROVIDER", ""),
                         "embedding_provider": os.environ.get("DM_EMBEDDING_PROVIDER", ""),
@@ -1618,9 +1647,26 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     svc.chat_store.update_profile_instructions(
                         sess.profile_id, text, version
                     )
-            return JSONResponse({"ok": True, "profile_instructions": profile.instructions})
+            ceiling_out = getattr(profile, "generation_ceiling", "auto")
+            if "generation_ceiling" in body:
+                updated = svc.set_profile_ceiling(
+                    sess.profile_id, body.get("generation_ceiling")
+                )
+                ceiling_out = updated.generation_ceiling
+                try:
+                    profile.generation_ceiling = ceiling_out
+                except Exception:
+                    pass
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "profile_instructions": profile.instructions,
+                    "generation_ceiling": ceiling_out,
+                }
+            )
         except DomainError as exc:
-            return _json_error(exc, 401)
+            status = 401 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
 
     async def list_artifacts(request: Request) -> Response:
         from double_miroir.domain.entities import ArtifactKind
@@ -2096,6 +2142,11 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/conversations", create_conversation, methods=["POST"]),
         Route("/conversations", list_conversations, methods=["GET"]),
         Route("/conversations/search", search_conversations, methods=["GET"]),
+        Route(
+            "/conversations/{conversation_id}",
+            patch_conversation,
+            methods=["PATCH"],
+        ),
         Route(
             "/conversations/{conversation_id}/messages",
             post_message,

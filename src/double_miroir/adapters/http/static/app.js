@@ -549,14 +549,27 @@
       if (!content) return;
       setChatError("");
       try {
+        const sel = composerSelection();
+        let max_output_tokens = null;
+        try {
+          max_output_tokens = resolveComposerCeiling();
+        } catch (ceilErr) {
+          setChatError(String(ceilErr.message || ceilErr));
+          return;
+        }
+        const editBody = {
+          content,
+          provider: sel.provider || state.lastProvider || "mock-alpha",
+          model: sel.model,
+          effort: sel.effort,
+          connection_id: sel.connection_id,
+        };
+        if (max_output_tokens !== null) editBody.max_output_tokens = max_output_tokens;
         const posted = await api(
           `/conversations/${state.conversationId}/messages/${m.id}/edit`,
           {
             method: "POST",
-            json: {
-              content,
-              provider: $("#chat-provider").value || state.lastProvider || "mock-alpha",
-            },
+            json: editBody,
           }
         );
         await followRunStream(posted, { skipOptimisticUser: false, edited: true });
@@ -986,13 +999,26 @@
       regen.addEventListener("click", async () => {
         setChatError("");
         try {
+          const sel = composerSelection();
+          let max_output_tokens = null;
+          try {
+            max_output_tokens = resolveComposerCeiling();
+          } catch (ceilErr) {
+            setChatError(String(ceilErr.message || ceilErr));
+            return;
+          }
+          const regenBody = {
+            provider: sel.provider || state.lastProvider || undefined,
+            model: sel.model,
+            effort: sel.effort,
+            connection_id: sel.connection_id,
+          };
+          if (max_output_tokens !== null) regenBody.max_output_tokens = max_output_tokens;
           const posted = await api(
             `/conversations/${state.conversationId}/messages/${message.id}/regenerate`,
             {
               method: "POST",
-              json: {
-                provider: $("#chat-provider").value || state.lastProvider || undefined,
-              },
+              json: regenBody,
             }
           );
           await followRunStream(posted, { skipOptimisticUser: true, regenerated: true });
@@ -1202,9 +1228,43 @@
     };
   }
 
+  function selectCeilingOption(selectEl, customInput, value) {
+    if (!selectEl) return;
+    const raw = value == null || value === "" ? "" : String(value);
+    const known = ["", "auto", "4096", "8192", "16384", "32768", "65536"];
+    if (known.includes(raw)) {
+      selectEl.value = raw;
+      if (customInput) customInput.value = "";
+    } else if (raw && /^\d+$/.test(raw)) {
+      selectEl.value = "custom";
+      if (customInput) customInput.value = raw;
+    } else {
+      selectEl.value = selectEl.id === "thread-ceiling" ? "" : "auto";
+    }
+  }
+
   async function loadPrompts() {
     const data = await api("/settings/prompts");
     $("#prompts-form [name=profile_instructions]").value = data.profile_instructions || "";
+    selectCeilingOption(
+      $("#profile-ceiling"),
+      $("#profile-ceiling-custom"),
+      data.generation_ceiling || "auto"
+    );
+    let threadCeil = "";
+    if (state.conversationId) {
+      try {
+        const convs = await api("/conversations");
+        const hit = (convs.conversations || []).find((c) => c.id === state.conversationId);
+        threadCeil = hit?.generation_ceiling || "";
+      } catch {}
+    }
+    selectCeilingOption($("#thread-ceiling"), $("#thread-ceiling-custom"), threadCeil);
+    syncCeilingCustomVisibility();
+    const st = $("#ceiling-status");
+    if (st) {
+      st.textContent = `Profil=${data.generation_ceiling || "auto"} · Fil=${threadCeil || "hériter"}`;
+    }
   }
 
   // Tabs (+ gear → Réglages)
@@ -1221,6 +1281,7 @@
       refreshMemories();
       refreshLocalFolders();
       refreshRemoteStatus();
+      loadPrompts().catch(() => {});
     }
   }
   $$("nav [data-tab], #btn-settings").forEach((btn) => {
@@ -1318,6 +1379,40 @@
     return { provider, model, effort, connection_id };
   }
 
+  function resolveComposerCeiling() {
+    const sel = $("#chat-ceiling");
+    if (!sel) return null;
+    const v = sel.value;
+    if (!v) return null; // inherit
+    if (v === "custom") {
+      const n = Number($("#chat-ceiling-custom")?.value);
+      if (!Number.isFinite(n) || n <= 0) {
+        throw new Error("Plafond tour invalide");
+      }
+      return n;
+    }
+    if (v === "auto") return "auto";
+    const n = Number(v);
+    if (!Number.isFinite(n) || n <= 0) throw new Error("Plafond tour invalide");
+    return n;
+  }
+
+  function syncCeilingCustomVisibility() {
+    const turn = $("#chat-ceiling")?.value;
+    const turnCustom = $("#chat-ceiling-custom");
+    if (turnCustom) turnCustom.hidden = turn !== "custom";
+    const profile = $("#profile-ceiling")?.value;
+    const profileWrap = $("#profile-ceiling-custom-wrap");
+    if (profileWrap) profileWrap.hidden = profile !== "custom";
+    const thread = $("#thread-ceiling")?.value;
+    const threadWrap = $("#thread-ceiling-custom-wrap");
+    if (threadWrap) threadWrap.hidden = thread !== "custom";
+  }
+
+  $("#chat-ceiling")?.addEventListener("change", syncCeilingCustomVisibility);
+  $("#profile-ceiling")?.addEventListener("change", syncCeilingCustomVisibility);
+  $("#thread-ceiling")?.addEventListener("change", syncCeilingCustomVisibility);
+
   function autosizeChatInput() {
     const input = $("#chat-input");
     if (!input || input.tagName !== "TEXTAREA") return;
@@ -1364,17 +1459,26 @@
     autosizeChatInput();
     let posted;
     try {
+      let max_output_tokens = null;
+      try {
+        max_output_tokens = resolveComposerCeiling();
+      } catch (ceilErr) {
+        setChatError(String(ceilErr.message || ceilErr));
+        return;
+      }
+      const payload = {
+        content,
+        provider: sel.provider,
+        model: sel.model,
+        effort: sel.effort,
+        connection_id: sel.connection_id,
+        idempotency_key: idempotencyKey,
+        attachment_ids: attachmentIds,
+      };
+      if (max_output_tokens !== null) payload.max_output_tokens = max_output_tokens;
       posted = await api(`/conversations/${state.conversationId}/messages`, {
         method: "POST",
-        json: {
-          content,
-          provider: sel.provider,
-          model: sel.model,
-          effort: sel.effort,
-          connection_id: sel.connection_id,
-          idempotency_key: idempotencyKey,
-          attachment_ids: attachmentIds,
-        },
+        json: payload,
       });
       clearPendingAttachments();
       await refreshComposerSources();
@@ -1551,6 +1655,49 @@
     });
     e.target.reset();
     alert("Compte créé (session courante inchangée)");
+  });
+
+  $("#ceiling-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const profileSel = $("#profile-ceiling")?.value || "auto";
+    let profileCeiling = profileSel;
+    if (profileSel === "custom") {
+      const n = Number($("#profile-ceiling-custom")?.value);
+      if (!Number.isFinite(n) || n <= 0) {
+        setChatError("Plafond profil invalide");
+        return;
+      }
+      profileCeiling = n;
+    }
+    const threadSel = $("#thread-ceiling")?.value ?? "";
+    let threadCeiling = threadSel;
+    if (threadSel === "custom") {
+      const n = Number($("#thread-ceiling-custom")?.value);
+      if (!Number.isFinite(n) || n <= 0) {
+        setChatError("Plafond fil invalide");
+        return;
+      }
+      threadCeiling = n;
+    }
+    try {
+      await api("/settings/prompts", {
+        method: "POST",
+        json: { generation_ceiling: profileCeiling },
+      });
+      if (state.conversationId) {
+        await api(`/conversations/${state.conversationId}`, {
+          method: "PATCH",
+          json: { generation_ceiling: threadCeiling },
+        });
+      }
+      const st = $("#ceiling-status");
+      if (st) {
+        st.textContent = `Enregistré — profil=${profileCeiling} · fil=${threadCeiling === "" ? "hériter" : threadCeiling}`;
+      }
+      await loadPrompts();
+    } catch (ex) {
+      setChatError(String(ex.message || ex));
+    }
   });
 
   $("#prompts-form").addEventListener("submit", async (e) => {
