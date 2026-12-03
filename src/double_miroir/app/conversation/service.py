@@ -17,6 +17,7 @@ from double_miroir.adapters.persistence.chat_store import InMemoryCommandStore
 from double_miroir.adapters.persistence.workspace import WorkspaceStore
 from double_miroir.adapters.providers.base import ToolCallDelta
 from double_miroir.adapters.providers.gateway import ProviderGateway
+from double_miroir.adapters.providers.request_body import prepare_request_body
 from double_miroir.adapters.providers.tool_dialect import (
     continuation_after_tools,
     prepare_tools_for_pack,
@@ -1631,6 +1632,7 @@ class ConversationService:
         # duplicated into the system skeleton header.
         intent = self._intent_from_working(working)
         announced = intent.announced_tool_names()
+        working["announced_tools"] = list(announced)
         locked_inf = working.get("locked_inference") or {}
         system = build_system_skeleton(
             self.inference,
@@ -1646,7 +1648,7 @@ class ConversationService:
         working["system_skeleton"] = system
 
         tool_schemas = []
-        for name in intent.tool_names() or ["search.cited", "files.read"]:
+        for name in announced or intent.tool_names() or ["search.cited", "files.read"]:
             try:
                 definition = self.tools.registry.get(name)
             except KeyError:
@@ -1669,7 +1671,18 @@ class ConversationService:
             or (working.get("locked_inference") or {}).get("context_tokens")
             or 8192
         )
-        self.context_builder.token_budget = token_budget_for_context_window(pack_ctx)
+        # Per-run budget — do not mutate the shared ContextBuilder.token_budget.
+        run_token_budget = token_budget_for_context_window(pack_ctx)
+        working["run_token_budget"] = {
+            "history": run_token_budget.history,
+            "memory": run_token_budget.memory,
+            "instructions": run_token_budget.instructions,
+            "tools": run_token_budget.tools,
+            "evidence": run_token_budget.evidence,
+            "artifacts": run_token_budget.artifacts,
+            "output_reserve": run_token_budget.output_reserve,
+            "context_tokens": pack_ctx,
+        }
 
         # Canvas pins from a prior edit — inject chosen version + diff this turn.
         canvas_pins = self.consume_canvas_pins(run.conversation_id)
@@ -1741,6 +1754,7 @@ class ConversationService:
             attachment_refs=attachment_refs,
             # Project/profile come once from PromptCompiler layers — avoid DIRECTIVE×2.
             include_identity_instructions=False,
+            token_budget=run_token_budget,
         )
         if canvas_pins:
             working["canvas_pins"] = canvas_pins
@@ -1755,12 +1769,15 @@ class ConversationService:
             )
         working["context_assembly_hash"] = assembly.assembly_hash
         working["context_tokens_used"] = dict(assembly.tokens_used)
-        working["context_token_budget"] = {
-            "history": assembly.token_budget.history,
-            "memory": assembly.token_budget.memory,
-            "instructions": assembly.token_budget.instructions,
-            "context_tokens": pack_ctx,
-        }
+        working["context_token_budget"] = dict(working.get("run_token_budget") or {})
+        working["context_token_budget"].update(
+            {
+                "history": assembly.token_budget.history,
+                "memory": assembly.token_budget.memory,
+                "instructions": assembly.token_budget.instructions,
+                "context_tokens": pack_ctx,
+            }
+        )
 
         package_layers: list[dict[str, str]] = [
             {
@@ -1795,24 +1812,58 @@ class ConversationService:
 
             inject_vision_after_assemble(working)
             provider_messages = list(working.get("provider_messages") or provider_messages)
-        working["provider_request_hash"] = ContextBuilder.hash_provider_messages(
-            provider_messages
-        )
 
-        # Refine generation budget from the *real* serialized body (truth source).
-        body_chars = sum(len(str(m.get("content") or "")) for m in provider_messages)
-        input_est = max(1, body_chars // 4)
+        # Prepare dialect body (tools/roles/images/envelopes) — budget truth source.
+        pack_obj = None
+        try:
+            pack_obj = self._provider_for_run(run_id).pack
+        except Exception:
+            pack_obj = None
+        pack_max = None
+        if pack_obj is not None:
+            pack_max = getattr(pack_obj.capabilities, "max_output_tokens", None)
+        else:
+            pack_max = locked.get("provider_max_output")
+        dialect = str(
+            (working.get("active_pack") or {}).get("tool_dialect")
+            or (getattr(pack_obj, "tool_dialect", None) if pack_obj else None)
+            or "openai-tools"
+        )
+        provider_name = str(
+            (working.get("active_pack") or {}).get("provider")
+            or (getattr(pack_obj, "provider", None) if pack_obj else None)
+            or locked.get("provider")
+            or "unknown"
+        )
+        model_name = str(
+            (working.get("active_pack") or {}).get("model")
+            or (getattr(pack_obj, "model", None) if pack_obj else None)
+            or locked.get("model")
+            or "unknown"
+        )
+        # Include announced tool schemas in the first-call measurement when known.
+        tools_for_measure = self._tools_payload_for_working(working, pack=pack_obj)
+        provisional_max = int(locked.get("main_max_tokens") or 0) or None
+        prepared = prepare_request_body(
+            dialect=dialect,
+            provider=provider_name,
+            model=model_name,
+            messages=provider_messages,
+            tools=tools_for_measure,
+            max_tokens=provisional_max,
+            temperature=float(
+                locked.get("main_temperature", self.inference.main.temperature)
+            ),
+            options=dict(locked.get("effort_wire") or {}),
+            stream=True,
+        )
+        working["provider_prepared"] = prepared.as_public_dict()
+        working["provider_request_hash"] = prepared.body_hash
+        body_chars = prepared.body_chars
+        input_est = prepared.tokens_est
         working["provider_body_chars"] = body_chars
         working["provider_body_tokens_est"] = input_est
-        pack_max = None
-        try:
-            pack_max = getattr(
-                self._provider_for_run(run_id).pack.capabilities,
-                "max_output_tokens",
-                None,
-            )
-        except Exception:
-            pack_max = locked.get("provider_max_output")
+        working["provider_body_breakdown"] = prepared.breakdown.as_dict()
         src = str(locked.get("ceiling_source") or "auto")
         raw = locked.get("ceiling_raw")
         # Preserve the locked source: pass raw only on the winning layer.
@@ -1826,30 +1877,92 @@ class ConversationService:
             reserve=int(locked.get("reserve") or 256),
             provider_max_output=pack_max,
             strict_ceilings=True,
+            measure_quality=prepared.measure_quality,
         )
-        locked["input_tokens"] = gen_budget.input_tokens
+        # Re-prepare with the effective max_tokens so send hash matches measure,
+        # then lock budget on that final prepared body.
+        prepared = prepare_request_body(
+            dialect=dialect,
+            provider=provider_name,
+            model=model_name,
+            messages=provider_messages,
+            tools=tools_for_measure,
+            max_tokens=gen_budget.output_tokens if gen_budget.fits else provisional_max,
+            temperature=float(
+                locked.get("main_temperature", self.inference.main.temperature)
+            ),
+            options=dict(locked.get("effort_wire") or {}),
+            stream=True,
+        )
+        body_chars = prepared.body_chars
+        input_est = prepared.tokens_est
+        gen_budget = resolve_generation_budget(
+            context_tokens=pack_ctx,
+            input_tokens=input_est,
+            effort=str(locked.get("effort") or working.get("effort") or "auto"),
+            profile_ceiling=raw if src == "profile" else None,
+            thread_ceiling=raw if src == "thread" else None,
+            turn_ceiling=raw if src == "turn" else ("auto" if src == "auto" else None),
+            reserve=int(locked.get("reserve") or 256),
+            provider_max_output=pack_max,
+            strict_ceilings=True,
+            measure_quality=prepared.measure_quality,
+        )
+        if gen_budget.fits and gen_budget.output_tokens != prepared.envelope.get(
+            "max_tokens"
+        ):
+            prepared = prepare_request_body(
+                dialect=dialect,
+                provider=provider_name,
+                model=model_name,
+                messages=provider_messages,
+                tools=tools_for_measure,
+                max_tokens=gen_budget.output_tokens,
+                temperature=float(
+                    locked.get("main_temperature", self.inference.main.temperature)
+                ),
+                options=dict(locked.get("effort_wire") or {}),
+                stream=True,
+            )
+            body_chars = prepared.body_chars
+            input_est = prepared.tokens_est
+        working["provider_prepared"] = prepared.as_public_dict()
+        working["provider_request_hash"] = prepared.body_hash
+        working["provider_body_chars"] = body_chars
+        working["provider_body_tokens_est"] = input_est
+        working["provider_body_breakdown"] = prepared.breakdown.as_dict()
+        # Truth = final prepared estimate (may differ slightly from mid-pass).
+        budget_view = gen_budget.as_dict()
+        budget_view["input_tokens"] = input_est
+        budget_view["measure_quality"] = prepared.measure_quality
+        locked["input_tokens"] = input_est
         locked["output_tokens"] = gen_budget.output_tokens
         locked["main_max_tokens"] = gen_budget.output_tokens
         locked["window"] = gen_budget.window
         locked["reserve"] = gen_budget.reserve
+        locked["margin"] = gen_budget.margin
         locked["fits"] = gen_budget.fits
         locked["adjustment_reason"] = gen_budget.adjustment_reason
         locked["ceiling_requested"] = gen_budget.requested_output
+        locked["effective_ceiling"] = gen_budget.output_tokens
         locked["provider_max_output"] = gen_budget.provider_max_output
+        locked["reasoning_tokens"] = gen_budget.reasoning_tokens
+        locked["measure_quality"] = prepared.measure_quality
         locked["ceiling_source"] = gen_budget.ceiling_source
         locked["ceiling_raw"] = gen_budget.ceiling_raw
-        working["generation_budget"] = gen_budget.as_dict()
+        working["generation_budget"] = budget_view
         working["locked_inference"] = locked
 
         manifest = build_context_manifest(
             assembly=assembly,
-            generation=gen_budget.as_dict(),
+            generation=budget_view,
             compaction_summary=summary,
             compaction_version=compaction_version,
             compaction_fingerprint=compaction_fingerprint,
             memory_ids=[m.id for m in memory_rows],
             transcript_snapshot=snap,
             provider_request_hash=str(working["provider_request_hash"]),
+            prepared_body=prepared.as_public_dict(),
         )
         manifest["call_index"] = 0
         manifest["body_chars"] = body_chars
@@ -1873,6 +1986,7 @@ class ConversationService:
                     "call_index": 0,
                     "body_chars": body_chars,
                     "fits": gen_budget.fits,
+                    "breakdown": prepared.breakdown.as_dict(),
                 },
                 "memory_hits": len(memory_rows),
                 "tools": intent.tool_names(),
@@ -1889,7 +2003,8 @@ class ConversationService:
             working["completion_outcome"] = CompletionOutcome.REFUSE.value
             working["finish_reason"] = "context_overflow"
             working["refuse_reason"] = (
-                f"input_tokens={input_est} + reserve={gen_budget.reserve} "
+                f"input_tokens={input_est} + margin={gen_budget.margin} "
+                f"+ reasoning={gen_budget.reasoning_tokens} "
                 f"exceeds window={gen_budget.window} (body_chars={body_chars})"
             )
             self.orchestrator.journal.append(
@@ -1901,8 +2016,10 @@ class ConversationService:
                     "window": gen_budget.window,
                     "input_tokens": input_est,
                     "reserve": gen_budget.reserve,
+                    "margin": gen_budget.margin,
                     "body_chars": body_chars,
                     "provider_called": False,
+                    "body_hash": prepared.body_hash,
                 },
             )
             self.orchestrator.advance(
@@ -1911,12 +2028,36 @@ class ConversationService:
             yield self._latest_transition_event(run_id, RunState.REFUSED)
             self._finalize_assistant_message(run_id)
 
+    def _tools_payload_for_working(
+        self, working: dict[str, Any], *, pack: Any | None = None
+    ) -> list[dict[str, Any]] | None:
+        """Dialect tool schemas for the current announced set (measure + send)."""
+        announced = list(working.get("announced_tools") or [])
+        if not announced:
+            return None
+        if pack is None:
+            return None
+        if not getattr(getattr(pack, "capabilities", None), "tools", False):
+            return None
+        tool_defs: list[tuple[str, str, dict[str, Any]]] = []
+        for name in announced:
+            try:
+                definition = self.tools.registry.get(name)
+            except KeyError:
+                continue
+            tool_defs.append(
+                (
+                    definition.name,
+                    definition.description,
+                    definition.input_schema or {"type": "object", "properties": {}},
+                )
+            )
+        return prepare_tools_for_pack(pack, tool_defs) or None
+
     def _rebudget_after_body_change(self, run_id: UUID, *, call_index: int):
-        """Recompute budget + per-call manifest from the real provider body."""
+        """Recompute budget + per-call manifest from the real dialect body."""
         working = self.orchestrator.working_memory(run_id)
         messages = list(working.get("provider_messages") or [])
-        body_chars = sum(len(str(m.get("content") or "")) for m in messages)
-        input_est = max(1, body_chars // 4)
         locked = dict(working.get("locked_inference") or {})
         pack_ctx = int(
             locked.get("window")
@@ -1925,14 +2066,44 @@ class ConversationService:
             or 8192
         )
         pack_max = locked.get("provider_max_output")
+        pack_obj = None
         try:
-            pack_max = getattr(
-                self._provider_for_run(run_id).pack.capabilities,
-                "max_output_tokens",
-                pack_max,
-            )
+            pack_obj = self._provider_for_run(run_id).pack
+            pack_max = getattr(pack_obj.capabilities, "max_output_tokens", pack_max)
         except Exception:
             pass
+        dialect = str(
+            (working.get("active_pack") or {}).get("tool_dialect")
+            or (getattr(pack_obj, "tool_dialect", None) if pack_obj else None)
+            or "openai-tools"
+        )
+        provider_name = str(
+            (working.get("active_pack") or {}).get("provider")
+            or (getattr(pack_obj, "provider", None) if pack_obj else None)
+            or "unknown"
+        )
+        model_name = str(
+            (working.get("active_pack") or {}).get("model")
+            or (getattr(pack_obj, "model", None) if pack_obj else None)
+            or "unknown"
+        )
+        tools_for_measure = self._tools_payload_for_working(working, pack=pack_obj)
+        # After tools: still announce tools for next round when allow_tools.
+        prepared = prepare_request_body(
+            dialect=dialect,
+            provider=provider_name,
+            model=model_name,
+            messages=messages,
+            tools=tools_for_measure,
+            max_tokens=int(locked.get("main_max_tokens") or 0) or None,
+            temperature=float(
+                locked.get("main_temperature", self.inference.main.temperature)
+            ),
+            options=dict(locked.get("effort_wire") or {}),
+            stream=True,
+        )
+        body_chars = prepared.body_chars
+        input_est = prepared.tokens_est
         src = str(locked.get("ceiling_source") or "auto")
         raw = locked.get("ceiling_raw")
         gen_budget = resolve_generation_budget(
@@ -1945,6 +2116,20 @@ class ConversationService:
             reserve=int(locked.get("reserve") or 256),
             provider_max_output=pack_max if pack_max is not None else None,
             strict_ceilings=True,
+            measure_quality=prepared.measure_quality,
+        )
+        prepared = prepare_request_body(
+            dialect=dialect,
+            provider=provider_name,
+            model=model_name,
+            messages=messages,
+            tools=tools_for_measure,
+            max_tokens=gen_budget.output_tokens if gen_budget.fits else None,
+            temperature=float(
+                locked.get("main_temperature", self.inference.main.temperature)
+            ),
+            options=dict(locked.get("effort_wire") or {}),
+            stream=True,
         )
         locked["input_tokens"] = gen_budget.input_tokens
         locked["output_tokens"] = gen_budget.output_tokens
@@ -1953,11 +2138,18 @@ class ConversationService:
         locked["fits"] = gen_budget.fits
         locked["adjustment_reason"] = gen_budget.adjustment_reason
         locked["provider_max_output"] = gen_budget.provider_max_output
+        locked["ceiling_requested"] = gen_budget.requested_output
+        locked["effective_ceiling"] = gen_budget.output_tokens
+        locked["margin"] = gen_budget.margin
+        locked["reasoning_tokens"] = gen_budget.reasoning_tokens
+        locked["measure_quality"] = prepared.measure_quality
         working["locked_inference"] = locked
         working["generation_budget"] = gen_budget.as_dict()
         working["provider_body_chars"] = body_chars
         working["provider_body_tokens_est"] = input_est
-        working["provider_request_hash"] = ContextBuilder.hash_provider_messages(messages)
+        working["provider_body_breakdown"] = prepared.breakdown.as_dict()
+        working["provider_prepared"] = prepared.as_public_dict()
+        working["provider_request_hash"] = prepared.body_hash
         prev = dict(working.get("context_manifest") or {})
         manifest = {
             **prev,
@@ -1967,6 +2159,8 @@ class ConversationService:
             "body_chars": body_chars,
             "body_tokens_est": input_est,
             "after_tools": True,
+            "prepared_body": prepared.as_public_dict(),
+            "measure_quality": prepared.measure_quality,
         }
         working["context_manifest"] = manifest
         working.setdefault("context_manifests", []).append(dict(manifest))
@@ -1980,6 +2174,7 @@ class ConversationService:
                 "fits": gen_budget.fits,
                 "generation": gen_budget.as_dict(),
                 "provider_request_hash": working["provider_request_hash"],
+                "breakdown": prepared.breakdown.as_dict(),
             },
         )
         return gen_budget

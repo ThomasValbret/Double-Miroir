@@ -27,6 +27,10 @@ from double_miroir.adapters.providers.errors import (
     map_http_error,
 )
 from double_miroir.adapters.providers.finish import normalize_finish_reason
+from double_miroir.adapters.providers.request_body import (
+    flatten_openai_messages,
+    prepare_request_body,
+)
 from double_miroir.app.tools.execution_allowlist import CHAT_SUPPORTED_TOOLS
 
 
@@ -72,22 +76,8 @@ def default_openai_compat_pack(
 
 
 def _flatten_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Map internal role/layer dicts to OpenAI chat messages."""
-    out: list[dict[str, Any]] = []
-    for msg in messages:
-        role = msg.get("role") or "user"
-        if role not in {"system", "user", "assistant", "tool"}:
-            role = "user"
-        content = msg.get("content", "")
-        item: dict[str, Any] = {"role": role, "content": content}
-        if msg.get("tool_call_id"):
-            item["tool_call_id"] = msg["tool_call_id"]
-        if msg.get("name"):
-            item["name"] = msg["name"]
-        if msg.get("tool_calls"):
-            item["tool_calls"] = msg["tool_calls"]
-        out.append(item)
-    return out
+    """Map internal role/layer dicts to OpenAI chat messages (shared contract)."""
+    return flatten_openai_messages(messages)
 
 
 def _parse_tool_calls(raw: Any) -> list[ToolCallDelta]:
@@ -132,6 +122,8 @@ class OpenAICompatibleProvider:
         self.extra_headers = dict(extra_headers or {})
         self._client = client
         self._owns_client = client is None
+        self.last_body_hash: str | None = None
+        self.last_prepared_chars: int | None = None
 
     @property
     def pack(self) -> CompatibilityPack:
@@ -164,9 +156,24 @@ class OpenAICompatibleProvider:
         temp = self.default_temperature if temperature is None else temperature
         if temperature is None and "temperature_hint" in opts:
             temp = float(opts["temperature_hint"])
+        # Same measurable representation as budget (sans stream_options / secrets).
+        prepared = prepare_request_body(
+            dialect=self._pack.tool_dialect,
+            provider=self._pack.provider,
+            model=self._pack.model,
+            messages=messages,
+            tools=tools,
+            max_tokens=max_tokens,
+            temperature=temp,
+            tool_choice=tool_choice,
+            options=opts,
+            stream=stream,
+        )
+        self.last_body_hash = prepared.body_hash
+        self.last_prepared_chars = prepared.body_chars
         body: dict[str, Any] = {
             "model": self._pack.model,
-            "messages": _flatten_messages(messages),
+            "messages": prepared.messages_wire,
             "stream": stream,
             "temperature": temp,
         }
@@ -182,6 +189,7 @@ class OpenAICompatibleProvider:
         if opts.get("reasoning_effort"):
             body["reasoning_effort"] = opts["reasoning_effort"]
         # Lot 3: ask for usage on streaming endpoints that support it.
+        # stream_options is transport-only — excluded from prepared hash measure.
         if stream:
             body["stream_options"] = {"include_usage": True}
         return body

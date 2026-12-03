@@ -15,12 +15,12 @@ def test_isolation_reports_subprocess_when_no_microvm():
     caps = detect_isolation()
     assert caps.backend == IsolationBackend.REINFORCED_SUBPROCESS
     assert caps.microvm_available is False
-    assert caps.network_isolation == "off"
+    assert caps.network_isolation in {"off", "unproven"}
     assert any("microVM unavailable" in n for n in caps.notes)
 
 
 def test_sandbox_exec_ephemeral_and_network_off():
-    stack = build_execution_tool_stack()
+    stack = build_execution_tool_stack(allow_demo_exec=True)
     inv = stack.invoker.invoke(
         "code.exec",
         {"source": "print('hi')\n"},
@@ -36,7 +36,7 @@ def test_sandbox_exec_ephemeral_and_network_off():
 
 
 def test_sandbox_respects_wall_timeout():
-    stack = build_execution_tool_stack()
+    stack = build_execution_tool_stack(allow_demo_exec=True)
     # Override executor limits via supervisor for a tight wall clock.
     stack.supervisor.limits.wall_seconds = 0.5
     stack.supervisor.limits.cpu_seconds = 1
@@ -46,7 +46,7 @@ def test_sandbox_respects_wall_timeout():
 
 
 def test_recipe_materializes_environment():
-    stack = build_execution_tool_stack()
+    stack = build_execution_tool_stack(allow_demo_exec=True)
     inv = stack.invoker.invoke(
         "sandbox.env.create",
         {"recipe": "python-basic"},
@@ -58,7 +58,7 @@ def test_recipe_materializes_environment():
 
 
 def test_effect_classes_on_execution_tools():
-    stack = build_execution_tool_stack()
+    stack = build_execution_tool_stack(allow_demo_exec=True)
     by_name = {t.name: t for t in stack.registry.list()}
     assert by_name["sandbox.isolation_status"].effect_class == EffectClass.READ
     assert by_name["code.exec"].effect_class == EffectClass.WRITE_REVERSIBLE
@@ -73,7 +73,7 @@ def test_secret_scan_catches_private_key():
 
 
 def test_git_flow_hooks_skipped_and_push_needs_approval():
-    stack = build_execution_tool_stack()
+    stack = build_execution_tool_stack(allow_demo_exec=True)
     branch = stack.invoker.invoke(
         "git.branch",
         {"branch": "cursor/phase4-test"},
@@ -155,7 +155,7 @@ def test_git_flow_hooks_skipped_and_push_needs_approval():
 
 
 def test_commit_blocked_without_tests():
-    stack = build_execution_tool_stack()
+    stack = build_execution_tool_stack(allow_demo_exec=True)
     branch = stack.invoker.invoke(
         "git.branch",
         {},
@@ -177,7 +177,7 @@ def test_commit_blocked_without_tests():
 
 
 def test_commit_blocked_on_secrets():
-    stack = build_execution_tool_stack()
+    stack = build_execution_tool_stack(allow_demo_exec=True)
     branch = stack.invoker.invoke("git.branch", {}, idempotency_key="git-branch-3")
     task_id = branch.output["task_id"]
     stack.invoker.invoke(

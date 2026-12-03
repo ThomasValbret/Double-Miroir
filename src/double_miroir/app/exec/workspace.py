@@ -11,7 +11,10 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from double_miroir.sandboxd.executor import SandboxExecutor
-from double_miroir.sandboxd.isolation import detect_isolation
+from double_miroir.sandboxd.isolation import (
+    detect_isolation,
+    generated_code_execution_status,
+)
 from double_miroir.sandboxd.limits import DEFAULT_LIMITS, ResourceLimits
 
 
@@ -36,14 +39,23 @@ ALLOWED_HOST_COMMANDS: dict[str, list[str]] = {
 
 
 def isolation_guarantees(*, limits: ResourceLimits | None = None) -> dict[str, Any]:
-    """Announce real isolation guarantees (not aspirational)."""
+    """Announce real isolation guarantees (not aspirational / not false confined)."""
     caps = detect_isolation()
     lim = limits or DEFAULT_LIMITS
+    gen = generated_code_execution_status(caps)
+    # Reinforced subprocess: do not publish "closed_by_default" / "confined_*"
+    # as proven OS guarantees — path scoping is userspace only.
+    if caps.microvm_available:
+        network = "closed_by_default"
+        filesystem = "microvm_rootfs"
+    else:
+        network = "policy_disabled_not_netns"
+        filesystem = "path_scoped_userspace"
     return {
         "ok": True,
         "backend": caps.backend.value,
         "microvm_available": caps.microvm_available,
-        "network": "closed_by_default",
+        "network": network,
         "network_enabled": lim.network_enabled,
         "secrets_in_scope": False,
         "secrets_note": "Host secrets and API keys are scrubbed from the guest env.",
@@ -55,13 +67,21 @@ def isolation_guarantees(*, limits: ResourceLimits | None = None) -> dict[str, A
             "max_output_bytes": lim.max_output_bytes,
             "max_file_bytes": getattr(lim, "max_file_bytes", 2 * 1024 * 1024),
         },
-        "filesystem": "confined_run_workspace",
+        "filesystem": filesystem,
+        "generated_code_execution": gen["status"],
+        "generated_code": gen,
         "notes": list(caps.notes)
         + [
-            "Path traversal outside the run workspace is refused.",
-            "Network remains closed unless the supervisor is constructed with "
-            "network_enabled=True (still not a kernel netns).",
+            "Path traversal outside the run workspace is refused (userspace check).",
+            "Network remains disabled by policy unless the supervisor is constructed "
+            "with network_enabled=True (still not a kernel netns).",
             "Reinforced subprocess is not a hard multi-tenant security boundary.",
+            (
+                "Generated-code status: "
+                + str(gen.get("status"))
+                + " — "
+                + str(gen.get("detail") or "")
+            ),
         ],
         "isolation": caps.as_public(),
     }

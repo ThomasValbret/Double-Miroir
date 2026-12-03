@@ -1,7 +1,8 @@
 """Persistent generation ceiling — Auto / 32768+, no //4 heuristic.
 
 Priority for explicit overrides: turn > thread > profile > Auto default.
-Budgets stay separate: window / input / output / reserve / effort.
+Budgets stay separate: window / input / margin / model output limit /
+requested ceiling / effective ceiling / reasoning.
 Model max_output applies to Auto *and* explicit overrides.
 """
 
@@ -16,6 +17,7 @@ from double_miroir.domain.errors import DomainError
 # Default Auto ceiling: roomy enough for long answers; still capped by window.
 AUTO_CEILING = 32_768
 DEFAULT_RESERVE = 256
+DEFAULT_MARGIN = 256
 MIN_OUTPUT = 64
 
 
@@ -25,7 +27,17 @@ class InvalidCeilingError(DomainError):
 
 @dataclass(frozen=True)
 class GenerationBudget:
-    """Separated token budgets for one turn."""
+    """Separated token budgets for one turn / call.
+
+    Fields (distinct):
+    - window: provider context window
+    - input_tokens: measured prepared-body estimate
+    - margin: safety margin held outside output (alias of reserve historically)
+    - model_output_limit: provider max_output_tokens (or None)
+    - requested_output / ceiling_requested: raw desired before caps
+    - output_tokens / effective_ceiling: what we actually allow
+    - reasoning_tokens: reserved once when effort overlaps completion budget
+    """
 
     window: int
     input_tokens: int
@@ -39,6 +51,21 @@ class GenerationBudget:
     adjustment_reason: str = ""
     requested_output: int = 0
     provider_max_output: int | None = None
+    margin: int = DEFAULT_MARGIN
+    reasoning_tokens: int = 0
+    measure_quality: str = ""
+
+    @property
+    def model_output_limit(self) -> int | None:
+        return self.provider_max_output
+
+    @property
+    def ceiling_requested(self) -> int:
+        return self.requested_output
+
+    @property
+    def effective_ceiling(self) -> int:
+        return self.output_tokens
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -46,6 +73,7 @@ class GenerationBudget:
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "reserve": self.reserve,
+            "margin": self.margin,
             "effort": self.effort,
             "ceiling_source": self.ceiling_source,
             "ceiling_raw": self.ceiling_raw,
@@ -54,7 +82,12 @@ class GenerationBudget:
             "fits": self.fits,
             "adjustment_reason": self.adjustment_reason,
             "requested_output": self.requested_output,
+            "ceiling_requested": self.requested_output,
+            "effective_ceiling": self.output_tokens,
             "provider_max_output": self.provider_max_output,
+            "model_output_limit": self.provider_max_output,
+            "reasoning_tokens": self.reasoning_tokens,
+            "measure_quality": self.measure_quality,
         }
 
 
@@ -69,6 +102,7 @@ def parse_ceiling_value(
     - None / '' / 'auto' → Auto when ``allow_empty_as_auto``.
     - '' with ``allow_inherit`` → treat as inherit sentinel (caller skips).
     - Invalid non-empty text → ``InvalidCeilingError`` (never silent Auto).
+    Auto is never conflated with inherit: inherit skips the level; Auto wins.
     """
     if value is None:
         if allow_empty_as_auto:
@@ -109,6 +143,22 @@ def _parse_ceiling(value: Any) -> tuple[str | int, bool]:
         return "auto", True
 
 
+def _reasoning_reserve(effort: str, *, requested: int) -> int:
+    """Hold reasoning tokens once when effort implies shared completion budget.
+
+    Conservative: medium/high efforts reserve a slice that is *not* double-counted
+    against output — we subtract from room once via this field on the budget.
+    """
+    e = (effort or "auto").strip().lower()
+    if e in {"", "auto", "none", "minimal", "low"}:
+        return 0
+    if e in {"medium", "balanced"}:
+        return min(1024, max(0, requested // 8))
+    if e in {"high", "xhigh", "max"}:
+        return min(4096, max(0, requested // 4))
+    return 0
+
+
 def resolve_generation_budget(
     *,
     context_tokens: int,
@@ -118,23 +168,26 @@ def resolve_generation_budget(
     thread_ceiling: Any = None,
     turn_ceiling: Any = None,
     reserve: int = DEFAULT_RESERVE,
+    margin: int | None = None,
     auto_ceiling: int = AUTO_CEILING,
     provider_max_output: int | None = None,
     strict_ceilings: bool = False,
+    measure_quality: str = "",
 ) -> GenerationBudget:
     """Resolve output ceiling with turn > thread > profile > Auto priority.
 
     Never uses ``context_tokens // 4``. Output is capped so
-    ``input + output + reserve <= window``. Model ``max_output_tokens`` caps
-    Auto *and* explicit ceilings. When residual room is below ``MIN_OUTPUT``,
+    ``input + output + margin + reasoning <= window``. Model ``max_output_tokens``
+    caps Auto *and* explicit ceilings. When residual room is below ``MIN_OUTPUT``,
     ``fits`` is False and no provider call should proceed.
     """
     window = max(512, int(context_tokens or 8192))
-    reserve_n = max(32, int(reserve))
+    margin_n = max(32, int(margin if margin is not None else reserve))
+    reserve_n = margin_n  # historical alias kept in lock / manifests
     input_n = max(0, int(input_tokens))
     effort_norm = (effort or "auto").strip().lower() or "auto"
     # Most specific non-empty override wins (inherit = empty/None).
-    # Explicit Auto at a level beats parent numbers.
+    # Explicit Auto at a level beats parent numbers — Auto ≠ inherit.
     source = "auto"
     raw: str | int = "auto"
     is_auto = True
@@ -187,8 +240,10 @@ def resolve_generation_budget(
         desired = provider_cap
         reasons.append(f"capped_by_model_max:{provider_cap}")
 
-    # Hard room left in the window after input + reserve.
-    room = window - input_n - reserve_n
+    reasoning = _reasoning_reserve(effort_norm, requested=desired)
+
+    # Hard room left in the window after input + margin + reasoning.
+    room = window - input_n - margin_n - reasoning
     if room < MIN_OUTPUT:
         # Do NOT force 64 when the plan already overflows the window.
         return GenerationBudget(
@@ -196,6 +251,7 @@ def resolve_generation_budget(
             input_tokens=input_n,
             output_tokens=0,
             reserve=reserve_n,
+            margin=margin_n,
             effort=effort_norm,
             ceiling_source=source,
             ceiling_raw=raw,
@@ -204,9 +260,11 @@ def resolve_generation_budget(
             adjustment_reason="input_exceeds_window",
             requested_output=requested,
             provider_max_output=provider_cap,
+            reasoning_tokens=reasoning,
+            measure_quality=measure_quality,
         )
 
-    output = min(desired, room, window - reserve_n)
+    output = min(desired, room, window - margin_n)
     if output < desired:
         reasons.append(f"capped_by_window_room:{room}")
     output = max(MIN_OUTPUT, int(output))
@@ -216,6 +274,7 @@ def resolve_generation_budget(
         input_tokens=input_n,
         output_tokens=output,
         reserve=reserve_n,
+        margin=margin_n,
         effort=effort_norm,
         ceiling_source=source,
         ceiling_raw=raw,
@@ -224,4 +283,6 @@ def resolve_generation_budget(
         adjustment_reason=";".join(reasons),
         requested_output=requested,
         provider_max_output=provider_cap,
+        reasoning_tokens=reasoning,
+        measure_quality=measure_quality,
     )

@@ -51,7 +51,12 @@ def test_code_exec_in_conversation_registry():
 
 def test_isolation_guarantees_announce_real_limits():
     g = isolation_guarantees()
-    assert g["network"] == "closed_by_default"
+    assert g["network"] in {"closed_by_default", "policy_disabled_not_netns"}
+    assert g.get("generated_code_execution") in {"available", "unavailable"}
+    if not g.get("microvm_available"):
+        assert g["network"] == "policy_disabled_not_netns"
+        assert g["filesystem"] == "path_scoped_userspace"
+        assert g["generated_code_execution"] == "unavailable"
     assert g["secrets_in_scope"] is False
     assert g["limits"]["wall_seconds"] > 0
     assert g["limits"]["memory_bytes"] > 0
@@ -84,6 +89,7 @@ def test_csv_calc_archive_download_receipt_restart(tmp_path: Path):
     stack = build_execution_tool_stack(
         workspace_root=tmp_path / "workspaces",
         asset_registrar=_register,
+        allow_demo_exec=True,
     )
     profile = uuid4()
     run_id = uuid4()
@@ -244,7 +250,7 @@ def test_exec_interrupt_timeout_and_budget(tmp_path: Path):
 
 
 def test_undeclared_host_command_refused(tmp_path: Path):
-    stack = build_execution_tool_stack(workspace_root=tmp_path / "ws")
+    stack = build_execution_tool_stack(workspace_root=tmp_path / "ws", allow_demo_exec=True)
     inv = stack.invoker.invoke(
         "host.command",
         {
@@ -325,7 +331,7 @@ def test_http_preview_download_save_to_project(tmp_path: Path, monkeypatch):
 
     iso = client.get("/isolation", headers=headers)
     assert iso.status_code == 200
-    assert iso.json()["network"] == "closed_by_default"
+    assert iso.json()["network"] in {"closed_by_default", "policy_disabled_not_netns"}
 
 
 def test_extract_python_source_fence():
@@ -334,7 +340,7 @@ def test_extract_python_source_fence():
 
 
 def test_replay_under_idempotency_key(tmp_path: Path):
-    stack = build_execution_tool_stack(workspace_root=tmp_path / "ws")
+    stack = build_execution_tool_stack(workspace_root=tmp_path / "ws", allow_demo_exec=True)
     payload = {
         "source": "print('once')\n",
         "run_id": str(uuid4()),

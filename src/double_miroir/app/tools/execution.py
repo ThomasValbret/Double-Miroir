@@ -20,6 +20,10 @@ from double_miroir.app.tools.policy import ToolPolicy
 from double_miroir.app.tools.receipts import ReceiptLedger
 from double_miroir.app.tools.registry import ToolDefinition, ToolRegistry
 from double_miroir.domain.receipts import EffectClass
+from double_miroir.sandboxd.isolation import (
+    demo_exec_allowed,
+    generated_code_execution_status,
+)
 from double_miroir.sandboxd.limits import ResourceLimits
 from double_miroir.sandboxd.supervisor import SandboxSupervisor
 
@@ -39,6 +43,8 @@ class ExecutionToolStack:
     workspaces: dict[str, RunWorkspace] = field(default_factory=dict)
     workspace_root: Path = field(default_factory=lambda: Path(".dm-data") / "workspaces")
     asset_registrar: AssetRegistrar | None = None
+    # Explicit demo path when OS backend is unproven (never implied).
+    allow_demo_exec: bool = False
 
 
 _FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -72,6 +78,7 @@ def build_execution_tool_stack(
     network_enabled: bool = False,
     workspace_root: Path | None = None,
     asset_registrar: AssetRegistrar | None = None,
+    allow_demo_exec: bool | None = None,
 ) -> ExecutionToolStack:
     supervisor = SandboxSupervisor(
         limits=ResourceLimits(network_enabled=network_enabled),
@@ -83,6 +90,11 @@ def build_execution_tool_stack(
     root = Path(workspace_root or (Path(".dm-data") / "workspaces"))
     root.mkdir(parents=True, exist_ok=True)
     workspaces: dict[str, RunWorkspace] = {}
+    demo_ok = (
+        bool(allow_demo_exec)
+        if allow_demo_exec is not None
+        else demo_exec_allowed()
+    )
 
     def _ws_key(payload: dict[str, Any]) -> str:
         run_id = payload.get("run_id") or payload.get("workspace_id") or "default"
@@ -149,6 +161,19 @@ def build_execution_tool_stack(
         return registered
 
     def _code_exec(payload: dict[str, Any]) -> dict[str, Any]:
+        gen = generated_code_execution_status(supervisor.capabilities)
+        explicit_demo = bool(payload.get("demo") or payload.get("demo_limited"))
+        if gen["status"] != "available" and not (demo_ok or explicit_demo):
+            return {
+                "ok": False,
+                "status": "unavailable",
+                "error": gen.get("detail")
+                or "generated-code execution unavailable without proven OS backend",
+                "untrusted": True,
+                "demo_limited": True,
+                "guarantees": isolation_guarantees(limits=supervisor.limits),
+                "generated_code": gen,
+            }
         source = payload.get("source") or payload.get("code")
         if not isinstance(source, str) or not source.strip():
             # Allow query/goal fallback for intent-driven tool loop.
@@ -159,7 +184,8 @@ def build_execution_tool_stack(
             str(k): (v.encode("utf-8") if isinstance(v, str) else bytes(v))
             for k, v in files.items()
         }
-        # Prefer confined run workspace when profile/run present.
+        demo_marker = gen["status"] != "available"
+        # Prefer path-scoped run workspace when profile/run present.
         if payload.get("run_id") or payload.get("profile_id") or payload.get("workspace_id"):
             try:
                 ws = _workspace(payload)
@@ -173,21 +199,31 @@ def build_execution_tool_stack(
                 assets = _register_assets(payload, changed, ws=ws)
                 result["assets"] = assets
                 result["environment_id"] = str(env_id) if env_id else None
+                if demo_marker:
+                    result["demo_limited"] = True
+                    result["status"] = "demo_limited"
+                    result["generated_code"] = gen
                 return result
             except (WorkspaceExecError, PermissionError) as exc:
                 return {
                     "ok": False,
                     "error": str(exc),
                     "untrusted": True,
+                    "demo_limited": demo_marker,
                     "guarantees": isolation_guarantees(limits=supervisor.limits),
                 }
-        # Ephemeral fallback (demos / phase-4 tests).
-        return supervisor.run_code(
+        # Ephemeral fallback (explicit demos / phase-4 tests).
+        result = supervisor.run_code(
             source,
             environment_id=UUID(env_id) if env_id else None,
             workdir_files=workdir_files or None,
             network_enabled=bool(payload.get("network_enabled", False)),
         )
+        if demo_marker:
+            result["demo_limited"] = True
+            result["status"] = "demo_limited"
+            result["generated_code"] = gen
+        return result
 
     def _workspace_write(payload: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -359,10 +395,11 @@ def build_execution_tool_stack(
         (
             ToolDefinition(
                 name="code.exec",
-                version="0.4.1",
+                version="0.4.2",
                 description=(
-                    "Execute Python in a confined run workspace (network off by default). "
-                    "Returns stdout/stderr/status/files; registers produced assets."
+                    "Execute Python when a proven OS isolation backend is available. "
+                    "Without microVM, status is unavailable unless an explicit demo "
+                    "path is enabled (demo_limited). Returns stdout/stderr/status/files."
                 ),
                 input_schema={
                     "type": "object",
@@ -388,7 +425,7 @@ def build_execution_tool_stack(
             ToolDefinition(
                 name="workspace.write",
                 version="0.4.1",
-                description="Write a file inside the confined run workspace.",
+                description="Write a file inside the path-scoped run workspace.",
                 input_schema={
                     "type": "object",
                     "required": ["path", "content"],
@@ -409,7 +446,7 @@ def build_execution_tool_stack(
             ToolDefinition(
                 name="workspace.read",
                 version="0.4.1",
-                description="Read a file from the confined run workspace (path traversal refused).",
+                description="Read a file from the path-scoped run workspace (path traversal refused).",
                 input_schema={
                     "type": "object",
                     "required": ["path"],
@@ -450,7 +487,7 @@ def build_execution_tool_stack(
             ToolDefinition(
                 name="workspace.list",
                 version="0.4.1",
-                description="List files in the confined run workspace.",
+                description="List files in the path-scoped run workspace.",
                 effect_class=EffectClass.READ,
                 idempotent=True,
             ),
@@ -594,4 +631,5 @@ def build_execution_tool_stack(
         workspaces=workspaces,
         workspace_root=root,
         asset_registrar=asset_registrar,
+        allow_demo_exec=demo_ok,
     )
