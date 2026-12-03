@@ -66,6 +66,7 @@ class EmbeddingService:
         *,
         default_provider: str | None = None,
         vector_store: VectorStoreStub | None = None,
+        call_port: Any | None = None,
     ) -> None:
         self.gateway = gateway or ProviderGateway()
         self.default_provider = (
@@ -74,6 +75,7 @@ class EmbeddingService:
             or self._prefer_provider()
         )
         self.vectors = vector_store or VectorStoreStub()
+        self.call_port = call_port
         self._docs: dict[str, dict[str, Any]] = {}
 
     def _prefer_provider(self) -> str:
@@ -91,8 +93,10 @@ class EmbeddingService:
         *,
         provider: str | None = None,
         model: str | None = None,
+        run_id: UUID | None = None,
     ) -> EmbeddingResult:
         from double_miroir.app.cache.local import EMBED_CACHE, content_key
+        import time
 
         name = (provider or self.default_provider or "local").strip()
         cache_k = content_key(name, model or "", text, version="embed-v1")
@@ -100,38 +104,65 @@ class EmbeddingService:
         if isinstance(cached, EmbeddingResult):
             return cached
 
-        if name in {"local", "mock", "hash"}:
-            emb = local_hash_embedding(text)
-            result = EmbeddingResult(
-                id=str(uuid4()),
-                provider="local",
-                model=model or "hash-64",
-                embedding=emb,
-                dims=len(emb),
-                stub=True,
-            )
+        t0 = time.perf_counter()
+        err = ""
+        ok = True
+        result: EmbeddingResult | None = None
+        try:
+            if name in {"local", "mock", "hash"}:
+                emb = local_hash_embedding(text)
+                result = EmbeddingResult(
+                    id=str(uuid4()),
+                    provider="local",
+                    model=model or "hash-64",
+                    embedding=emb,
+                    dims=len(emb),
+                    stub=True,
+                )
+            elif name == "gemini":
+                result = self._embed_gemini(text, model=model)
+            elif name in {
+                "openai",
+                "openai-compatible",
+                "ollama",
+                "azure-openai",
+                "mistral",
+                "groq",
+            }:
+                result = self._embed_openai_compat(text, provider=name, model=model)
+            else:
+                # Unknown → local fallback (explicit, not silent about provider).
+                emb = local_hash_embedding(text)
+                result = EmbeddingResult(
+                    id=str(uuid4()),
+                    provider="local",
+                    model=f"fallback-after-{name}",
+                    embedding=emb,
+                    dims=len(emb),
+                    stub=True,
+                )
             EMBED_CACHE.set(cache_k, result)
             return result
-        if name == "gemini":
-            result = self._embed_gemini(text, model=model)
-            EMBED_CACHE.set(cache_k, result)
-            return result
-        if name in {"openai", "openai-compatible", "ollama", "azure-openai", "mistral", "groq"}:
-            result = self._embed_openai_compat(text, provider=name, model=model)
-            EMBED_CACHE.set(cache_k, result)
-            return result
-        # Unknown → local fallback (explicit, not silent about provider).
-        emb = local_hash_embedding(text)
-        result = EmbeddingResult(
-            id=str(uuid4()),
-            provider="local",
-            model=f"fallback-after-{name}",
-            embedding=emb,
-            dims=len(emb),
-            stub=True,
-        )
-        EMBED_CACHE.set(cache_k, result)
-        return result
+        except Exception as exc:  # noqa: BLE001
+            ok = False
+            err = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            if self.call_port is not None and (result is not None or not ok):
+                latency = (time.perf_counter() - t0) * 1000.0
+                try:
+                    self.call_port.record_embedding(
+                        provider=(result.provider if result else name),
+                        model=(result.model if result else (model or "")),
+                        ok=ok,
+                        error=err,
+                        latency_ms=latency,
+                        dims=(result.dims if result else None),
+                        run_id=run_id,
+                        stub=bool(result.stub) if result else True,
+                    )
+                except Exception:
+                    pass
 
     def upsert_memory_vector(
         self,
