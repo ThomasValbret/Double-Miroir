@@ -189,6 +189,87 @@ def extract_memories(
 
 
 _SENTENCE_END = re.compile(r"[.!?…\n]")
+_TOKEN_RE = re.compile(r"[A-Za-zÀ-ÿ0-9_]+")
+_EXAMPLE_MARKERS = re.compile(
+    r"\b(par\s+exemple|exemple|example|hypoth[eè]se|suppose|imaginons)\b",
+    re.IGNORECASE,
+)
+_REPORTED_MARKERS = re.compile(
+    r"\b((?:\w+\s+)?dit\s+que|selon|d['’]après|reported|apparemment)\b",
+    re.IGNORECASE,
+)
+_LIGHT_STOP = frozenset(
+    {
+        "le",
+        "la",
+        "les",
+        "un",
+        "une",
+        "des",
+        "du",
+        "de",
+        "et",
+        "ou",
+        "à",
+        "au",
+        "aux",
+        "en",
+        "est",
+        "sont",
+        "pour",
+        "avec",
+        "dans",
+        "sur",
+        "par",
+        "que",
+        "qui",
+        "ce",
+        "se",
+        "ne",
+        "pas",
+        "mon",
+        "ma",
+        "mes",
+        "ton",
+        "ta",
+        "tes",
+        "son",
+        "sa",
+        "ses",
+        "je",
+        "tu",
+        "il",
+        "elle",
+        "nous",
+        "vous",
+        "ils",
+        "elles",
+        "me",
+        "te",
+        "lui",
+        "y",
+        "d",
+        "l",
+        "n",
+        "m",
+        "t",
+        "s",
+        "c",
+        "qu",
+        "ai",
+        "as",
+        "a",
+        "avons",
+        "avez",
+        "ont",
+        "suis",
+        "es",
+        "sommes",
+        "êtes",
+        "être",
+        "etre",
+    }
+)
 
 
 def _is_full_utterance(citation: str, user_text: str) -> bool:
@@ -200,7 +281,7 @@ def _is_full_utterance(citation: str, user_text: str) -> bool:
     if cite not in text:
         return False
     # Reject single common tokens / isolated values (e.g. « bleu »).
-    tokens = re.findall(r"[A-Za-zÀ-ÿ0-9_]+", cite)
+    tokens = _TOKEN_RE.findall(cite)
     if len(tokens) < 2 and len(cite) < 12:
         return False
     # Prefer clause-like: either multi-word or contains a separator / verb cue.
@@ -236,13 +317,98 @@ def _observation_claim(claim: str) -> bool:
     }
 
 
+def _significant_tokens(text: str, *, min_len: int = 2) -> list[str]:
+    out: list[str] = []
+    for tok in _TOKEN_RE.findall((text or "").lower()):
+        if len(tok) < min_len:
+            continue
+        if tok in _LIGHT_STOP:
+            continue
+        out.append(tok)
+    return out
+
+
+def _citation_supports_claim(
+    *,
+    citation: str,
+    value: str,
+    attribute: str = "",
+) -> str | None:
+    """Return a rejection reason when the citation does not support the claim.
+
+    Exact full-utterance presence is not enough: the value (and useful attribute
+    cues when needed) must be grounded in the quoted words.
+    """
+    cite = (citation or "").strip()
+    if not cite:
+        return "missing_citation"
+    val = (value or "").strip()
+    if not val:
+        return "missing_value"
+
+    cite_l = cite.lower()
+    val_l = val.lower()
+    if val_l and val_l in cite_l:
+        return None
+
+    val_toks = _significant_tokens(val_l, min_len=2)
+    if not val_toks:
+        return "unsupported_value" if val_l not in cite_l else None
+
+    cite_toks = set(_TOKEN_RE.findall(cite_l))
+    hits = [t for t in val_toks if t in cite_toks or t in cite_l]
+    if not hits:
+        return "unsupported_value"
+    # Multi-token values need majority support (e.g. « bleu foncé »).
+    if len(val_toks) >= 2 and len(hits) < max(1, (len(val_toks) + 1) // 2):
+        return "unsupported_value"
+
+    # Soft attribute gate when value is a single short token that could be
+    # coincidental: require an attribute cue or preference framing.
+    attr_toks = _significant_tokens(attribute or "", min_len=3)
+    if len(val_toks) == 1 and len(val_toks[0]) <= 5 and attr_toks:
+        if not any(a in cite_toks or a in cite_l for a in attr_toks):
+            framing = (
+                "préfèr",
+                "prefer",
+                "aime",
+                "choix",
+                "thème",
+                "theme",
+                "couleur",
+                "indentation",
+                "langue",
+            )
+            if not any(f in cite_l for f in framing):
+                return "semantic_mismatch"
+    return None
+
+
+def _offsets_match(
+    citation: str,
+    user_text: str,
+    start: int | None,
+    end: int | None,
+) -> bool:
+    """Offsets must slice the exact citation; presence elsewhere is not enough."""
+    if start is None or end is None:
+        return True
+    if start < 0 or end < 0 or start >= end or end > len(user_text or ""):
+        return False
+    return (user_text or "")[start:end] == citation
+
+
 def build_proposal(
     item: MemoryExtractItem,
     *,
     user_message: str,
     user_message_id: UUID | None,
 ) -> MemoryProposal:
-    """Build a proposal; ``accepted`` only when citation backs a durable claim."""
+    """Build a proposal; ``accepted`` only when citation backs a durable claim.
+
+    Model confidence never grants write permission — semantic support, offsets,
+    and claim type do.
+    """
     if item.entite and item.attribut:
         subject = stable_subject_key(
             entity=item.entite,
@@ -258,7 +424,8 @@ def build_proposal(
     citation = (item.citation or "").strip()
     mid = item.user_message_id or (str(user_message_id) if user_message_id else "")
     start, end = item.start, item.end
-    if start is None or end is None:
+    provided_offsets = start is not None and end is not None
+    if not provided_offsets:
         start, end = _locate_offsets(citation, user_message)
 
     ambiguous = bool(item.ambigu)
@@ -272,20 +439,49 @@ def build_proposal(
         elif not _is_full_utterance(citation, user_message):
             accepted = False
             # Explicitly reject the old isolated-value fallback.
-            if citation in user_message and len(re.findall(r"\w+", citation)) <= 1:
+            if citation in user_message and len(_TOKEN_RE.findall(citation)) <= 1:
                 reason = "isolated_value"
             else:
                 reason = "incomplete_utterance"
-        elif start is not None and end is not None:
-            sliced = user_message[start:end]
-            if sliced != citation and citation not in user_message:
+        elif provided_offsets and not _offsets_match(
+            citation, user_message, start, end
+        ):
+            # Citation may exist elsewhere in the message — still reject bad spans.
+            accepted = False
+            reason = "offset_mismatch"
+        else:
+            mismatch = _citation_supports_claim(
+                citation=citation,
+                value=valeur,
+                attribute=item.attribut or "",
+            )
+            if mismatch:
                 accepted = False
-                reason = "offset_mismatch"
+                reason = mismatch
 
     if _observation_claim(item.claim):
         accepted = False
         reason = reason or f"observation:{item.claim}"
         ambiguous = True
+    elif citation and _EXAMPLE_MARKERS.search(citation):
+        accepted = False
+        reason = reason or "observation:exemple"
+        ambiguous = True
+    elif citation and _REPORTED_MARKERS.search(citation):
+        # Reported speech without an explicit user adoption stays non-active.
+        claim_l = (item.claim or "").strip().lower()
+        if claim_l not in {"assertion", "correction", "négation", "negation", ""}:
+            accepted = False
+            reason = reason or "observation:rapporté"
+            ambiguous = True
+        elif claim_l in {"", "assertion"} and _REPORTED_MARKERS.search(citation):
+            accepted = False
+            reason = reason or "observation:rapporté"
+            ambiguous = True
+
+    # Confiance modèle ≠ permission d'écriture.
+    if item.confiance == "haute" and not accepted:
+        reason = reason or "confidence_insufficient"
 
     if ambiguous and not reason:
         reason = "ambiguous"

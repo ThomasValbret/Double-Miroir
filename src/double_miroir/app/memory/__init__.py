@@ -11,6 +11,7 @@ from double_miroir.app.memory.service import (
     MemoryWriteResult,
     subject_aliases,
     subject_identity_key,
+    useful_search_terms,
 )
 
 __all__ = [
@@ -22,4 +23,5 @@ __all__ = [
     "filter_memories_for_policy",
     "subject_aliases",
     "subject_identity_key",
+    "useful_search_terms",
 ]
