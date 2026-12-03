@@ -35,7 +35,9 @@ from double_miroir.app.conversation.compaction import (
 )
 from double_miroir.app.generation import (
     CompletionOutcome,
+    InvalidCeilingError,
     outcome_from_finish,
+    parse_ceiling_value,
     resolve_generation_budget,
     terminal_state_for_outcome,
 )
@@ -785,12 +787,22 @@ class ConversationService:
             "context_tokens": pack.capabilities.context_tokens,
         }
         # Lock inference knobs for the lifetime of this run.
-        # Lot 1: Auto/32768+ ceiling — no more 4096 or context_tokens//4.
+        # Lot 1/3: Auto/32768+ — model max applies; invalid ceilings error.
         ctx_tokens = int(pack.capabilities.context_tokens or 8192)
         profile_ceiling = getattr(profile, "generation_ceiling", None) or getattr(
             self.inference, "generation_ceiling", "auto"
         )
         thread_ceiling = getattr(conv, "generation_ceiling", None) or ""
+        # Validate ceilings (invalid → exploitable error, never silent Auto).
+        try:
+            if max_output_tokens is not None and str(max_output_tokens).strip() != "":
+                parse_ceiling_value(max_output_tokens, allow_empty_as_auto=True)
+            if thread_ceiling and str(thread_ceiling).strip():
+                parse_ceiling_value(thread_ceiling, allow_empty_as_auto=True, allow_inherit=True)
+            if profile_ceiling and str(profile_ceiling).strip():
+                parse_ceiling_value(profile_ceiling, allow_empty_as_auto=True)
+        except InvalidCeilingError as exc:
+            raise DomainError(str(exc)) from exc
         # Rough input estimate from history + current (refined at contextualize).
         rough_input = max(1, (len(content) + sum(len(m.content) for m in history[-6:])) // 4)
         provider_max_out = getattr(pack.capabilities, "max_output_tokens", None)
@@ -802,6 +814,7 @@ class ConversationService:
             thread_ceiling=thread_ceiling or None,
             turn_ceiling=max_output_tokens,
             provider_max_output=provider_max_out,
+            strict_ceilings=True,
         )
         working["generation_budget"] = gen_budget.as_dict()
         working["locked_inference"] = {
@@ -821,6 +834,10 @@ class ConversationService:
             "reserve": gen_budget.reserve,
             "ceiling_source": gen_budget.ceiling_source,
             "ceiling_raw": gen_budget.ceiling_raw,
+            "ceiling_requested": gen_budget.requested_output,
+            "adjustment_reason": gen_budget.adjustment_reason,
+            "provider_max_output": gen_budget.provider_max_output,
+            "fits": gen_budget.fits,
             "effort": effort_norm,
             "effort_resolved": resolved_effort.resolved,
             "effort_wire": dict(resolved_effort.wire),
@@ -991,6 +1008,11 @@ class ConversationService:
             yield from self._contextualize(run_id, package)
 
         run = self.orchestrator.get(run_id)
+        if run.state in TERMINAL_STATES:
+            # e.g. REFUSED at contextualize (window overflow) — no provider call.
+            self._finalize_assistant_message(run_id)
+            return
+
         if run.state is RunState.CONTEXTUALIZE and RunState.PLAN in allowed_transitions(run.state):
             self.orchestrator.advance(run_id, RunState.PLAN, reason="context_ready")
             yield self._latest_transition_event(run_id, RunState.PLAN)
@@ -1325,6 +1347,8 @@ class ConversationService:
             artifact_ids=artifact_ids,
             artifact_pins=canvas_pins,
             attachment_refs=attachment_refs,
+            # Project/profile come once from PromptCompiler layers — avoid DIRECTIVE×2.
+            include_identity_instructions=False,
         )
         if canvas_pins:
             working["canvas_pins"] = canvas_pins
@@ -1347,7 +1371,7 @@ class ConversationService:
         }
 
         package_layers: list[dict[str, str]] = [
-            {"role": "system", "layer": "system", "content": system}
+            {"role": "system", "layer": "system", "content": system, "version": "system:skeleton"}
         ]
         for layer in package.layers:
             if layer.layer.value in {"platform", "provider", "contract", "project", "profile"}:
@@ -1356,6 +1380,7 @@ class ConversationService:
                         "role": "system",
                         "layer": layer.layer.value,
                         "content": layer.content,
+                        "version": layer.version,
                     }
                 )
 
@@ -1376,40 +1401,45 @@ class ConversationService:
             provider_messages
         )
 
-        # Refine generation budget with assembled input size (window/input/output/reserve).
-        input_est = max(
-            1,
-            sum(len(str(m.get("content") or "")) for m in provider_messages) // 4,
-        )
+        # Refine generation budget from the *real* serialized body (truth source).
+        body_chars = sum(len(str(m.get("content") or "")) for m in provider_messages)
+        input_est = max(1, body_chars // 4)
+        working["provider_body_chars"] = body_chars
+        working["provider_body_tokens_est"] = input_est
         pack_max = None
         try:
-            active = working.get("active_pack") or {}
-            # Prefer locked provider pack capabilities when available.
             pack_max = getattr(
                 self._provider_for_run(run_id).pack.capabilities,
                 "max_output_tokens",
                 None,
             )
-            del active
         except Exception:
-            pack_max = None
+            pack_max = locked.get("provider_max_output")
         src = str(locked.get("ceiling_source") or "auto")
         raw = locked.get("ceiling_raw")
+        # Preserve the locked source: pass raw only on the winning layer.
         gen_budget = resolve_generation_budget(
             context_tokens=pack_ctx,
             input_tokens=input_est,
             effort=str(locked.get("effort") or working.get("effort") or "auto"),
             profile_ceiling=raw if src == "profile" else None,
             thread_ceiling=raw if src == "thread" else None,
-            turn_ceiling=raw if src == "turn" else None,
+            turn_ceiling=raw if src == "turn" else ("auto" if src == "auto" else None),
             reserve=int(locked.get("reserve") or 256),
             provider_max_output=pack_max,
+            strict_ceilings=True,
         )
         locked["input_tokens"] = gen_budget.input_tokens
         locked["output_tokens"] = gen_budget.output_tokens
         locked["main_max_tokens"] = gen_budget.output_tokens
         locked["window"] = gen_budget.window
         locked["reserve"] = gen_budget.reserve
+        locked["fits"] = gen_budget.fits
+        locked["adjustment_reason"] = gen_budget.adjustment_reason
+        locked["ceiling_requested"] = gen_budget.requested_output
+        locked["provider_max_output"] = gen_budget.provider_max_output
+        locked["ceiling_source"] = gen_budget.ceiling_source
+        locked["ceiling_raw"] = gen_budget.ceiling_raw
         working["generation_budget"] = gen_budget.as_dict()
         working["locked_inference"] = locked
 
@@ -1423,7 +1453,11 @@ class ConversationService:
             transcript_snapshot=snap,
             provider_request_hash=str(working["provider_request_hash"]),
         )
+        manifest["call_index"] = 0
+        manifest["body_chars"] = body_chars
+        manifest["body_tokens_est"] = input_est
         working["context_manifest"] = manifest
+        working.setdefault("context_manifests", []).append(dict(manifest))
 
         event = self.orchestrator.journal.append(
             run_id,
@@ -1438,6 +1472,9 @@ class ConversationService:
                     "blocks": len(manifest.get("blocks") or []),
                     "memory_ids": manifest.get("memory_ids"),
                     "generation": manifest.get("generation"),
+                    "call_index": 0,
+                    "body_chars": body_chars,
+                    "fits": gen_budget.fits,
                 },
                 "memory_hits": len(memory_rows),
                 "tools": intent.tool_names(),
@@ -1448,6 +1485,142 @@ class ConversationService:
             },
         )
         yield event
+
+        if not gen_budget.fits:
+            # Refuse without provider call — window cannot hold input + reserve + min out.
+            working["completion_outcome"] = CompletionOutcome.REFUSE.value
+            working["finish_reason"] = "context_overflow"
+            working["refuse_reason"] = (
+                f"input_tokens={input_est} + reserve={gen_budget.reserve} "
+                f"exceeds window={gen_budget.window} (body_chars={body_chars})"
+            )
+            self.orchestrator.journal.append(
+                run_id,
+                "run.refused",
+                state=RunState.CONTEXTUALIZE,
+                payload={
+                    "reason": "input_exceeds_window",
+                    "window": gen_budget.window,
+                    "input_tokens": input_est,
+                    "reserve": gen_budget.reserve,
+                    "body_chars": body_chars,
+                    "provider_called": False,
+                },
+            )
+            self.orchestrator.advance(
+                run_id, RunState.REFUSED, reason="input_exceeds_window"
+            )
+            yield self._latest_transition_event(run_id, RunState.REFUSED)
+            self._finalize_assistant_message(run_id)
+
+    def _rebudget_after_body_change(self, run_id: UUID, *, call_index: int):
+        """Recompute budget + per-call manifest from the real provider body."""
+        working = self.orchestrator.working_memory(run_id)
+        messages = list(working.get("provider_messages") or [])
+        body_chars = sum(len(str(m.get("content") or "")) for m in messages)
+        input_est = max(1, body_chars // 4)
+        locked = dict(working.get("locked_inference") or {})
+        pack_ctx = int(
+            locked.get("window")
+            or locked.get("context_tokens")
+            or (working.get("active_pack") or {}).get("context_tokens")
+            or 8192
+        )
+        pack_max = locked.get("provider_max_output")
+        try:
+            pack_max = getattr(
+                self._provider_for_run(run_id).pack.capabilities,
+                "max_output_tokens",
+                pack_max,
+            )
+        except Exception:
+            pass
+        src = str(locked.get("ceiling_source") or "auto")
+        raw = locked.get("ceiling_raw")
+        gen_budget = resolve_generation_budget(
+            context_tokens=pack_ctx,
+            input_tokens=input_est,
+            effort=str(locked.get("effort") or working.get("effort") or "auto"),
+            profile_ceiling=raw if src == "profile" else None,
+            thread_ceiling=raw if src == "thread" else None,
+            turn_ceiling=raw if src == "turn" else ("auto" if src == "auto" else None),
+            reserve=int(locked.get("reserve") or 256),
+            provider_max_output=pack_max if pack_max is not None else None,
+            strict_ceilings=True,
+        )
+        locked["input_tokens"] = gen_budget.input_tokens
+        locked["output_tokens"] = gen_budget.output_tokens
+        locked["main_max_tokens"] = gen_budget.output_tokens
+        locked["window"] = gen_budget.window
+        locked["fits"] = gen_budget.fits
+        locked["adjustment_reason"] = gen_budget.adjustment_reason
+        locked["provider_max_output"] = gen_budget.provider_max_output
+        working["locked_inference"] = locked
+        working["generation_budget"] = gen_budget.as_dict()
+        working["provider_body_chars"] = body_chars
+        working["provider_body_tokens_est"] = input_est
+        working["provider_request_hash"] = ContextBuilder.hash_provider_messages(messages)
+        prev = dict(working.get("context_manifest") or {})
+        manifest = {
+            **prev,
+            "generation": gen_budget.as_dict(),
+            "provider_request_hash": working["provider_request_hash"],
+            "call_index": call_index,
+            "body_chars": body_chars,
+            "body_tokens_est": input_est,
+            "after_tools": True,
+        }
+        working["context_manifest"] = manifest
+        working.setdefault("context_manifests", []).append(dict(manifest))
+        self.orchestrator.journal.append(
+            run_id,
+            "run.context_rebudget",
+            state=self.orchestrator.get(run_id).state,
+            payload={
+                "call_index": call_index,
+                "body_chars": body_chars,
+                "fits": gen_budget.fits,
+                "generation": gen_budget.as_dict(),
+                "provider_request_hash": working["provider_request_hash"],
+            },
+        )
+        return gen_budget
+
+    def set_profile_ceiling(self, actor: UUID, ceiling: str | int) -> Profile:
+        """Persist profile default generation ceiling (Auto or positive int)."""
+        raw, _ = parse_ceiling_value(ceiling, allow_empty_as_auto=True)
+        value = "auto" if raw == "auto" else str(int(raw))
+        profile = self.workspace.get_profile(actor)
+        profile.generation_ceiling = value
+        self.workspace._profiles[profile.id] = profile
+        if self.chat_store is not None and hasattr(self.chat_store, "upsert_profile"):
+            self.chat_store.upsert_profile(profile)
+        return profile
+
+    def set_thread_ceiling(
+        self, conversation_id: UUID, actor: UUID, ceiling: str | int | None
+    ) -> Conversation:
+        """Persist thread ceiling: empty/inherit, Auto, or positive int."""
+        if ceiling is None or (isinstance(ceiling, str) and not str(ceiling).strip()):
+            value = ""
+        elif isinstance(ceiling, str) and ceiling.strip().lower() in {
+            "inherit",
+            "hériter",
+            "heriter",
+            "parent",
+        }:
+            value = ""
+        else:
+            raw, auto = parse_ceiling_value(
+                ceiling, allow_empty_as_auto=True, allow_inherit=True
+            )
+            value = "" if raw == "" else ("auto" if auto else str(int(raw)))
+        conv = self.workspace.get_conversation(conversation_id, actor=actor)
+        conv.generation_ceiling = value
+        self.workspace._conversations[conv.id] = conv
+        if self.chat_store is not None and hasattr(self.chat_store, "upsert_conversation"):
+            self.chat_store.upsert_conversation(conv)
+        return conv
 
     def _assemble_provider_messages(
         self,
@@ -1891,6 +2064,31 @@ class ConversationService:
                     "calls": [o["call_id"] for o in observations],
                     "tools": [o["tool"] for o in observations],
                 }
+            )
+            # Per-call rebudget + manifest on the real body after tools.
+            rebudget = self._rebudget_after_body_change(
+                run_id, call_index=tool_round + 1
+            )
+            if rebudget is not None and not rebudget.fits:
+                working["finish_reason"] = "context_overflow"
+                working["completion_outcome"] = CompletionOutcome.REFUSE.value
+                working["refuse_reason"] = "input_exceeds_window_after_tools"
+                self.orchestrator.journal.append(
+                    run_id,
+                    "run.refused",
+                    state=RunState.SYNTHESIZE,
+                    payload={
+                        "reason": "input_exceeds_window_after_tools",
+                        "call_index": tool_round + 1,
+                        "provider_called": False,
+                        "generation": rebudget.as_dict(),
+                    },
+                )
+                break
+            main_max_tokens = int(
+                (working.get("locked_inference") or {}).get(
+                    "main_max_tokens", main_max_tokens
+                )
             )
 
         self._stream_buffers[run_id] = "".join(parts)

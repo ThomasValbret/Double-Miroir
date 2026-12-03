@@ -88,6 +88,10 @@ class MockAlphaProvider:
 
     def __init__(self, pack: CompatibilityPack | None = None) -> None:
         self._pack = pack or PACK
+        # Contre-audit: last stream/complete knobs actually received.
+        self.last_max_tokens: int | None = None
+        self.last_messages: list[dict[str, str]] = []
+        self.stream_call_count: int = 0
 
     @property
     def pack(self) -> CompatibilityPack:
@@ -162,7 +166,10 @@ class MockAlphaProvider:
         tool_choice: str | dict[str, Any] | None = None,
         options: dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]:
-        del temperature, max_tokens, tools, tool_choice, options
+        del temperature, tools, tool_choice, options
+        self.last_max_tokens = int(max_tokens) if max_tokens is not None else None
+        self.last_messages = list(messages)
+        self.stream_call_count += 1
         text = self._reply(messages)
         tokens = text.split(" ")
         for i, tok in enumerate(tokens):

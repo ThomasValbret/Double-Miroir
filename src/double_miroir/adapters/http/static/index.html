@@ -130,6 +130,25 @@
                     <option value="rapide">Rapide</option>
                     <option value="approfondi">Approfondi</option>
                   </select>
+                  <select id="chat-ceiling" title="Plafond sortie (tour)">
+                    <option value="">Hériter</option>
+                    <option value="auto">Auto</option>
+                    <option value="4096">4 096</option>
+                    <option value="8192">8 192</option>
+                    <option value="16384">16 384</option>
+                    <option value="32768">32 768</option>
+                    <option value="65536">65 536</option>
+                    <option value="custom">Autre…</option>
+                  </select>
+                  <input
+                    id="chat-ceiling-custom"
+                    type="number"
+                    min="1"
+                    step="1"
+                    placeholder="tokens"
+                    title="Plafond explicite"
+                    hidden
+                  />
                   <button type="submit">Envoyer</button>
                 </div>
               </form>
@@ -278,6 +297,48 @@
             <h2>Prompts profil</h2>
             <textarea name="profile_instructions" rows="6"></textarea>
             <button type="submit">Enregistrer</button>
+          </form>
+
+          <form id="ceiling-form" class="stack">
+            <h2>Plafond de sortie</h2>
+            <p class="hint">
+              Défaut profil : <code>Auto</code> (jusqu’à 32 768+, borné par le modèle)
+              ou un entier explicite. Un fil peut hériter, forcer Auto, ou fixer un nombre.
+              Le tour (composeur) surcharge encore.
+            </p>
+            <label>Profil
+              <select name="profile_ceiling" id="profile-ceiling">
+                <option value="auto">Auto</option>
+                <option value="4096">4 096</option>
+                <option value="8192">8 192</option>
+                <option value="16384">16 384</option>
+                <option value="32768">32 768</option>
+                <option value="65536">65 536</option>
+                <option value="custom">Autre…</option>
+              </select>
+            </label>
+            <label id="profile-ceiling-custom-wrap" hidden>
+              Valeur profil
+              <input name="profile_ceiling_custom" id="profile-ceiling-custom" type="number" min="1" step="1" />
+            </label>
+            <label>Fil courant
+              <select name="thread_ceiling" id="thread-ceiling">
+                <option value="">Hériter du profil</option>
+                <option value="auto">Auto (ce fil)</option>
+                <option value="4096">4 096</option>
+                <option value="8192">8 192</option>
+                <option value="16384">16 384</option>
+                <option value="32768">32 768</option>
+                <option value="65536">65 536</option>
+                <option value="custom">Autre…</option>
+              </select>
+            </label>
+            <label id="thread-ceiling-custom-wrap" hidden>
+              Valeur fil
+              <input name="thread_ceiling_custom" id="thread-ceiling-custom" type="number" min="1" step="1" />
+            </label>
+            <p id="ceiling-status" class="hint"></p>
+            <button type="submit">Enregistrer plafonds</button>
           </form>
         </section>
 

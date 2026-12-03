@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Sequence
+from typing import Any, Sequence
 from uuid import UUID
 
 from double_miroir.app.artifacts.manager import ArtifactManager
@@ -94,44 +94,60 @@ class ContextBuilder:
         instructions_extra: str = "",
         memory_query: str = "",
         attachment_refs: Sequence[dict] = (),
+        include_identity_instructions: bool = True,
     ) -> ContextAssembly:
         """Assemble context. Frontier §3.3 order is applied by ConversationService
         when building provider messages; this method selects/budget-cuts blocks.
+
+        When ``include_identity_instructions`` is False, project/profile text is
+        omitted here (they arrive once via PromptCompiler package layers).
         """
         log: list[str] = []
         blocks: list[ContextBlock] = []
         used: dict[str, int] = {b.value: 0 for b in ContextBucket}
 
-        # 1) Instructions (trusted platform/project/profile — not untrusted)
-        instr_parts = ["PLATFORM POLICY remains authoritative."]
-        if project is not None and project.instructions.strip():
-            instr_parts.append(f"PROJECT ({project.instructions_version}): {project.instructions}")
-        if profile.instructions.strip():
-            instr_parts.append(
-                f"PROFILE ({profile.instructions_version}): {profile.instructions}"
-            )
+        # 1) Instructions (trusted — not untrusted). Identity layers optional.
+        instr_parts: list[str] = []
+        provenance: dict[str, Any] = {
+            "profile_id": str(profile.id),
+            "project_id": str(project.id) if project else None,
+        }
+        versions: list[str] = []
+        if include_identity_instructions:
+            instr_parts.append("PLATFORM POLICY remains authoritative.")
+            if project is not None and project.instructions.strip():
+                instr_parts.append(
+                    f"PROJECT ({project.instructions_version}): {project.instructions}"
+                )
+                versions.append(project.instructions_version)
+            if profile.instructions.strip():
+                instr_parts.append(
+                    f"PROFILE ({profile.instructions_version}): {profile.instructions}"
+                )
+                versions.append(profile.instructions_version)
         if instructions_extra.strip():
             instr_parts.append(instructions_extra.strip())
-        instr_text = "\n".join(instr_parts)
-        blocks.extend(
-            self._fit_bucket(
-                ContextBucket.INSTRUCTIONS,
-                [
-                    ContextBlock(
-                        bucket=ContextBucket.INSTRUCTIONS,
-                        content=instr_text,
-                        token_estimate=estimate_tokens(instr_text),
-                        provenance={
-                            "profile_id": str(profile.id),
-                            "project_id": str(project.id) if project else None,
-                        },
-                        untrusted=False,
-                    )
-                ],
-                used,
-                log,
+        provenance["instruction_versions"] = versions
+        if instr_parts:
+            instr_text = "\n".join(instr_parts)
+            blocks.extend(
+                self._fit_bucket(
+                    ContextBucket.INSTRUCTIONS,
+                    [
+                        ContextBlock(
+                            bucket=ContextBucket.INSTRUCTIONS,
+                            content=instr_text,
+                            token_estimate=estimate_tokens(instr_text),
+                            provenance=provenance,
+                            untrusted=False,
+                        )
+                    ],
+                    used,
+                    log,
+                )
             )
-        )
+        else:
+            log.append("instructions: empty (identity via package)")
 
         # 2) Tool schemas (definitions only)
         if tool_schemas:
@@ -457,21 +473,31 @@ class ContextBuilder:
         """
         messages: list[dict[str, str]] = []
         seen_system: set[str] = set()
+        seen_versions: set[str] = set()
 
-        def _append_system(layer: str, content: str) -> None:
-            # Lot 3: dedupe identical system/instruction blobs (stable cache prefix).
+        def _append_system(layer: str, content: str, *, version: str = "") -> None:
+            # Lot 3: dedupe by origin version id, then by content digest.
+            if version and version in seen_versions:
+                return
             digest = hashlib.sha256(
                 f"{layer}\n{content}".encode("utf-8")
             ).hexdigest()
             if digest in seen_system:
                 return
             seen_system.add(digest)
+            if version:
+                seen_versions.add(version)
             messages.append({"role": "system", "layer": layer, "content": content})
 
         for layer in package_layers or ():
             item = dict(layer)
             if item.get("role") == "system":
-                _append_system(str(item.get("layer") or "package"), str(item.get("content") or ""))
+                ver = str(item.get("version") or "")
+                _append_system(
+                    str(item.get("layer") or "package"),
+                    str(item.get("content") or ""),
+                    version=ver,
+                )
             else:
                 messages.append(item)
 
@@ -479,10 +505,37 @@ class ContextBuilder:
             if block.bucket is ContextBucket.OUTPUT_RESERVE:
                 continue
             if block.bucket is ContextBucket.INSTRUCTIONS:
-                # Skip when package already carries the same trusted instructions.
-                if package_layers and block.content in {
-                    str(x.get("content") or "") for x in package_layers
-                }:
+                # Skip when package already carries the same trusted instructions
+                # (exact content or shared origin version — project/profile).
+                pkg_contents = {
+                    str(x.get("content") or "") for x in (package_layers or ())
+                }
+                if package_layers and block.content in pkg_contents:
+                    continue
+                block_versions = {
+                    str(v)
+                    for v in (block.provenance or {}).get("instruction_versions") or []
+                    if v
+                }
+                if block_versions and block_versions <= seen_versions:
+                    continue
+                # Strip PROJECT/PROFILE lines whose version already arrived via package.
+                if seen_versions and "PROJECT (" in block.content:
+                    kept_lines: list[str] = []
+                    for line in block.content.splitlines():
+                        skip = False
+                        for ver in seen_versions:
+                            if line.startswith(f"PROJECT ({ver})") or line.startswith(
+                                f"PROFILE ({ver})"
+                            ):
+                                skip = True
+                                break
+                        if not skip:
+                            kept_lines.append(line)
+                    content = "\n".join(kept_lines).strip()
+                    if not content:
+                        continue
+                    _append_system("instructions", content)
                     continue
                 _append_system("instructions", block.content)
                 continue
