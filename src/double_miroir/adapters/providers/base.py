@@ -16,11 +16,20 @@ class ProviderCapabilities:
     context_tokens: int = 8192
     # Hard max for completion tokens (Auto *and* explicit ceilings).
     # None → no model-side output cap beyond the context window.
+    # Calibrated from documented / probed model capacity (Partie II §9.4).
     max_output_tokens: int | None = None
     streaming: bool = True
     cache_prefix: bool = False
     cited_search: bool = False
     code_exec: bool = False
+    # Wire contract — unsupported knobs are omitted or refused explicitly.
+    supports_temperature: bool = True
+    supports_stream_options: bool = False
+    supports_reasoning_effort: bool = False
+    supports_thinking: bool = False
+    supports_parallel_tool_calls: bool = True
+    # OpenAI-shaped: max_tokens | max_completion_tokens ; Gemini: maxOutputTokens
+    max_tokens_field: str = "max_tokens"
 
 
 @dataclass(frozen=True)

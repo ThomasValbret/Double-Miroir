@@ -13,7 +13,6 @@ from double_miroir.adapters.providers.base import (
     CompatibilityPack,
     CompletionRequest,
     CompletionResult,
-    ProviderCapabilities,
     StreamChunk,
     ToolCallDelta,
 )
@@ -23,7 +22,8 @@ from double_miroir.adapters.providers.errors import (
     map_http_error,
 )
 from double_miroir.adapters.providers.finish import normalize_finish_reason
-from double_miroir.app.tools.execution_allowlist import CHAT_SUPPORTED_TOOLS
+from double_miroir.adapters.providers.packs import gemini_pack
+from double_miroir.adapters.providers.wire_options import filter_request_options
 
 
 def _openai_multimodal_to_gemini_parts(content: Any) -> list[dict[str, Any]]:
@@ -179,7 +179,7 @@ class GeminiProvider:
         if system:
             body["systemInstruction"] = {"parts": system}
         gen: dict[str, Any] = {}
-        opts = dict(options or {})
+        opts = filter_request_options(self._pack, options)
         temp = temperature
         if temp is None and "temperature_hint" in opts:
             temp = float(opts["temperature_hint"])
@@ -373,27 +373,8 @@ def from_env() -> GeminiProvider | None:
         os.environ.get("GEMINI_BASE_URL")
         or "https://generativelanguage.googleapis.com/v1beta"
     ).strip()
-    pack = CompatibilityPack(
-        provider="gemini",
-        model=model,
-        capabilities=ProviderCapabilities(
-            streaming=True,
-            tools=True,
-            structured_json=True,
-            vision=True,
-            context_tokens=1_000_000,
-        ),
-        prompt_adaptation=(
-            f"PROVIDER ADAPTATION gemini/{model}\n"
-            "- Google Gemini generateContent dialect with functionDeclarations."
-        ),
-        cost_per_1k_tokens_usd=0.0015,
-        quality_score=0.86,
-        risk_score=0.35,
-        data_residency="us",
-        tool_dialect="gemini-tools",
-        supported_tools=CHAT_SUPPORTED_TOOLS,
-        error_rate=0.02,
-        available=True,
+    return GeminiProvider(
+        pack=gemini_pack(model=model),
+        api_key=api_key,
+        base_url=base_url,
     )
-    return GeminiProvider(pack=pack, api_key=api_key, base_url=base_url)
