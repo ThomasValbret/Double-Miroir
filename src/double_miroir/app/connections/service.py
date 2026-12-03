@@ -254,7 +254,7 @@ class ConnectionService:
                 "Gemini",
                 ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
                 "",
-                [(os.environ.get("GEMINI_MODEL") or "gemini-2.0-flash").strip()],
+                [(os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()],
             ),
             (
                 "ollama",
@@ -534,7 +534,7 @@ def _default_model(kind: str) -> str:
         "mistral": "mistral-large-latest",
         "openai-compatible": "gpt-4o-mini",
         "ollama": "llama3.2",
-        "gemini": "gemini-2.0-flash",
+        "gemini": "gemini-3.5-flash-lite",
     }.get(kind, "default")
 
 
