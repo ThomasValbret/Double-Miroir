@@ -661,10 +661,52 @@
     ul.innerHTML = "";
     for (const a of data.attachments || []) {
       const li = document.createElement("li");
-      li.innerHTML = `<strong>${escapeHtml(a.filename)}</strong> · ${escapeHtml(a.format)} · ${a.byte_size} B · ${escapeHtml(a.parse_status)}
-        <div><a href="/attachments/${a.id}/download">télécharger</a></div>`;
+      const mime = a.content_type || "application/octet-stream";
+      const digest = (a.content_hash || "").slice(0, 12);
+      const runId = (a.provenance && a.provenance.run_id) || "";
+      const runLink = runId
+        ? `<a href="#run-${escapeHtml(runId)}" data-run="${escapeHtml(runId)}">run ${escapeHtml(runId.slice(0, 8))}</a>`
+        : "—";
+      li.innerHTML = `<strong>${escapeHtml(a.filename)}</strong>
+        · <span class="hint">${escapeHtml(mime)}</span>
+        · ${a.byte_size} B
+        · digest ${escapeHtml(digest)}
+        · ${runLink}
+        <div class="row">
+          <a href="/attachments/${a.id}/download">télécharger</a>
+          <button type="button" class="ghost" data-preview-att="${a.id}">aperçu</button>
+          <button type="button" class="ghost" data-save-att="${a.id}">sauver au projet</button>
+        </div>
+        <pre class="code-view" hidden data-preview-box="${a.id}"></pre>`;
       ul.appendChild(li);
     }
+    ul.querySelectorAll("[data-preview-att]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-preview-att");
+        const prev = await api(`/attachments/${id}/preview`);
+        const box = ul.querySelector(`[data-preview-box="${id}"]`);
+        if (!box) return;
+        box.hidden = false;
+        box.textContent = prev.preview_kind === "text"
+          ? (prev.content || "")
+          : `(binaire ${prev.mime}, ${prev.byte_size} B, digest ${prev.digest})`;
+      });
+    });
+    ul.querySelectorAll("[data-save-att]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-save-att");
+        if (!state.projectId) {
+          alert("Sélectionnez un projet");
+          return;
+        }
+        await api(`/attachments/${id}/save-to-project`, {
+          method: "POST",
+          json: { project_id: state.projectId },
+        });
+        await refreshProjectSources();
+        await refreshLibrary();
+      });
+    });
     const arts = await api("/artifacts" + (state.projectId ? `?project_id=${state.projectId}` : ""));
     const al = $("#library-artifacts");
     if (al) {
@@ -1267,6 +1309,18 @@
       box.textContent = data.content || "";
       $("#canvas-status").textContent = "Aperçu texte (HTML seulement pour lang=html)";
     }
+  });
+  $("#btn-download-artifact")?.addEventListener("click", async () => {
+    if (!state.activeArtifactId) return;
+    const ver = $("#artifact-version").value;
+    const data = await api(`/artifacts/${state.activeArtifactId}/content?version=${ver}`);
+    const blob = new Blob([data.content || ""], { type: "text/plain;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = ($("#artifact-title").value || "artifact") + `.v${ver}.txt`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    $("#canvas-status").textContent = `Téléchargé v${ver} (${(data.content || "").length} car.)`;
   });
   $("#btn-restore-artifact")?.addEventListener("click", async () => {
     if (!state.activeArtifactId) return;

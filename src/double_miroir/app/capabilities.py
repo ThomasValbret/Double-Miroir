@@ -78,7 +78,22 @@ def capability_catalog() -> list[dict[str, Any]]:
             "id": "canvas.code",
             "label": "Canvas code versionné",
             "status": "qualified",
-            "detail": "Versions + diff injectés au tour suivant après édition.",
+            "detail": "Versions durables + pin persisté pour le tour suivant après édition.",
+        },
+        {
+            "id": "code.exec",
+            "label": "Exécution code confinée",
+            "status": "qualified",
+            "detail": (
+                "code.exec dans le registre chat ; workspace R/W ; host.command "
+                "allowlist ; réseau fermé par défaut ; assets enregistrés."
+            ),
+        },
+        {
+            "id": "assets.durable",
+            "label": "Stockage pièces / artefacts",
+            "status": "qualified",
+            "detail": "Métadonnées PG + volume local pour octets ; aperçu / download / sauver au projet.",
         },
         {
             "id": "ui.markdown",

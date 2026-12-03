@@ -96,8 +96,11 @@ GET  /runs/{id}/events   # SSE
 POST /attachments   # multi-file
 GET  /attachments
 GET  /attachments/{id}/download
+GET  /attachments/{id}/preview
+POST /attachments/{id}/save-to-project
 GET  /attachments/{id}/segments
 POST /attachments/{id}/revoke
+GET  /isolation
 POST /corpus/ingest  POST /corpus/query  GET /corpus/stats
 GET|POST /connectors/local-folder
 POST /connectors/local-folder/{id}/sync|revoke
@@ -148,5 +151,8 @@ GET  /artifacts/{id}/preview
 | Local folder connector (authorized root, read-only default) | Real |
 | Notion / Drive remote read | Real **if** `NOTION_API_KEY` / `GOOGLE_DRIVE_TOKEN` ; else clear « local alone » status |
 | PDF text / image OCR | Real if `pypdf` / tesseract installed; else structural stub with pages/zones |
-| Object/vector durable PG | Partially: SQL ready; runtime still in-memory + optional pgvector |
+| `code.exec` in chat registry | Real: workspace R/W, host.command allowlist, receipts, network off by default |
+| Durable assets (attachments + artifacts) | Real: PG metadata + local volume (`LocalObjectStore`) for bytes |
+| Canvas pins next-turn | Real: persisted (`canvas_pins`) ; version injected after restart |
+| Object/vector durable PG | Partially: SQL + local volume for objects; vectors optional pgvector |
 | Connectors OAuth calendar/mail stubs | Still stubs (prior phases) |

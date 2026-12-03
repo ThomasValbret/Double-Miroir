@@ -13,6 +13,7 @@ class ResourceLimits(BaseModel):
     wall_seconds: float = Field(default=10.0, gt=0, le=600)
     max_output_bytes: int = Field(default=64 * 1024, ge=1024)
     max_processes: int = Field(default=32, ge=1)
+    max_file_bytes: int = Field(default=2 * 1024 * 1024, ge=1024)
     network_enabled: bool = False
 
 

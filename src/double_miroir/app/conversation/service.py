@@ -54,6 +54,7 @@ from double_miroir.app.memory.service import MemoryService
 from double_miroir.app.prompt.compiler import PromptCompiler
 from double_miroir.app.run.orchestrator import RunOrchestrator
 from double_miroir.app.tools.builtin import ReadToolStack, build_read_tool_stack
+from double_miroir.app.tools.execution import ExecutionToolStack, build_execution_tool_stack
 from double_miroir.app.tools.registry import ToolDefinition
 from double_miroir.domain.entities import (
     Budget,
@@ -106,6 +107,8 @@ class ConversationService:
         remote_connectors: Any | None = None,
         project_sources: Any | None = None,
         connectors: Any | None = None,
+        artifacts: Any | None = None,
+        execution: ExecutionToolStack | None = None,
     ) -> None:
         self.chat_store = chat_store
         self.workspace = workspace or WorkspaceStore(chat_store=chat_store)
@@ -126,7 +129,11 @@ class ConversationService:
         self.memory = memory or MemoryService(embeddings=self.embeddings)
         self.tools = tools or build_read_tool_stack()
         # Share one ArtifactManager across tools, context, and the code canvas.
-        self.artifacts = self.tools.artifacts
+        if artifacts is not None:
+            self.artifacts = artifacts
+            self.tools.artifacts = artifacts
+        else:
+            self.artifacts = self.tools.artifacts
         self.context_builder = context_builder or ContextBuilder(
             memory=self.memory,
             artifacts=self.artifacts,
@@ -179,6 +186,8 @@ class ConversationService:
         self.connectors = connectors
         self._commands = chat_store if chat_store is not None else InMemoryCommandStore()
         self._ensure_memory_recall_tool()
+        # Lot 4: merge sandbox/workspace tools onto the same chat registry + receipts.
+        self.execution = execution or self._wire_execution_tools()
         self._packages: dict[UUID, PromptPackage] = {}
         self._stream_buffers: dict[UUID, str] = {}
         self._token_stream_done: set[UUID] = set()
@@ -189,6 +198,7 @@ class ConversationService:
         self._advance_locks: dict[UUID, threading.Lock] = {}
         self._executor_id = f"exec-{uuid4().hex[:10]}"
         # After a canvas edit, the next turn injects the chosen version + diff.
+        # Kept as a process mirror; durable pins live on ArtifactManager.store.
         self._canvas_pending: dict[UUID, list[dict[str, Any]]] = {}
         # message_id → attachment_ids staged for the next assemble
         self._pending_attachments: dict[UUID, list[UUID]] = {}
@@ -198,6 +208,21 @@ class ConversationService:
         self._compaction_by_conv: dict[UUID, str] = {}
         self._usage_ledger: list[dict[str, Any]] = []
 
+    def _wire_execution_tools(self) -> ExecutionToolStack:
+        """Register code.exec / workspace.* / host.command on the chat tool stack."""
+
+        def _register_asset(**kwargs: Any) -> Any:
+            return self.attachments.upload(**kwargs)
+
+        stack = build_execution_tool_stack(
+            registry=self.tools.registry,
+            ledger=self.tools.ledger,
+            asset_registrar=_register_asset,
+        )
+        # Share invoker/policy so receipts cover chat + exec tools.
+        self.tools.policy = stack.policy
+        self.tools.invoker = stack.invoker
+        return stack
 
     def _ensure_memory_recall_tool(self) -> None:
         """Expose memory.recall on the shared typed registry (phase-5 backed)."""
@@ -353,14 +378,27 @@ class ConversationService:
             "message_id": str(message_id) if message_id else None,
             "title": art.title,
             "kind": art.kind.value,
+            "profile_id": str(actor),
         }
+        # Durable pin (survives restart when ArtifactStore is PG-backed).
+        if hasattr(self.artifacts, "queue_canvas_pin"):
+            self.artifacts.queue_canvas_pin(conv_id, pin)
         self._canvas_pending.setdefault(conv_id, []).append(pin)
         return pin
 
     def pending_canvas_pins(self, conversation_id: UUID) -> list[dict[str, Any]]:
+        if hasattr(self.artifacts, "pending_canvas_pins"):
+            rows = self.artifacts.pending_canvas_pins(conversation_id)
+            if rows:
+                return list(rows)
         return list(self._canvas_pending.get(conversation_id) or [])
 
     def consume_canvas_pins(self, conversation_id: UUID) -> list[dict[str, Any]]:
+        if hasattr(self.artifacts, "consume_canvas_pins"):
+            rows = self.artifacts.consume_canvas_pins(conversation_id)
+            self._canvas_pending.pop(conversation_id, None)
+            if rows:
+                return list(rows)
         return list(self._canvas_pending.pop(conversation_id, []))
 
     def send_message(
@@ -1424,6 +1462,30 @@ class ConversationService:
                 payload["filename"] = seeded[0] if seeded else str(
                     working.get("rewritten_query") or "note.txt"
                 )
+            if name == "code.exec":
+                from double_miroir.app.tools.execution import extract_python_source
+
+                raw = str(
+                    working.get("raw_user_message")
+                    or working.get("rewritten_query")
+                    or run.goal
+                    or ""
+                )
+                payload["source"] = extract_python_source(raw)
+                # Seed attachment bytes into the run workspace when present.
+                seeded_files: dict[str, str] = {}
+                for fname in list(working.get("attachment_files_seeded") or []):
+                    files_tool = getattr(self.tools, "files", None)
+                    blob = None
+                    if files_tool is not None and hasattr(files_tool, "_files"):
+                        blob = files_tool._files.get(fname)  # noqa: SLF001
+                    if isinstance(blob, (bytes, bytearray)):
+                        try:
+                            seeded_files[fname] = bytes(blob).decode("utf-8")
+                        except UnicodeDecodeError:
+                            continue
+                if seeded_files:
+                    payload["files"] = seeded_files
             try:
                 invocation = self.tools.invoker.invoke(
                     name, payload, run_id=run_id, idempotency_key=call_id

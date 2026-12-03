@@ -1044,8 +1044,90 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             headers={
                 "Content-Disposition": f'attachment; filename="{record.filename}"',
                 "X-Content-Hash": record.content_hash,
+                "X-Content-Type": record.content_type,
+                "X-Byte-Size": str(record.byte_size),
             },
         )
+
+    async def preview_attachment(request: Request) -> Response:
+        """Server-validated preview (metadata + clipped text) before chat download."""
+        attachment_id = UUID(request.path_params["attachment_id"])
+        try:
+            sess = _require_session(request, svc)
+            record, blob = svc.attachments.download(attachment_id, actor=sess.profile_id)
+            text = ""
+            preview_kind = "binary"
+            if record.content_type.startswith("text/") or record.filename.endswith(
+                (".csv", ".json", ".md", ".py", ".txt", ".html")
+            ):
+                text = blob[:8_000].decode("utf-8", errors="replace")
+                preview_kind = "text"
+            payload = {
+                "id": str(record.id),
+                "name": record.filename,
+                "mime": record.content_type,
+                "byte_size": record.byte_size,
+                "digest": record.content_hash,
+                "run_id": (record.provenance or {}).get("run_id"),
+                "version": record.segment_version,
+                "preview_kind": preview_kind,
+                "content": text,
+                "validated": True,
+            }
+        except DomainError as exc:
+            status = 403 if isinstance(exc, IsolationError) else 404
+            return _json_error(exc, status)
+        return JSONResponse(payload)
+
+    async def save_attachment_to_project(request: Request) -> Response:
+        attachment_id = UUID(request.path_params["attachment_id"])
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            project_id = UUID(str(body.get("project_id") or sess.profile_id))
+            # Prefer explicit project from body / active workspace.
+            if body.get("project_id"):
+                project_id = UUID(str(body["project_id"]))
+            record = svc.attachments.get(attachment_id, actor=sess.profile_id)
+            # Bind to project via project_sources + optional project_id stamp.
+            if record.project_id is None or record.project_id != project_id:
+                record.project_id = project_id
+                record.updated_at = record.updated_at
+                svc.attachments.store.upsert(record)
+                svc.attachments._items[attachment_id] = record  # noqa: SLF001
+            source = svc.project_sources.add(
+                actor=sess.profile_id,
+                profile_id=sess.profile_id,
+                project_id=project_id,
+                kind="attachment",
+                label=record.filename,
+                ref_id=str(record.id),
+                uri=f"attachment://{record.id}",
+                metadata={
+                    "mime": record.content_type,
+                    "byte_size": record.byte_size,
+                    "digest": record.content_hash,
+                    "run_id": (record.provenance or {}).get("run_id"),
+                },
+            )
+        except DomainError as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            return _json_error(exc, status)
+        return JSONResponse(
+            {
+                "attachment": record.to_dict(),
+                "source": source.to_dict() if hasattr(source, "to_dict") else source,
+            }
+        )
+
+    async def isolation_status(request: Request) -> Response:
+        try:
+            _require_session(request, svc)
+        except DomainError as exc:
+            return _json_error(exc, 401)
+        from double_miroir.app.exec import isolation_guarantees
+
+        return JSONResponse(isolation_guarantees())
 
     async def attachment_segment(request: Request) -> Response:
         attachment_id = UUID(request.path_params["attachment_id"])
@@ -1816,6 +1898,12 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/attachments", upload_attachment, methods=["POST"]),
         Route("/attachments", list_attachments, methods=["GET"]),
         Route("/attachments/{attachment_id}/download", download_attachment),
+        Route("/attachments/{attachment_id}/preview", preview_attachment, methods=["GET"]),
+        Route(
+            "/attachments/{attachment_id}/save-to-project",
+            save_attachment_to_project,
+            methods=["POST"],
+        ),
         Route("/attachments/{attachment_id}/segment", attachment_segment, methods=["GET"]),
         Route(
             "/attachments/{attachment_id}/segments",
@@ -1827,6 +1915,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             revoke_attachment,
             methods=["POST"],
         ),
+        Route("/isolation", isolation_status, methods=["GET"]),
         Route("/corpus/ingest", corpus_ingest, methods=["POST"]),
         Route("/corpus/query", corpus_query, methods=["POST"]),
         Route("/corpus/stats", corpus_stats, methods=["GET"]),

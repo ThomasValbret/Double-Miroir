@@ -39,11 +39,13 @@ class SandboxExecutor:
         self,
         source: str,
         *,
+        workdir: Path | None = None,
         workdir_files: dict[str, bytes] | None = None,
         argv: list[str] | None = None,
         env: dict[str, str] | None = None,
+        cleanup: bool | None = None,
     ) -> dict[str, Any]:
-        """Execute a Python source snippet in an ephemeral workspace."""
+        """Execute a Python source snippet in an ephemeral or provided workspace."""
         if self.capabilities.backend == IsolationBackend.MICROVM:
             # MicroVM path is reserved; CI falls through until a real driver lands.
             raise SandboxExecutionError(
@@ -51,9 +53,11 @@ class SandboxExecutor:
             )
         return self._run_subprocess_python(
             source,
-            workdir_files=workdir_files or {},
+            workdir=workdir,
+            workdir_files=workdir_files if workdir_files is not None else {},
             argv=argv or [],
             env=env or {},
+            cleanup=cleanup,
         )
 
     def execute_command(
@@ -63,6 +67,7 @@ class SandboxExecutor:
         workdir: Path | None = None,
         workdir_files: dict[str, bytes] | None = None,
         env: dict[str, str] | None = None,
+        cleanup: bool | None = None,
     ) -> dict[str, Any]:
         """Run an argv list inside an ephemeral (or provided) workspace."""
         if not command:
@@ -74,25 +79,36 @@ class SandboxExecutor:
         return self._run_subprocess_command(
             command,
             workdir=workdir,
-            workdir_files=workdir_files or {},
+            workdir_files=workdir_files if workdir_files is not None else {},
             env=env or {},
+            cleanup=cleanup,
         )
 
     def _prepare_workspace(
         self,
         workdir: Path | None,
         workdir_files: dict[str, bytes],
+        *,
+        cleanup: bool | None = None,
     ) -> tuple[Path, bool]:
         if workdir is not None:
             root = workdir
-            owned = False
+            owned = False if cleanup is None else cleanup
             root.mkdir(parents=True, exist_ok=True)
         else:
             root = Path(tempfile.mkdtemp(prefix="dm-sandbox-"))
-            owned = True
+            owned = True if cleanup is None else cleanup
         for rel, content in workdir_files.items():
-            path = root / rel
+            # Refuse absolute / traversal in seeded relative paths.
+            rel_path = Path(rel)
+            if rel_path.is_absolute() or ".." in rel_path.parts:
+                raise SandboxExecutionError(f"unsafe workdir path refused: {rel}")
+            path = root / rel_path
             path.parent.mkdir(parents=True, exist_ok=True)
+            if len(content) > self.limits.max_file_bytes:
+                raise SandboxExecutionError(
+                    f"seeded file exceeds max_file_bytes: {rel}"
+                )
             path.write_bytes(content)
         return root, owned
 
@@ -153,19 +169,30 @@ class SandboxExecutor:
         self,
         source: str,
         *,
+        workdir: Path | None = None,
         workdir_files: dict[str, bytes],
         argv: list[str],
         env: dict[str, str],
+        cleanup: bool | None = None,
     ) -> dict[str, Any]:
-        files = {**workdir_files, f"_dm_main_{uuid4().hex}.py": source.encode("utf-8")}
-        # Keep a stable entry name for the runner.
-        entry = "_dm_entry.py"
+        files = {**workdir_files}
+        # Keep a stable entry name for the runner (stripped from workspace listings).
+        entry = f"_dm_entry_{uuid4().hex[:8]}.py"
         files[entry] = source.encode("utf-8")
-        return self._run_subprocess_command(
+        result = self._run_subprocess_command(
             [os.environ.get("DM_SANDBOX_PYTHON", "python3"), entry, *argv],
+            workdir=workdir,
             workdir_files=files,
             env=env,
+            cleanup=cleanup,
         )
+        # Best-effort cleanup of the ephemeral entry when the workspace is kept.
+        if workdir is not None and cleanup is False:
+            try:
+                (Path(workdir) / entry).unlink(missing_ok=True)
+            except OSError:
+                pass
+        return result
 
     def _run_subprocess_command(
         self,
@@ -174,8 +201,9 @@ class SandboxExecutor:
         workdir: Path | None = None,
         workdir_files: dict[str, bytes],
         env: dict[str, str],
+        cleanup: bool | None = None,
     ) -> dict[str, Any]:
-        root, owned = self._prepare_workspace(workdir, workdir_files)
+        root, owned = self._prepare_workspace(workdir, workdir_files, cleanup=cleanup)
         # Refuse to expose a Docker socket even if the host has one.
         docker_sock = Path("/var/run/docker.sock")
         try:

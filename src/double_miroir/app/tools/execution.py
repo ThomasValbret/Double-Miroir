@@ -1,11 +1,19 @@
-"""Register phase-4 execution tools (sandbox + Git) on registry / policy / receipts."""
+"""Register phase-4/Lot-4 execution tools (sandbox + workspace + Git)."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
-from uuid import UUID
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+from uuid import UUID, uuid4
 
+from double_miroir.app.exec.workspace import (
+    ALLOWED_HOST_COMMANDS,
+    RunWorkspace,
+    WorkspaceExecError,
+    isolation_guarantees,
+)
 from double_miroir.app.git.service import GitTaskService
 from double_miroir.app.tools.invoke import ToolInvoker
 from double_miroir.app.tools.policy import ToolPolicy
@@ -15,10 +23,12 @@ from double_miroir.domain.receipts import EffectClass
 from double_miroir.sandboxd.limits import ResourceLimits
 from double_miroir.sandboxd.supervisor import SandboxSupervisor
 
+AssetRegistrar = Callable[..., dict[str, Any]]
+
 
 @dataclass
 class ExecutionToolStack:
-    """Bundled sandbox + Git wiring for demos and the conversation layer."""
+    """Bundled sandbox + workspace + Git wiring for demos and the conversation layer."""
 
     registry: ToolRegistry
     policy: ToolPolicy
@@ -26,6 +36,32 @@ class ExecutionToolStack:
     invoker: ToolInvoker
     supervisor: SandboxSupervisor
     git: GitTaskService
+    workspaces: dict[str, RunWorkspace] = field(default_factory=dict)
+    workspace_root: Path = field(default_factory=lambda: Path(".dm-data") / "workspaces")
+    asset_registrar: AssetRegistrar | None = None
+
+
+_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+def extract_python_source(text: str) -> str:
+    """Pull a python fence or treat the whole blob as source when it looks like code."""
+    raw = (text or "").strip()
+    if not raw:
+        return "print('ok')\n"
+    match = _FENCE_RE.search(raw)
+    if match:
+        return match.group(1).strip() + "\n"
+    # Heuristic: first line looks like code.
+    first = raw.splitlines()[0].strip()
+    if any(
+        first.startswith(p)
+        for p in ("import ", "from ", "print(", "def ", "class ", "for ", "with ", "#")
+    ):
+        return raw if raw.endswith("\n") else raw + "\n"
+    # Fallback: wrap a print of the request (still executable).
+    safe = raw.replace("\\", "\\\\").replace("'", "\\'")[:500]
+    return f"print('{safe}')\n"
 
 
 def build_execution_tool_stack(
@@ -34,6 +70,8 @@ def build_execution_tool_stack(
     registry: ToolRegistry | None = None,
     ledger: ReceiptLedger | None = None,
     network_enabled: bool = False,
+    workspace_root: Path | None = None,
+    asset_registrar: AssetRegistrar | None = None,
 ) -> ExecutionToolStack:
     supervisor = SandboxSupervisor(
         limits=ResourceLimits(network_enabled=network_enabled),
@@ -42,23 +80,177 @@ def build_execution_tool_stack(
 
     registry = registry or ToolRegistry()
     ledger = ledger or ReceiptLedger()
+    root = Path(workspace_root or (Path(".dm-data") / "workspaces"))
+    root.mkdir(parents=True, exist_ok=True)
+    workspaces: dict[str, RunWorkspace] = {}
+
+    def _ws_key(payload: dict[str, Any]) -> str:
+        run_id = payload.get("run_id") or payload.get("workspace_id") or "default"
+        profile = payload.get("profile_id") or "anon"
+        return f"{profile}:{run_id}"
+
+    def _workspace(payload: dict[str, Any]) -> RunWorkspace:
+        key = _ws_key(payload)
+        existing = workspaces.get(key)
+        if existing is not None:
+            return existing
+        profile_raw = payload.get("profile_id")
+        run_raw = payload.get("run_id")
+        project_raw = payload.get("project_id")
+        ws = RunWorkspace(
+            root=root,
+            profile_id=UUID(str(profile_raw)) if profile_raw else uuid4(),
+            run_id=UUID(str(run_raw)) if run_raw else uuid4(),
+            project_id=UUID(str(project_raw)) if project_raw else None,
+            limits=supervisor.limits,
+        )
+        workspaces[key] = ws
+        return ws
+
+    def _register_assets(
+        payload: dict[str, Any],
+        files_meta: list[dict[str, Any]],
+        *,
+        ws: RunWorkspace,
+    ) -> list[dict[str, Any]]:
+        if asset_registrar is None:
+            return []
+        registered: list[dict[str, Any]] = []
+        for meta in files_meta:
+            try:
+                blob = ws.resolve(meta["path"]).read_bytes()
+            except Exception:  # noqa: BLE001
+                continue
+            try:
+                rec = asset_registrar(
+                    actor=UUID(str(payload.get("profile_id") or ws.profile_id)),
+                    profile_id=UUID(str(payload.get("profile_id") or ws.profile_id)),
+                    filename=meta.get("name") or Path(meta["path"]).name,
+                    content=blob,
+                    content_type=meta.get("mime") or "application/octet-stream",
+                    project_id=(
+                        UUID(str(payload["project_id"]))
+                        if payload.get("project_id")
+                        else ws.project_id
+                    ),
+                    provenance={
+                        "origin": "code.exec",
+                        "run_id": str(ws.run_id),
+                        "workspace_path": meta["path"],
+                        "digest": meta.get("digest"),
+                    },
+                )
+                if hasattr(rec, "to_dict"):
+                    registered.append(rec.to_dict())
+                elif isinstance(rec, dict):
+                    registered.append(rec)
+            except Exception:  # noqa: BLE001
+                continue
+        return registered
 
     def _code_exec(payload: dict[str, Any]) -> dict[str, Any]:
         source = payload.get("source") or payload.get("code")
         if not isinstance(source, str) or not source.strip():
-            return {"ok": False, "error": "source required", "untrusted": True}
+            # Allow query/goal fallback for intent-driven tool loop.
+            source = extract_python_source(str(payload.get("query") or ""))
         env_id = payload.get("environment_id")
         files = payload.get("files") or {}
         workdir_files = {
             str(k): (v.encode("utf-8") if isinstance(v, str) else bytes(v))
             for k, v in files.items()
         }
+        # Prefer confined run workspace when profile/run present.
+        if payload.get("run_id") or payload.get("profile_id") or payload.get("workspace_id"):
+            try:
+                ws = _workspace(payload)
+                for rel, content in workdir_files.items():
+                    ws.write(rel, content, overwrite=True)
+                result = ws.run_python(
+                    source,
+                    network_enabled=bool(payload.get("network_enabled", False)),
+                )
+                changed = list(result.get("files_changed") or [])
+                assets = _register_assets(payload, changed, ws=ws)
+                result["assets"] = assets
+                result["environment_id"] = str(env_id) if env_id else None
+                return result
+            except (WorkspaceExecError, PermissionError) as exc:
+                return {
+                    "ok": False,
+                    "error": str(exc),
+                    "untrusted": True,
+                    "guarantees": isolation_guarantees(limits=supervisor.limits),
+                }
+        # Ephemeral fallback (demos / phase-4 tests).
         return supervisor.run_code(
             source,
             environment_id=UUID(env_id) if env_id else None,
             workdir_files=workdir_files or None,
             network_enabled=bool(payload.get("network_enabled", False)),
         )
+
+    def _workspace_write(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            ws = _workspace(payload)
+            path = str(payload.get("path") or "")
+            content = payload.get("content")
+            if content is None:
+                return {"ok": False, "error": "content required", "untrusted": True}
+            if isinstance(content, str):
+                data: bytes | str = content
+            else:
+                data = bytes(content)
+            meta = ws.write(path, data, overwrite=bool(payload.get("overwrite", True)))
+            return {"ok": True, "file": meta, "untrusted": True}
+        except WorkspaceExecError as exc:
+            return {"ok": False, "error": str(exc), "untrusted": True}
+
+    def _workspace_read(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            ws = _workspace(payload)
+            return ws.read(str(payload.get("path") or ""))
+        except WorkspaceExecError as exc:
+            return {"ok": False, "error": str(exc), "untrusted": True}
+
+    def _workspace_modify(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            ws = _workspace(payload)
+            return ws.modify(
+                str(payload.get("path") or ""),
+                find=str(payload.get("find") or ""),
+                replace=str(payload.get("replace") or ""),
+                count=int(payload.get("count") or 0),
+            )
+        except WorkspaceExecError as exc:
+            return {"ok": False, "error": str(exc), "untrusted": True}
+
+    def _workspace_list(payload: dict[str, Any]) -> dict[str, Any]:
+        ws = _workspace(payload)
+        return {"ok": True, "files": ws.list_files(), "untrusted": True}
+
+    def _host_command(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            ws = _workspace(payload)
+            command = str(payload.get("command") or payload.get("name") or "")
+            argv = payload.get("argv") or payload.get("args") or []
+            if not isinstance(argv, list):
+                return {"ok": False, "error": "argv must be a list", "untrusted": True}
+            result = ws.run_host_command(
+                command,
+                argv=[str(a) for a in argv],
+                network_enabled=bool(payload.get("network_enabled", False)),
+            )
+            changed = list(result.get("files_changed") or [])
+            result["assets"] = _register_assets(payload, changed, ws=ws)
+            return result
+        except (WorkspaceExecError, PermissionError) as exc:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "untrusted": True,
+                "allowed": sorted(ALLOWED_HOST_COMMANDS),
+                "guarantees": isolation_guarantees(limits=supervisor.limits),
+            }
 
     def _env_create(payload: dict[str, Any]) -> dict[str, Any]:
         recipe = payload.get("recipe", "python-basic")
@@ -73,10 +265,11 @@ def build_execution_tool_stack(
             "environment": env.model_dump(mode="json"),
             "isolation": supervisor.isolation_status(),
             "recipe": supervisor.catalog.get(recipe).as_public(),
+            "guarantees": isolation_guarantees(limits=supervisor.limits),
         }
 
     def _isolation_status(_: dict[str, Any]) -> dict[str, Any]:
-        return {"ok": True, **supervisor.isolation_status()}
+        return {"ok": True, **isolation_guarantees(limits=supervisor.limits)}
 
     def _git_branch(payload: dict[str, Any]) -> dict[str, Any]:
         return git.create_task_branch(
@@ -138,8 +331,8 @@ def build_execution_tool_stack(
         (
             ToolDefinition(
                 name="sandbox.isolation_status",
-                version="0.4.0",
-                description="Report active isolation backend and documented limits.",
+                version="0.4.1",
+                description="Report active isolation backend and documented real guarantees.",
                 effect_class=EffectClass.READ,
                 idempotent=True,
             ),
@@ -148,7 +341,7 @@ def build_execution_tool_stack(
         (
             ToolDefinition(
                 name="sandbox.env.create",
-                version="0.4.0",
+                version="0.4.1",
                 description="Materialize a reproducible environment from a recipe.",
                 input_schema={
                     "type": "object",
@@ -166,16 +359,23 @@ def build_execution_tool_stack(
         (
             ToolDefinition(
                 name="code.exec",
-                version="0.4.0",
-                description="Execute Python in an ephemeral sandbox (network off by default).",
+                version="0.4.1",
+                description=(
+                    "Execute Python in a confined run workspace (network off by default). "
+                    "Returns stdout/stderr/status/files; registers produced assets."
+                ),
                 input_schema={
                     "type": "object",
-                    "required": ["source"],
                     "properties": {
                         "source": {"type": "string"},
+                        "code": {"type": "string"},
+                        "query": {"type": "string"},
                         "files": {"type": "object"},
                         "environment_id": {"type": "string"},
                         "network_enabled": {"type": "boolean"},
+                        "run_id": {"type": "string"},
+                        "profile_id": {"type": "string"},
+                        "project_id": {"type": "string"},
                     },
                 },
                 effect_class=EffectClass.WRITE_REVERSIBLE,
@@ -183,6 +383,103 @@ def build_execution_tool_stack(
                 idempotent=False,
             ),
             _code_exec,
+        ),
+        (
+            ToolDefinition(
+                name="workspace.write",
+                version="0.4.1",
+                description="Write a file inside the confined run workspace.",
+                input_schema={
+                    "type": "object",
+                    "required": ["path", "content"],
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"},
+                        "overwrite": {"type": "boolean"},
+                        "run_id": {"type": "string"},
+                        "profile_id": {"type": "string"},
+                    },
+                },
+                effect_class=EffectClass.WRITE_REVERSIBLE,
+                idempotent=False,
+            ),
+            _workspace_write,
+        ),
+        (
+            ToolDefinition(
+                name="workspace.read",
+                version="0.4.1",
+                description="Read a file from the confined run workspace (path traversal refused).",
+                input_schema={
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": {"type": "string"},
+                        "run_id": {"type": "string"},
+                        "profile_id": {"type": "string"},
+                    },
+                },
+                effect_class=EffectClass.READ,
+                idempotent=True,
+            ),
+            _workspace_read,
+        ),
+        (
+            ToolDefinition(
+                name="workspace.modify",
+                version="0.4.1",
+                description="Find/replace inside a workspace file.",
+                input_schema={
+                    "type": "object",
+                    "required": ["path", "find", "replace"],
+                    "properties": {
+                        "path": {"type": "string"},
+                        "find": {"type": "string"},
+                        "replace": {"type": "string"},
+                        "count": {"type": "integer"},
+                        "run_id": {"type": "string"},
+                        "profile_id": {"type": "string"},
+                    },
+                },
+                effect_class=EffectClass.WRITE_REVERSIBLE,
+                idempotent=False,
+            ),
+            _workspace_modify,
+        ),
+        (
+            ToolDefinition(
+                name="workspace.list",
+                version="0.4.1",
+                description="List files in the confined run workspace.",
+                effect_class=EffectClass.READ,
+                idempotent=True,
+            ),
+            _workspace_list,
+        ),
+        (
+            ToolDefinition(
+                name="host.command",
+                version="0.4.1",
+                description=(
+                    "Run a declared host command inside the workspace "
+                    f"(allowlist: {', '.join(sorted(ALLOWED_HOST_COMMANDS))})."
+                ),
+                input_schema={
+                    "type": "object",
+                    "required": ["command"],
+                    "properties": {
+                        "command": {"type": "string"},
+                        "argv": {"type": "array", "items": {"type": "string"}},
+                        "network_enabled": {"type": "boolean"},
+                        "run_id": {"type": "string"},
+                        "profile_id": {"type": "string"},
+                    },
+                },
+                effect_class=EffectClass.WRITE_REVERSIBLE,
+                timeout_seconds=60,
+                idempotent=False,
+            ),
+            _host_command,
         ),
         (
             ToolDefinition(
@@ -282,6 +579,7 @@ def build_execution_tool_stack(
     ]
 
     for definition, handler in tools:
+        # register() overwrites — safe when merging onto the chat registry.
         registry.register(definition, handler=handler)
 
     policy = ToolPolicy(registry, allow_sensitive=allow_sensitive)
@@ -293,4 +591,7 @@ def build_execution_tool_stack(
         invoker=invoker,
         supervisor=supervisor,
         git=git,
+        workspaces=workspaces,
+        workspace_root=root,
+        asset_registrar=asset_registrar,
     )

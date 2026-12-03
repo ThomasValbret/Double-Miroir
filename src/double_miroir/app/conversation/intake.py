@@ -106,7 +106,20 @@ def _heuristic_intent(message: str) -> IntentRoute:
             "citations",
         )
     )
-    code = any(k in lower for k in ("code", "python", "exécute", "execute", "script"))
+    code = any(
+        k in lower
+        for k in (
+            "code",
+            "python",
+            "exécute",
+            "execute",
+            "script",
+            "calcul",
+            "csv",
+            "sandbox",
+            "workspace",
+        )
+    )
     mem = any(k in lower for k in ("souviens", "mémoire", "memory", "rappelle"))
     files = any(k in lower for k in ("fichier", "file", "pdf", "document"))
     tools = web or code or mem or files
