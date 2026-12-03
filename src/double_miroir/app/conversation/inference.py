@@ -53,6 +53,8 @@ class ChatInferenceConfig:
     max_tool_iterations: int = 8
     recent_turns_keep: int = 6
     compaction_trigger_turns: int = 12
+    # Minimum uncovered suffix size before a delta compaction aux is worth it.
+    compaction_min_delta: int = 3
     suggestion_count: int = 3
 
     # Lot 3 / étape 8 defaults: simple turn = one critical-path model call.
@@ -119,6 +121,9 @@ def config_from_env() -> ChatInferenceConfig:
         max_tool_iterations=max_iter,
         recent_turns_keep=base.recent_turns_keep,
         compaction_trigger_turns=base.compaction_trigger_turns,
+        compaction_min_delta=int(
+            os.environ.get("DM_COMPACTION_MIN_DELTA") or base.compaction_min_delta
+        ),
         suggestion_count=base.suggestion_count,
         enable_rewrite=enable_rewrite,
         enable_compaction=enable_compaction,

@@ -274,6 +274,31 @@ def classify_intent(
         return _heuristic_intent(message)
 
 
+_DISAMBIG_CUES = re.compile(
+    r"(?ix)\b("
+    r"ça|cela|celui[- ]là|celle[- ]là|ceux[- ]là|celles[- ]là|"
+    r"le\s+même|la\s+même|idem|pareil|ci[- ]dessus|above|that|those|"
+    r"it|them|this\s+one|the\s+previous|le\s+précédent|la\s+précédente|"
+    r"comme\s+avant|same\s+as|y\s+faire|en\s+parle"
+    r")\b"
+)
+
+
+def needs_disambiguation(message: str, history: Sequence[Message]) -> bool:
+    """Rewrite aux only when the turn is short/referential against prior context."""
+    if not history:
+        return False
+    text = (message or "").strip()
+    if not text:
+        return False
+    tokens = re.findall(r"[A-Za-zÀ-ÿ0-9_]+", text)
+    if len(tokens) <= 6 and _DISAMBIG_CUES.search(text):
+        return True
+    if len(tokens) <= 3 and len(history) >= 1:
+        return True
+    return bool(_DISAMBIG_CUES.search(text) and len(tokens) <= 12)
+
+
 def rewrite_query(
     provider: Provider,
     *,
@@ -285,6 +310,8 @@ def rewrite_query(
     run_id: Any | None = None,
 ) -> str:
     if not enabled or not history:
+        return message
+    if not needs_disambiguation(message, history):
         return message
     prompt = REWRITE_V1.render(history=_history_blob(history), message=message)
     try:
@@ -340,12 +367,15 @@ def run_intake(
         call_port=call_port,
         run_id=run_id,
     )
+    want_rewrite = bool(config.enable_rewrite) and needs_disambiguation(
+        message, history
+    )
     rewritten = rewrite_query(
         provider,
         message=message,
         history=history,
         params=config.rewrite,
-        enabled=config.enable_rewrite,
+        enabled=want_rewrite,
         call_port=call_port,
         run_id=run_id,
     )

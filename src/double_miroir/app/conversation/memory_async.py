@@ -30,6 +30,39 @@ from double_miroir.domain.entities import MemoryClaimType, MemoryKind, Preferenc
 EXTRACT_PROMPT = MEMORY_EXTRACT_V1.content
 # Note: catalog template already uses doubled braces where needed for .format.
 
+# Cheap gate before spending an aux extract call (étape 8 / coût).
+_DURABLE_SIGNAL = re.compile(
+    r"(?ix)"
+    r"("
+    r"\b(souviens|souviens[- ]?toi|retiens|m[ée]morise|rappelle[- ]?toi|"
+    r"remember|memorize|preference|pr[ée]f[eè]re|j['’]aime|je d[ée]teste|"
+    r"toujours|jamais|d[ée]sormais|à partir de maintenant|"
+    r"mon th[eè]me|ma langue|mon fuseau|je m['’]appelle|"
+    r"je suis|j['’]habite|je travaille)\b"
+    r"|"
+    r"\b(th[eè]me|langue|indentation|fuseau|timezone|alias)\s*[:=]"
+    r")",
+)
+
+
+def has_durable_memory_signal(text: str) -> bool:
+    """True when the user turn likely carries a durable preference/fact to extract.
+
+    Ordinary chit-chat ("tour banal N") must not trigger an extract aux call.
+    """
+    raw = (text or "").strip()
+    if len(raw) < 8:
+        return False
+    if _DURABLE_SIGNAL.search(raw):
+        return True
+    # First-person durable attribute statements: "Mon X est Y" / "My X is Y".
+    if re.search(
+        r"(?i)\b(mon|ma|mes|my)\s+\w{3,}\s+(est|est\s+de|=|is|:)\s+\S+",
+        raw,
+    ):
+        return True
+    return False
+
 
 @dataclass(frozen=True)
 class MemoryExtractItem:

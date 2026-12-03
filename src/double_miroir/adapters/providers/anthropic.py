@@ -75,27 +75,40 @@ def _normalize_anthropic_content(content: Any) -> Any:
     return blocks or [{"type": "text", "text": ""}]
 
 
+# Variable layers must not sit under Anthropic cache_control (busts the prefix).
+_VARIABLE_SYSTEM_LAYERS = frozenset(
+    {"memory", "compaction", "corpus", "data", "evidence", "artifacts", "current"}
+)
+
+
+def _system_text(content: Any) -> str:
+    if isinstance(content, list):
+        return " ".join(
+            str(p.get("text") or "") for p in content if isinstance(p, dict)
+        )
+    return str(content)
+
+
 def _to_anthropic_messages(
     messages: list[dict[str, str]],
     *,
     cache_prefix: bool = False,
 ) -> tuple[str | list[dict[str, Any]], list[dict[str, Any]]]:
-    system_parts: list[str] = []
+    stable_parts: list[str] = []
+    variable_parts: list[str] = []
     out: list[dict[str, Any]] = []
     for msg in messages:
         role = msg.get("role") or "user"
         content = msg.get("content", "")
         if role == "system":
-            if isinstance(content, list):
-                system_parts.append(
-                    " ".join(
-                        str(p.get("text") or "")
-                        for p in content
-                        if isinstance(p, dict)
-                    )
-                )
+            text = _system_text(content).strip()
+            if not text:
+                continue
+            layer = str(msg.get("layer") or "system")
+            if layer in _VARIABLE_SYSTEM_LAYERS:
+                variable_parts.append(text)
             else:
-                system_parts.append(str(content))
+                stable_parts.append(text)
             continue
         if role == "tool":
             out.append(
@@ -116,22 +129,22 @@ def _to_anthropic_messages(
             out.append({"role": "assistant", "content": normalized})
         else:
             out.append({"role": "user", "content": normalized})
-    system_text = "\n\n".join(system_parts)
-    if not system_text:
+    if not stable_parts and not variable_parts:
         return "", out
-    # Lot 2: provider prompt cache when the pack supports cache_prefix.
-    if cache_prefix:
-        return (
-            [
-                {
-                    "type": "text",
-                    "text": system_text,
-                    "cache_control": {"type": "ephemeral"},
-                }
-            ],
-            out,
-        )
-    return system_text, out
+    # Étape 8: cache_control only on the real stable prefix (policy/tools), never
+    # on variable memory/corpus/compaction which would invalidate the cache.
+    if cache_prefix and stable_parts:
+        blocks: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": "\n\n".join(stable_parts),
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+        if variable_parts:
+            blocks.append({"type": "text", "text": "\n\n".join(variable_parts)})
+        return blocks, out
+    return "\n\n".join([*stable_parts, *variable_parts]), out
 
 
 def _normalize_anthropic_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:

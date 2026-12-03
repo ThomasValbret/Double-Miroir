@@ -30,6 +30,7 @@ from double_miroir.app.conversation.compaction import (
     cached_summary_for,
     compact_history,
     local_title_from_exchange,
+    pending_compaction_ids,
     split_history,
     store_summary,
     _history_fingerprint,
@@ -47,7 +48,11 @@ from double_miroir.app.effort import resolve_effort
 from double_miroir.app.conversation.debate import DebateTurn, moderate_debate
 from double_miroir.app.conversation.inference import ChatInferenceConfig, config_from_env
 from double_miroir.app.conversation.intake import IntentRoute, run_intake
-from double_miroir.app.conversation.memory_async import commit_extracted, extract_memories
+from double_miroir.app.conversation.memory_async import (
+    commit_extracted,
+    extract_memories,
+    has_durable_memory_signal,
+)
 from double_miroir.app.memory.policy import (
     ResolvedMemoryPolicy,
     filter_memories_for_policy,
@@ -138,7 +143,14 @@ class ConversationService:
         if embeddings is None:
             from double_miroir.app.embeddings import EmbeddingService
 
-            embeddings = EmbeddingService(self.gateway)
+            embeddings = EmbeddingService(self.gateway, call_port=self.call_port)
+        else:
+            # Prefer the shared CallPort when the embedding service accepts one.
+            if getattr(embeddings, "call_port", None) is None:
+                try:
+                    embeddings.call_port = self.call_port
+                except Exception:
+                    pass
         self.embeddings = embeddings
         self.memory = memory or MemoryService(embeddings=self.embeddings)
         self.tools = tools or build_read_tool_stack()
@@ -236,6 +248,8 @@ class ConversationService:
         self._run_bound_providers: dict[UUID, Any] = {}
         # conversation_id → last compaction summary (Lot 3 cache mirror)
         self._compaction_by_conv: dict[UUID, str] = {}
+        # Idempotent background compaction jobs: (conversation_id, fingerprint).
+        self._compaction_jobs_done: set[tuple[str, str]] = set()
         self._usage_ledger: list[dict[str, Any]] = []
 
     def _wire_execution_tools(self) -> ExecutionToolStack:
@@ -1508,6 +1522,7 @@ class ConversationService:
         compaction_version: int | None = None
         compaction_fingerprint = ""
         compaction_delta_ids: list[str] = []
+        exact_checkpoint = False
         if enable_compaction and old:
             # Critical path: durable checkpoint → validate fingerprint → delta suffix.
             current_fp = _history_fingerprint(old)
@@ -1517,22 +1532,24 @@ class ConversationService:
                 durable = self.compaction_store.latest(run.conversation_id)
             except Exception:
                 durable = None
-            covered_ids = set(durable.message_ids) if durable else set()
+            covered_ids = list(durable.message_ids) if durable else []
+            covered_set = set(covered_ids)
             if durable and durable.summary and durable.fingerprint:
                 # Checkpoint valid only if it matches a prefix of current old msgs.
                 if durable.fingerprint == current_fp:
                     prefix_ok = True
+                    exact_checkpoint = True
                     summary = durable.summary
                     compaction_version = int(durable.version)
                     compaction_fingerprint = durable.fingerprint
-                elif covered_ids:
+                elif covered_set:
                     old_ids = [str(m.id) for m in old]
                     # Prefix match: covered ids equal the leading segment.
                     if old_ids[: len(covered_ids)] == list(covered_ids) or set(
                         old_ids
-                    ) >= covered_ids:
+                    ) >= covered_set:
                         # Recompute fingerprint of covered prefix.
-                        covered_msgs = [m for m in old if str(m.id) in covered_ids]
+                        covered_msgs = [m for m in old if str(m.id) in covered_set]
                         if (
                             covered_msgs
                             and _history_fingerprint(covered_msgs) == durable.fingerprint
@@ -1543,7 +1560,7 @@ class ConversationService:
                             compaction_fingerprint = durable.fingerprint
                             # Only the uncovered suffix needs a delta refresh.
                             compaction_delta_ids = [
-                                str(m.id) for m in old if str(m.id) not in covered_ids
+                                str(m.id) for m in old if str(m.id) not in covered_set
                             ]
                 if not prefix_ok:
                     # Branch mismatch (edit / regen / forget) → discard checkpoint.
@@ -1568,6 +1585,8 @@ class ConversationService:
                     enabled=True,
                     conversation_id=run.conversation_id,
                     profile_id=run.profile_id,
+                    call_port=self.call_port,
+                    run_id=run_id,
                 )
                 working["aux_calls"] = int(working.get("aux_calls") or 0) + 1
                 if summary:
@@ -1581,15 +1600,27 @@ class ConversationService:
                         )
                         compaction_version = int(row.version)
                         compaction_fingerprint = row.fingerprint
+                        self._compaction_jobs_done.add(
+                            (str(run.conversation_id), current_fp)
+                        )
                     except Exception:
                         pass
                     self._compaction_by_conv[run.conversation_id] = summary
-            working["compaction_pending_old_ids"] = (
-                compaction_delta_ids
-                if compaction_delta_ids
-                else [str(m.id) for m in old]
+            min_delta = int(
+                locked.get("compaction_min_delta")
+                or getattr(self.inference, "compaction_min_delta", 3)
+                or 3
+            )
+            working["compaction_pending_old_ids"] = pending_compaction_ids(
+                old_messages=old,
+                prefix_ok=bool(prefix_ok),
+                exact_match=bool(exact_checkpoint),
+                delta_ids=compaction_delta_ids,
+                recent_keep=recent_keep,
+                min_delta=min_delta,
             )
             working["compaction_prefix_ok"] = bool(prefix_ok)
+            working["compaction_exact_match"] = bool(exact_checkpoint)
         working["compaction_summary"] = summary
         working["compaction_version"] = compaction_version
         working["compaction_fingerprint"] = compaction_fingerprint
@@ -2800,16 +2831,44 @@ class ConversationService:
         )
 
     def _queue_local_title(self, run_id: UUID) -> RunEvent:
-        """Commit-time local title — no aux model on the critical path."""
+        """Commit-time local title once — no aux model on the critical path."""
         run = self.orchestrator.get(run_id)
         working = self.orchestrator.working_memory(run_id)
         text = self._stream_buffers.get(run_id, "")
         exchange = f"USER: {working.get('raw_user_message') or run.goal}\nASSISTANT: {text}"
-        title = local_title_from_exchange(exchange) if self.inference.local_title else ""
         result = dict(self._postprocess.get(run_id) or {})
+        title = ""
+        title_source = result.get("title_source") or ""
+        if self.inference.local_title:
+            try:
+                conv = self.workspace.get_conversation(
+                    run.conversation_id, actor=run.profile_id
+                )
+            except Exception:
+                conv = None
+            existing = (getattr(conv, "title", None) or "").strip() if conv else ""
+            if existing:
+                # Already titled once — keep local attribution, do not recompute.
+                title = existing
+                title_source = "local"
+                result["title_once"] = True
+            else:
+                title = local_title_from_exchange(exchange)
+                title_source = "local"
+                result["title_once"] = False
+                if conv is not None and title:
+                    conv.title = title
+                    self.workspace._conversations[conv.id] = conv
+                    if self.chat_store is not None and hasattr(
+                        self.chat_store, "upsert_conversation"
+                    ):
+                        try:
+                            self.chat_store.upsert_conversation(conv)
+                        except Exception:
+                            pass
         if title:
             result["title"] = title
-            result["title_source"] = "local"
+            result["title_source"] = title_source or "local"
         self._postprocess[run_id] = result
         working["postprocess"] = result
         return self.orchestrator.journal.append(
@@ -2875,55 +2934,61 @@ class ConversationService:
         )
         if locked.get("enable_async_memory", self.inference.enable_async_memory) and mem_policy.allow_write:
             user_text = str(working.get("raw_user_message") or run.goal)
-            # Extractor sees only the user message (no isolated-value fallback).
-            extract_exchange = user_text
-            items = extract_memories(
-                aux,
-                exchange=extract_exchange,
-                params=self.inference.memory_extract,
-                call_port=self.call_port,
-                run_id=run_id,
-            )
-            uid = None
-            try:
-                if run.user_message_id:
-                    uid = run.user_message_id
-                elif (working.get("transcript_snapshot") or {}).get("user_message_id"):
-                    uid = UUID(str(working["transcript_snapshot"]["user_message_id"]))
-            except ValueError:
+            # Étape 8: no extract aux without a durable-memory signal.
+            if has_durable_memory_signal(user_text):
+                extract_exchange = user_text
+                items = extract_memories(
+                    aux,
+                    exchange=extract_exchange,
+                    params=self.inference.memory_extract,
+                    call_port=self.call_port,
+                    run_id=run_id,
+                )
                 uid = None
-            writes = commit_extracted(
-                self.memory,
-                actor=run.profile_id,
-                profile_id=run.profile_id,
-                project_id=run.project_id,
-                items=items,
-                run_id=run_id,
-                user_message=user_text,
-                user_message_id=uid,
-                policy=mem_policy,
-            )
-            result["memory_writes"] = [
-                {
-                    "id": str(w.item.id),
-                    "pending": w.pending_resolution,
-                    "content": w.item.content[:120],
-                    "subject_key": w.item.subject_key,
-                    "blocked": bool(getattr(w, "blocked", False)),
-                    "scope": w.item.scope.value,
-                    "project_id": str(w.item.project_id) if w.item.project_id else None,
-                }
-                for w in writes
-            ]
-            result["memory_proposals"] = [
-                {
-                    "quote": getattr(p, "quote", ""),
-                    "accepted": bool(getattr(p, "accepted", False)),
-                    "reason": getattr(p, "reason", ""),
-                    "subject_key": getattr(p, "subject_key", ""),
-                }
-                for p in self.memory.list_proposals()[-len(items) :]
-            ]
+                try:
+                    if run.user_message_id:
+                        uid = run.user_message_id
+                    elif (working.get("transcript_snapshot") or {}).get("user_message_id"):
+                        uid = UUID(str(working["transcript_snapshot"]["user_message_id"]))
+                except ValueError:
+                    uid = None
+                writes = commit_extracted(
+                    self.memory,
+                    actor=run.profile_id,
+                    profile_id=run.profile_id,
+                    project_id=run.project_id,
+                    items=items,
+                    run_id=run_id,
+                    user_message=user_text,
+                    user_message_id=uid,
+                    policy=mem_policy,
+                )
+                result["memory_writes"] = [
+                    {
+                        "id": str(w.item.id),
+                        "pending": w.pending_resolution,
+                        "content": w.item.content[:120],
+                        "subject_key": w.item.subject_key,
+                        "blocked": bool(getattr(w, "blocked", False)),
+                        "scope": w.item.scope.value,
+                        "project_id": str(w.item.project_id) if w.item.project_id else None,
+                    }
+                    for w in writes
+                ]
+                result["memory_proposals"] = [
+                    {
+                        "quote": getattr(p, "quote", ""),
+                        "accepted": bool(getattr(p, "accepted", False)),
+                        "reason": getattr(p, "reason", ""),
+                        "subject_key": getattr(p, "subject_key", ""),
+                    }
+                    for p in self.memory.list_proposals()[-len(items) :]
+                ]
+                result["memory_extract_skipped"] = False
+            else:
+                result["memory_writes"] = []
+                result["memory_proposals"] = []
+                result["memory_extract_skipped"] = True
             result["memory_policy"] = mem_policy.as_dict()
         elif not mem_policy.allow_write:
             result["memory_writes"] = []
@@ -2939,50 +3004,85 @@ class ConversationService:
                 history = self.workspace.list_messages(
                     run.conversation_id, actor=run.profile_id
                 )
+                # Preserve transcript order for a stable fingerprint / prefix.
                 old = [m for m in history if m.id in pending_ids]
                 if old:
-                    prior = self._compaction_by_conv.get(run.conversation_id, "")
-                    if not prior:
+                    fp = _history_fingerprint(old)
+                    job_key = (str(run.conversation_id), fp)
+                    # Idempotent: same fil/prefix already compacted → no second LLM.
+                    if job_key not in self._compaction_jobs_done:
                         try:
                             durable = self.compaction_store.latest(run.conversation_id)
-                            if durable and durable.summary:
-                                prior = durable.summary
                         except Exception:
-                            prior = ""
-                    summary = compact_history(
-                        aux,
-                        old_messages=old,
-                        params=self.inference.compaction,
-                        enabled=True,
-                        prior_summary=prior,
-                        conversation_id=run.conversation_id,
-                        profile_id=run.profile_id,
-                        call_port=self.call_port,
-                        run_id=run_id,
-                    )
-                    if summary:
-                        self._compaction_by_conv[run.conversation_id] = summary
-                        result["compaction_refreshed"] = True
-                        try:
-                            row = self.compaction_store.append(
+                            durable = None
+                        if durable and durable.fingerprint == fp and durable.summary:
+                            self._compaction_by_conv[run.conversation_id] = durable.summary
+                            self._compaction_jobs_done.add(job_key)
+                            result["compaction_refreshed"] = False
+                            result["compaction_idempotent_hit"] = True
+                        else:
+                            prior = self._compaction_by_conv.get(run.conversation_id, "")
+                            if not prior and durable and durable.summary:
+                                prior = durable.summary
+                            # When pending is a suffix, expand to full old set for
+                            # checkpoint ancestry (fil + covered prefix + delta).
+                            covered: list = []
+                            if durable and durable.message_ids:
+                                covered_set = set(durable.message_ids)
+                                covered = [m for m in history if str(m.id) in covered_set]
+                            compact_msgs = list(covered) + [
+                                m for m in old if m not in covered
+                            ]
+                            if not compact_msgs:
+                                compact_msgs = old
+                            summary = compact_history(
+                                aux,
+                                old_messages=compact_msgs,
+                                params=self.inference.compaction,
+                                enabled=True,
+                                prior_summary=prior,
                                 conversation_id=run.conversation_id,
                                 profile_id=run.profile_id,
-                                summary=summary,
-                                fingerprint=_history_fingerprint(old),
-                                message_ids=[str(m.id) for m in old],
+                                call_port=self.call_port,
+                                run_id=run_id,
                             )
-                            result["compaction_version"] = int(row.version)
-                            working["compaction_version"] = int(row.version)
-                            working["compaction_fingerprint"] = row.fingerprint
-                        except Exception:
-                            pass
+                            if summary:
+                                self._compaction_by_conv[run.conversation_id] = summary
+                                result["compaction_refreshed"] = True
+                                out_fp = _history_fingerprint(compact_msgs)
+                                try:
+                                    row = self.compaction_store.append(
+                                        conversation_id=run.conversation_id,
+                                        profile_id=run.profile_id,
+                                        summary=summary,
+                                        fingerprint=out_fp,
+                                        message_ids=[str(m.id) for m in compact_msgs],
+                                    )
+                                    result["compaction_version"] = int(row.version)
+                                    working["compaction_version"] = int(row.version)
+                                    working["compaction_fingerprint"] = row.fingerprint
+                                    self._compaction_jobs_done.add(
+                                        (str(run.conversation_id), out_fp)
+                                    )
+                                    self._compaction_jobs_done.add(job_key)
+                                except Exception:
+                                    self._compaction_jobs_done.add(job_key)
 
         # Recompute aux_calls from the central port (source of truth).
         run_recs = [r for r in self.call_port.records() if r.run_id == str(run_id)]
         aux_calls = sum(1 for r in run_recs if r.phase != "main" and not r.phase.startswith("main"))
+        port_summary = self.call_port.summary()
         working["aux_calls"] = aux_calls
         working["call_port_summary"] = {
             "calls": len(run_recs),
+            "main_calls": sum(1 for r in run_recs if r.phase.startswith("main")),
+            "aux_calls": aux_calls,
+            "embedding_calls": sum(
+                1 for r in run_recs if r.kind == "embedding" or r.phase.startswith("embed")
+            ),
+            "error_calls": sum(1 for r in run_recs if not r.ok or r.error),
+            "retry_calls": sum(1 for r in run_recs if r.kind == "retry" or r.attempt > 1),
+            "cost_usd_total": port_summary.get("cost_usd_total"),
             "by_phase": {
                 p: sum(1 for r in run_recs if r.phase == p)
                 for p in sorted({r.phase for r in run_recs})

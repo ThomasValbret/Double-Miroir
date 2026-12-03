@@ -34,6 +34,48 @@ def split_history(
     return items[:-recent_keep], items[-recent_keep:]
 
 
+def useful_compaction_delta(
+    delta_ids: Sequence[str],
+    *,
+    recent_keep: int,
+    min_delta: int | None = None,
+) -> bool:
+    """True when the uncovered suffix is large enough to justify a delta LLM call."""
+    if not delta_ids:
+        return False
+    threshold = (
+        int(min_delta)
+        if min_delta is not None
+        else max(2, int(recent_keep) // 2 or 2)
+    )
+    return len(delta_ids) >= threshold
+
+
+def pending_compaction_ids(
+    *,
+    old_messages: Sequence[Message],
+    prefix_ok: bool,
+    exact_match: bool,
+    delta_ids: Sequence[str],
+    recent_keep: int,
+    min_delta: int | None = None,
+) -> list[str]:
+    """Choose which message ids (if any) need a background compaction job.
+
+    - Exact checkpoint match → nothing (no empty-suffix rewrite).
+    - Prefix match → only a useful uncovered suffix.
+    - No valid checkpoint → full old set (pressure path).
+    """
+    if not old_messages:
+        return []
+    if exact_match:
+        return []
+    if prefix_ok:
+        ids = [str(x) for x in delta_ids if x]
+        return ids if useful_compaction_delta(ids, recent_keep=recent_keep, min_delta=min_delta) else []
+    return [str(m.id) for m in old_messages]
+
+
 def _history_fingerprint(messages: Sequence[Message]) -> str:
     return content_key(
         *[(str(m.id), m.role.value, m.content) for m in messages],
