@@ -160,6 +160,10 @@ class DocumentStatus:
         }
 
 
+# Soft per-call ceiling for exhaustive observation (sous-lot).
+EXHAUSTIVE_BATCH_SIZE = 48
+
+
 @dataclass
 class CoverageReport:
     question: str
@@ -173,7 +177,7 @@ class CoverageReport:
     total_chars: int
     budget_chars: int
     window_exceeded: bool
-    # Lot 5: document ledger (denominator = corpus aimed)
+    # Document ledger — denominator = aimed corpus size (code count, never lexical).
     documents_total: int = 0
     documents_processed: int = 0
     documents_pending: int = 0
@@ -181,6 +185,9 @@ class CoverageReport:
     document_statuses: list[DocumentStatus] = field(default_factory=list)
     partial: bool = False
     remaining_note: str = ""
+    resume_cursor: str | None = None
+    stop_reason: str = ""
+    batch_size: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -202,6 +209,9 @@ class CoverageReport:
             "document_statuses": [d.to_dict() for d in self.document_statuses],
             "partial": self.partial,
             "remaining_note": self.remaining_note,
+            "resume_cursor": self.resume_cursor,
+            "stop_reason": self.stop_reason,
+            "batch_size": self.batch_size,
         }
 
 
@@ -508,11 +518,23 @@ class CorpusService:
         mode: str = "targeted",
         budget_chars: int = 8_000,
         selected_source_ids: list[str] | None = None,
+        resume_cursor: str | None = None,
+        batch_size: int | None = None,
+        prior_statuses: list[DocumentStatus] | dict[str, DocumentStatus] | None = None,
     ) -> CoverageReport:
-        """Targeted answer or exhaustive comparison with document + aspect coverage."""
+        """Targeted best-passages or exhaustive sublot walk with honest document ledger.
+
+        - One status row per aimed document/revision.
+        - Treated only if actually observed in this pass (or prior_statuses).
+        - Ranking / limit / budget → pending + motif (never fake 100%).
+        - Illisible ≠ « traité sans élément pertinent ».
+        - Denominators are code counts over the aimed set, not lexical scores.
+        """
         if mode not in {"targeted", "exhaustive"}:
             mode = "targeted"
-        budget = budget_chars if mode == "targeted" else max(budget_chars, 24_000)
+        if actor != profile_id:
+            raise IsolationError("Corpus synthesize ACL: actor must equal profile_id")
+
         allow = set(selected_source_ids) if selected_source_ids is not None else None
         corpus = [
             e
@@ -523,23 +545,52 @@ class CorpusService:
             or str(e.metadata.get("project_source_id") or "") in allow
             or str(e.id) in allow
         ]
-        # Exhaustive aims at every document; targeted only scores hits under budget.
-        hit_limit = 48 if mode == "exhaustive" else 12
-        hits = self.retrieve(
-            actor=actor,
-            profile_id=profile_id,
-            project_id=project_id,
-            query=question,
-            budget_chars=budget,
-            limit=hit_limit,
-            selected_source_ids=selected_source_ids,
-        )
-        hit_ids = {h.entry_id for h in hits}
-        hit_by_source = {
-            (h.source_id or (str(h.attachment_id) if h.attachment_id else str(h.entry_id))): h
-            for h in hits
-        }
+        # Stable order → deterministic sous-lots / reprise.
+        corpus.sort(key=lambda e: (e.path or "", e.title or "", e.source_id, e.digest))
 
+        prior_map = self._prior_status_map(prior_statuses)
+        if mode == "targeted":
+            return self._synthesize_targeted(
+                actor=actor,
+                profile_id=profile_id,
+                project_id=project_id,
+                question=question,
+                budget_chars=budget_chars,
+                selected_source_ids=selected_source_ids,
+                corpus=corpus,
+                prior_map=prior_map,
+            )
+        return self._synthesize_exhaustive(
+            question=question,
+            budget_chars=max(budget_chars, 1),
+            corpus=corpus,
+            resume_cursor=resume_cursor,
+            batch_size=batch_size if batch_size is not None else EXHAUSTIVE_BATCH_SIZE,
+            prior_map=prior_map,
+        )
+
+    def _prior_status_map(
+        self,
+        prior_statuses: list[DocumentStatus] | dict[str, DocumentStatus] | None,
+    ) -> dict[str, DocumentStatus]:
+        if not prior_statuses:
+            return {}
+        if isinstance(prior_statuses, dict):
+            return {str(k): v for k, v in prior_statuses.items()}
+        out: dict[str, DocumentStatus] = {}
+        for row in prior_statuses:
+            key = self._status_key(row.source_id, row.digest)
+            out[key] = row
+            out[row.source_id] = row
+        return out
+
+    @staticmethod
+    def _status_key(source_id: str, digest: str) -> str:
+        return f"{source_id}@{digest or ''}"
+
+    def _aspects_and_conflicts(
+        self, question: str, hits: list[CorpusHit]
+    ) -> tuple[float, list[str], list[str], list[dict[str, Any]]]:
         matrix = empty_matrix(question)
         for hit in hits:
             for aspect in match_aspects(hit.text, matrix.aspects):
@@ -557,23 +608,98 @@ class CorpusService:
         }
         required = [a.key for a in matrix.aspects if a.required]
         gaps = [k for k in required if k not in covered]
-        conflicts = self._detect_conflicts(hits)
+        return matrix.coverage_ratio(), sorted(covered), gaps, self._detect_conflicts(hits)
 
-        # Document ledger — one row per aimed document/revision.
-        statuses: list[DocumentStatus] = []
-        processed = 0
-        pending = 0
-        unreadables: list[dict[str, Any]] = []
-        chars_used = sum(len(h.text) for h in hits)
-        budget_exhausted = chars_used >= budget or (
-            mode == "exhaustive" and len(hit_ids) < len(
-                [e for e in corpus if e.revoked_at is None and not e.metadata.get("unreadable")]
+    def _finalize_ledger(
+        self,
+        *,
+        question: str,
+        mode: str,
+        hits: list[CorpusHit],
+        statuses: list[DocumentStatus],
+        unreadables: list[dict[str, Any]],
+        budget: int,
+        chars_used: int,
+        resume_cursor: str | None,
+        stop_reason: str,
+        batch_size: int,
+    ) -> CoverageReport:
+        processed = sum(1 for s in statuses if s.status != DOC_PENDING)
+        pending = sum(1 for s in statuses if s.status == DOC_PENDING)
+        total_docs = len(statuses)
+        # Denominator = aimed set size (code). Never 100% while pending remain.
+        doc_ratio = (processed / total_docs) if total_docs else 0.0
+        if pending > 0:
+            doc_ratio = min(doc_ratio, (total_docs - pending) / total_docs)
+            if doc_ratio >= 1.0:
+                doc_ratio = (total_docs - pending) / total_docs
+        aspect_ratio, covered, gaps, conflicts = self._aspects_and_conflicts(question, hits)
+        remaining = ""
+        if pending:
+            remaining = (
+                f"{pending}/{total_docs} documents non traités"
+                + (f" ({stop_reason})" if stop_reason else "")
+                + (f" — reprise cursor={resume_cursor}" if resume_cursor else "")
             )
-            and chars_used >= budget * 0.9
+        return CoverageReport(
+            question=question,
+            mode=mode,
+            coverage_ratio=aspect_ratio,
+            covered_aspects=covered,
+            gaps=gaps,
+            hits=hits,
+            conflicts=conflicts,
+            unreadables=unreadables,
+            total_chars=chars_used,
+            budget_chars=budget,
+            window_exceeded=chars_used >= budget,
+            documents_total=total_docs,
+            documents_processed=processed,
+            documents_pending=pending,
+            document_coverage_ratio=doc_ratio,
+            document_statuses=statuses,
+            partial=pending > 0,
+            remaining_note=remaining,
+            resume_cursor=resume_cursor,
+            stop_reason=stop_reason,
+            batch_size=batch_size,
         )
 
+    def _synthesize_targeted(
+        self,
+        *,
+        actor: UUID,
+        profile_id: UUID,
+        project_id: UUID | None,
+        question: str,
+        budget_chars: int,
+        selected_source_ids: list[str] | None,
+        corpus: list[CorpusEntry],
+        prior_map: dict[str, DocumentStatus],
+    ) -> CoverageReport:
+        """Ciblé = meilleurs passages sous budget ; le reste reste non traité."""
+        budget = max(budget_chars, 1)
+        hits = self.retrieve(
+            actor=actor,
+            profile_id=profile_id,
+            project_id=project_id,
+            query=question,
+            budget_chars=budget,
+            limit=12,
+            selected_source_ids=selected_source_ids,
+        )
+        hit_ids = {h.entry_id for h in hits}
+        hit_sources = {
+            (h.source_id or (str(h.attachment_id) if h.attachment_id else str(h.entry_id)))
+            for h in hits
+        }
+        statuses: list[DocumentStatus] = []
+        unreadables: list[dict[str, Any]] = []
+        stop_reason = ""
         for entry in corpus:
             sid = entry.source_id
+            key = self._status_key(sid, entry.digest)
+            prior = prior_map.get(key) or prior_map.get(sid)
             if entry.revoked_at is not None:
                 statuses.append(
                     DocumentStatus(
@@ -582,9 +708,9 @@ class CorpusService:
                         path=entry.path,
                         digest=entry.digest,
                         status=DOC_REVOKED,
+                        note="source retirée",
                     )
                 )
-                processed += 1
                 continue
             if entry.metadata.get("unreadable"):
                 unreadables.append(entry.to_dict())
@@ -598,9 +724,8 @@ class CorpusService:
                         note=str(entry.metadata.get("error") or "unreadable"),
                     )
                 )
-                processed += 1
                 continue
-            if entry.id in hit_ids or sid in hit_by_source:
+            if entry.id in hit_ids or sid in hit_sources:
                 statuses.append(
                     DocumentStatus(
                         source_id=sid,
@@ -608,27 +733,140 @@ class CorpusService:
                         path=entry.path,
                         digest=entry.digest,
                         status=DOC_TREATED_WITH_PROOF,
-                        note="passage admitted",
+                        note="passage admis (classement ciblé)",
                     )
                 )
-                processed += 1
                 continue
-            # Under budget and scored but no lexical hit → treated without relevant element
-            # when we intentionally scanned it (exhaustive) and budget remained for it;
-            # otherwise pending.
-            if mode == "exhaustive" and not budget_exhausted:
+            if prior is not None and prior.status != DOC_PENDING:
                 statuses.append(
                     DocumentStatus(
                         source_id=sid,
                         title=entry.title,
                         path=entry.path,
                         digest=entry.digest,
-                        status=DOC_TREATED_NO_HIT,
-                        note="scanned, no relevant passage",
+                        status=prior.status,
+                        note=prior.note or "reprise statut antérieur",
+                        revision=prior.revision or entry.digest,
                     )
                 )
-                processed += 1
-            else:
+                continue
+            statuses.append(
+                DocumentStatus(
+                    source_id=sid,
+                    title=entry.title,
+                    path=entry.path,
+                    digest=entry.digest,
+                    status=DOC_PENDING,
+                    note="mode ciblé — hors classement / budget",
+                )
+            )
+            stop_reason = stop_reason or "classement_cible"
+        chars_used = sum(len(h.text) for h in hits)
+        if chars_used >= budget:
+            stop_reason = "budget"
+        return self._finalize_ledger(
+            question=question,
+            mode="targeted",
+            hits=hits,
+            statuses=statuses,
+            unreadables=unreadables,
+            budget=budget,
+            chars_used=chars_used,
+            resume_cursor=None,
+            stop_reason=stop_reason,
+            batch_size=12,
+        )
+
+    def _synthesize_exhaustive(
+        self,
+        *,
+        question: str,
+        budget_chars: int,
+        corpus: list[CorpusEntry],
+        resume_cursor: str | None,
+        batch_size: int,
+        prior_map: dict[str, DocumentStatus],
+    ) -> CoverageReport:
+        """Exhaustif = parcours ordonné par sous-lots, état par révision, fusion."""
+        budget = max(budget_chars, 1)
+        soft_cap = max(1, batch_size)
+        q_tokens = tokenize(question)
+        statuses: list[DocumentStatus] = []
+        unreadables: list[dict[str, Any]] = []
+        hits: list[CorpusHit] = []
+        conflict_pool: list[CorpusHit] = []
+        chars_used = 0
+        observed_readable = 0
+        stop_reason = ""
+        next_cursor: str | None = None
+        past_cursor = resume_cursor is None
+
+        for entry in corpus:
+            sid = entry.source_id
+            key = self._status_key(sid, entry.digest)
+            cursor_token = key
+            prior = prior_map.get(key) or prior_map.get(sid)
+
+            if not past_cursor:
+                # Seek resume point; cursor document is re-observed below.
+                if resume_cursor in {sid, key, entry.digest, str(entry.id)}:
+                    past_cursor = True
+                elif prior is not None and prior.status != DOC_PENDING:
+                    statuses.append(
+                        DocumentStatus(
+                            source_id=sid,
+                            title=entry.title,
+                            path=entry.path,
+                            digest=entry.digest,
+                            status=prior.status,
+                            note=prior.note or "sous-lot précédent",
+                            revision=prior.revision or entry.digest,
+                        )
+                    )
+                    continue
+                else:
+                    statuses.append(
+                        DocumentStatus(
+                            source_id=sid,
+                            title=entry.title,
+                            path=entry.path,
+                            digest=entry.digest,
+                            status=DOC_PENDING,
+                            note="en attente — avant curseur de reprise",
+                        )
+                    )
+                    continue
+
+            if entry.revoked_at is not None:
+                statuses.append(
+                    DocumentStatus(
+                        source_id=sid,
+                        title=entry.title,
+                        path=entry.path,
+                        digest=entry.digest,
+                        status=DOC_REVOKED,
+                        note="source retirée",
+                    )
+                )
+                continue
+
+            if entry.metadata.get("unreadable"):
+                # Illisible is observed as such — not « lu sans résultat ».
+                unreadables.append(entry.to_dict())
+                statuses.append(
+                    DocumentStatus(
+                        source_id=sid,
+                        title=entry.title,
+                        path=entry.path,
+                        digest=entry.digest,
+                        status=DOC_UNREADABLE,
+                        note=str(entry.metadata.get("error") or "unreadable"),
+                    )
+                )
+                continue
+
+            # Soft plafond sous-lot (readable docs only).
+            if observed_readable >= soft_cap:
                 statuses.append(
                     DocumentStatus(
                         source_id=sid,
@@ -636,44 +874,99 @@ class CorpusService:
                         path=entry.path,
                         digest=entry.digest,
                         status=DOC_PENDING,
-                        note="budget or ranking did not admit this document",
+                        note=f"plafond sous-lot ({soft_cap}) — non observé",
                     )
                 )
-                pending += 1
+                if next_cursor is None:
+                    next_cursor = cursor_token
+                stop_reason = stop_reason or "plafond_sous_lot"
+                continue
 
-        total_docs = len(statuses)
-        doc_ratio = (processed / total_docs) if total_docs else 0.0
-        # Never report 100% document coverage while pending remain.
-        if pending > 0 and doc_ratio >= 1.0:
-            doc_ratio = processed / max(1, total_docs)
-        partial = pending > 0 or (mode == "exhaustive" and budget_exhausted)
-        remaining = ""
-        if pending:
-            remaining = (
-                f"{pending}/{total_docs} documents en attente sous budget "
-                f"({budget} chars)."
+            remaining = budget - chars_used
+            if remaining <= 0:
+                statuses.append(
+                    DocumentStatus(
+                        source_id=sid,
+                        title=entry.title,
+                        path=entry.path,
+                        digest=entry.digest,
+                        status=DOC_PENDING,
+                        note="budget épuisé — non observé",
+                    )
+                )
+                if next_cursor is None:
+                    next_cursor = cursor_token
+                stop_reason = stop_reason or "budget"
+                continue
+
+            # Observe this revision under remaining budget.
+            observed_readable += 1
+            score = self._score(q_tokens, entry)
+            text = entry.text
+            truncated = False
+            if len(text) > remaining:
+                text = text[:remaining]
+                truncated = True
+            chars_used += len(text)
+
+            observed_hit = CorpusHit(
+                entry_id=entry.id,
+                title=entry.title,
+                path=entry.path,
+                text=text,
+                score=score,
+                digest=entry.digest,
+                attachment_id=entry.attachment_id,
+                source_kind=entry.source_kind,
+                source_id=entry.source_id,
+                truncated=truncated,
             )
+            if text.strip():
+                conflict_pool.append(observed_hit)
+            if score > 0 and text.strip():
+                hits.append(observed_hit)
+                statuses.append(
+                    DocumentStatus(
+                        source_id=sid,
+                        title=entry.title,
+                        path=entry.path,
+                        digest=entry.digest,
+                        status=DOC_TREATED_WITH_PROOF,
+                        note="passage observé et admis",
+                    )
+                )
+            else:
+                # Actually scanned this revision — no relevant element.
+                statuses.append(
+                    DocumentStatus(
+                        source_id=sid,
+                        title=entry.title,
+                        path=entry.path,
+                        digest=entry.digest,
+                        status=DOC_TREATED_NO_HIT,
+                        note="observé, aucun élément pertinent",
+                    )
+                )
 
-        return CoverageReport(
+            if chars_used >= budget and observed_readable < soft_cap:
+                # Budget may stop the remainder of the aimed set.
+                stop_reason = stop_reason or "budget"
+
+        report = self._finalize_ledger(
             question=question,
-            mode=mode,
-            coverage_ratio=matrix.coverage_ratio(),
-            covered_aspects=sorted(covered),
-            gaps=gaps,
+            mode="exhaustive",
             hits=hits,
-            conflicts=conflicts,
+            statuses=statuses,
             unreadables=unreadables,
-            total_chars=chars_used,
-            budget_chars=budget,
-            window_exceeded=chars_used >= budget,
-            documents_total=total_docs,
-            documents_processed=processed,
-            documents_pending=pending,
-            document_coverage_ratio=doc_ratio,
-            document_statuses=statuses,
-            partial=partial,
-            remaining_note=remaining,
+            budget=budget,
+            chars_used=chars_used,
+            resume_cursor=next_cursor,
+            stop_reason=stop_reason,
+            batch_size=soft_cap,
         )
+        # Conflicts across all observed revisions (not only ranked proof hits).
+        report.conflicts = self._detect_conflicts(conflict_pool or hits)
+        return report
 
     def revoke_source(
         self,
@@ -768,6 +1061,7 @@ class CorpusService:
         }
         if duplicate_of:
             meta["duplicate_of"] = duplicate_of
+        rel = str((record.provenance or {}).get("relative_path") or record.filename)
         entry = CorpusEntry(
             id=uuid4(),
             profile_id=record.profile_id,
@@ -775,7 +1069,7 @@ class CorpusService:
             source_kind="attachment",
             source_id=str(record.id),
             attachment_id=record.id,
-            path=record.filename,
+            path=rel,
             title=record.filename,
             text="",
             tokens="",
@@ -801,6 +1095,7 @@ class CorpusService:
         }
         if duplicate_of:
             meta["duplicate_of"] = duplicate_of
+        rel = str((record.provenance or {}).get("relative_path") or record.filename)
         entry = CorpusEntry(
             id=uuid4(),
             profile_id=record.profile_id,
@@ -808,10 +1103,10 @@ class CorpusService:
             source_kind="attachment",
             source_id=str(record.id),
             attachment_id=record.id,
-            path=record.filename,
+            path=rel,
             title=record.filename,
             text=text,
-            tokens=" ".join(tokenize(f"{record.filename} {text}")),
+            tokens=" ".join(tokenize(f"{rel} {text}")),
             digest=record.content_hash,
             byte_size=record.byte_size,
             metadata=meta,

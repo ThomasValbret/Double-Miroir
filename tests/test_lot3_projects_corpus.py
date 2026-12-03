@@ -96,43 +96,39 @@ def test_corpus_recipe_targeted_then_exhaustive(tmp_path: Path):
     project_id = uuid4()
 
     files: list[tuple[str, bytes, str]] = []
-    # Preuve disséminée + conflit numérique KEY
-    files.append(("notes/alpha.txt", b"Le secret ALPHA est 9173 dans le bunker nord.", "text/plain"))
-    files.append(("notes/beta.txt", b"TOTAL = 42\nKEY=10\nvoir aussi tableau.", "text/plain"))
-    files.append(("notes/gamma.txt", b"KEY=99\nConflit volontaire sur KEY.", "text/plain"))
-    files.append(("notes/dup.txt", b"Le secret ALPHA est 9173 dans le bunker nord.", "text/plain"))
-    # Tableaux CSV
+    # Prefixed paths: notes/tables before mass under exhaustive path order.
+    files.append(("00_notes/alpha.txt", b"Le secret ALPHA est 9173 dans le bunker nord.", "text/plain"))
+    files.append(("00_notes/beta.txt", b"TOTAL = 42\nKEY=10\nvoir aussi tableau.", "text/plain"))
+    files.append(("00_notes/gamma.txt", b"KEY=99\nConflit volontaire sur KEY.", "text/plain"))
+    files.append(("00_notes/dup.txt", b"Le secret ALPHA est 9173 dans le bunker nord.", "text/plain"))
     files.append(
         (
-            "tables/ventes.csv",
+            "01_tables/ventes.csv",
             b"region,amount\nnord,12\nsud,30\nest,0\n",
             "text/csv",
         )
     )
     files.append(
         (
-            "tables/stock.csv",
+            "01_tables/stock.csv",
             b"sku,qty\nA1,4\nB2,8\nC3,2\n",
             "text/csv",
         )
     )
-    # PDF texte minimal (header + stream text) — pipeline may stub; keep also .txt twin
     files.append(
         (
-            "docs/brief.txt",
+            "02_docs/brief.txt",
             ("Rapport PDF miroir\n" + ("filler line about coverage window\n" * 40)).encode(),
             "text/plain",
         )
     )
-    # Illisibles
-    files.append(("bin/noise.bin", bytes(range(256)) * 4, "application/octet-stream"))
-    files.append(("bin/empty.dat", b"", "application/octet-stream"))
-    # Masse pour dépasser la fenêtre
+    files.append(("03_bin/noise.bin", bytes(range(256)) * 4, "application/octet-stream"))
+    files.append(("03_bin/empty.dat", b"", "application/octet-stream"))
     for i in range(40):
         body = f"doc-{i}\n" + ("lorem ipsum corpus window overflow " * 80) + f"\ntag={i}\n"
         if i == 17:
             body += "SECRET_DISSEMINATED=alpha-9173\n"
-        files.append((f"mass/doc-{i:02d}.txt", body.encode(), "text/plain"))
+        files.append((f"99_mass/doc-{i:02d}.txt", body.encode(), "text/plain"))
 
     records = attachments.upload_many(
         actor=actor,
