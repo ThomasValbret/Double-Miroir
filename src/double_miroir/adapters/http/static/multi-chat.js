@@ -287,11 +287,31 @@
     if(!current(c)||!c.latest||c.action)return;
     c.action=true;host.state.sending=true;renderCycle(c);host.setChatError("");
     try{
-      const body={action:verb,revision:c.latest.revision};
-      if(intervention!==undefined)body.intervention=intervention;
-      c.latest=await host.api(path(c)+"/cycles/"+c.latest.id,{method:"POST",json:body});
-      if(!current(c))return;
-      if(intervention!==undefined){$("#chat-input").value="";host.clearComposerDraft(c.thread);host.autosizeChatInput();}
+      // The driver can commit a step receipt between the last poll and the
+      // click. Refresh the SAME cycle, never retarget the intent to a new one.
+      const observed=c.latest, url=path(c)+"/cycles/"+observed.id;
+      for(let attempt=0;attempt<3;attempt++){
+        const fresh=await host.api(url);if(!current(c))return;
+        c.latest=fresh;
+        if(!ACTIVE.has(fresh.status))throw Error("Le cycle s’est terminé avant la commande.");
+        if(verb==="stop"&&fresh.status==="STOPPING")return;
+        if(verb==="pause"&&["PAUSING","PAUSED"].includes(fresh.status))return;
+        if(verb==="resume"&&observed.status==="PAUSED"&&
+            (fresh.status!=="PAUSED"||fresh.cursor!==observed.cursor))
+          throw Error("Le point de reprise a changé. Vérifiez le cycle avant de reprendre.");
+        const body={action:verb,revision:fresh.revision};
+        if(intervention!==undefined)body.intervention=intervention;
+        try{
+          c.latest=await host.api(url,{method:"POST",json:body});
+          if(!current(c))return;
+          if(intervention!==undefined){$("#chat-input").value="";host.clearComposerDraft(c.thread);host.autosizeChatInput();}
+          break;
+        }catch(ex){
+          // A 409 is a definitive CAS rejection (no action committed), unlike
+          // an interrupted HTTP response. Only retry stop/pause on the same cycle.
+          if(ex.status!==409||!["stop","pause"].includes(verb)||attempt===2)throw ex;
+        }
+      }
     }catch(ex){host.setChatError(ex.message);}
     finally{c.action=false;host.state.sending=false;if(current(c)){renderCycle(c);await poll(c);}}
   }
