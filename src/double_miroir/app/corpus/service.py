@@ -520,6 +520,32 @@ class CorpusService:
             )
         return out
 
+    def documentary_entries(self, *, actor: UUID, profile_id: UUID,
+                            project_id: UUID | None, selected_source_ids: list[str]):
+        """Explicit admitted set only; never widen an empty selection."""
+        if actor != profile_id:
+            raise IsolationError("Corpus documentary ACL")
+        allowed=set(selected_source_ids)
+        selected=[]
+        for e in self._candidates(profile_id,project_id):
+            aliases={e.source_id,str(e.id),str(e.attachment_id or ""),
+                     str(e.metadata.get("project_source_id") or "")}
+            if not allowed.intersection(aliases) or e.revoked_at is not None:
+                continue
+            if str((e.metadata.get("rights") or {}).get("mode") or "read").lower() in {"deny","forbidden","none","blocked"}:
+                continue
+            selected.append(e)
+        # For reindexed connectors use the latest current revision, not all history.
+        latest={}
+        for e in sorted(selected,key=lambda e:(e.created_at,str(e.id))):
+            latest[e.source_id]=e
+        selected=sorted(latest.values(),key=lambda e:(e.path,e.source_id,str(e.id)))
+        matched=set()
+        for e in selected:
+            matched.update({e.source_id,str(e.id),str(e.attachment_id or ""),
+                            str(e.metadata.get("project_source_id") or "")})
+        return selected, sorted(allowed-matched)
+
     def synthesize(
         self,
         *,
@@ -711,7 +737,9 @@ class CorpusService:
         for entry in corpus:
             sid = entry.source_id
             key = self._status_key(sid, entry.digest)
-            prior = prior_map.get(key) or prior_map.get(sid)
+            prior = prior_map.get(key)
+            if prior is not None and (prior.revision or prior.digest)!=entry.digest:
+                prior=None
             if entry.revoked_at is not None:
                 statuses.append(
                     DocumentStatus(
@@ -819,6 +847,11 @@ class CorpusService:
             cursor_token = key
             prior = prior_map.get(key) or prior_map.get(sid)
 
+            if entry.revoked_at is not None:
+                statuses.append(DocumentStatus(source_id=sid,title=entry.title,path=entry.path,
+                    digest=entry.digest,status=DOC_REVOKED,note="source retirée"))
+                continue
+
             if not past_cursor:
                 # Seek resume point; cursor document is re-observed below.
                 if resume_cursor in {sid, key, entry.digest, str(entry.id)}:
@@ -920,6 +953,12 @@ class CorpusService:
                 text = text[:remaining]
                 truncated = True
             chars_used += len(text)
+            if truncated:
+                statuses.append(DocumentStatus(source_id=sid,title=entry.title,path=entry.path,
+                    digest=entry.digest,status=DOC_PENDING,note="document partiellement lu — reprendre la révision"))
+                next_cursor=next_cursor or cursor_token
+                stop_reason=stop_reason or "budget"
+                continue
 
             observed_hit = CorpusHit(
                 entry_id=entry.id,
