@@ -1423,6 +1423,11 @@ class ConversationService:
             effort_norm, provider=pack.provider, model=pack.model
         )
         working["effort_resolved"] = resolved_effort.as_dict()
+        from double_miroir.adapters.providers.wire_options import filter_request_options
+        effort_wire = filter_request_options(pack, resolved_effort.wire, refuse_unsupported=False)
+        effort_wire.pop("output_effort", None)  # no corresponding adapter serialization
+        effort_wire.update(preferences.get("native_wire") or {})
+        working["effort_resolved"]["wire_keys"] = sorted(effort_wire)
         working["connection_id"] = str(conn.id) if conn else None
         working["connection_revision"] = int(conn.revision) if conn else None
         working["gateway_bind_key"] = bind_key
@@ -1655,9 +1660,9 @@ class ConversationService:
             "fits": gen_budget.fits,
             "effort": effort_norm,
             "effort_resolved": resolved_effort.resolved,
-            "effort_wire": {**dict(resolved_effort.wire), **(preferences.get("native_wire") or {})},
+            "effort_wire": effort_wire,
             "native_max_output": native_max,
-            "effort_display": dict(resolved_effort.display),
+            "effort_display": {**dict(resolved_effort.display), "native_overrides": preferences.get("native_settings") or {}},
             "memory_policy": mem_policy.as_dict(),
         }
         if worker_mode:

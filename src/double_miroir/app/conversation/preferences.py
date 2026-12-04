@@ -138,6 +138,12 @@ class ChatPreferences:
                 result[k] = min(old, native[k]) if old is not None and k != "temperature" else native[k]
         if result["temperature"] is not None and (not pack.capabilities.supports_temperature or (pack.provider=="anthropic" and result["temperature"]>1)):
             raise DomainError("Temperature unsupported by selected model; reset the override")
+        from double_miroir.app.effort.resolve import resolve_effort
+        from double_miroir.adapters.providers.wire_options import filter_request_options
+        inherited_wire = filter_request_options(pack, resolve_effort(effort, provider=pack.provider, model=pack.model).wire,
+                                                refuse_unsupported=False)
+        if result["temperature"] is not None and (inherited_wire.get("thinking") or inherited_wire.get("reasoning_effort")):
+            raise DomainError("Temperature incompatible with selected reasoning mode")
         if pack.provider == "anthropic" and result["temperature"] is not None and "top_p" in native:
             raise DomainError("Anthropic: reset inherited temperature before setting top_p")
         return {"thread_revision":thread["revision"],"profile_revision":profile["revision"],

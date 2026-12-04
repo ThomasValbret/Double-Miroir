@@ -14,7 +14,7 @@ from double_miroir.domain.errors import DomainError
 class NativeModelSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     temperature: float | None = Field(default=None, ge=0, le=2, allow_inf_nan=False)
-    top_p: float | None = Field(default=None, gt=0, le=1, allow_inf_nan=False)
+    top_p: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
     top_k: int | None = Field(default=None, ge=1, le=1000, strict=True)
     frequency_penalty: float | None = Field(default=None, ge=-2, le=2, allow_inf_nan=False)
     presence_penalty: float | None = Field(default=None, ge=-2, le=2, allow_inf_nan=False)
@@ -23,7 +23,7 @@ class NativeModelSettings(BaseModel):
     reasoning_budget: int | None = Field(default=None, ge=128, le=32768, strict=True)
     max_context_tokens: int | None = Field(default=None, ge=1024, le=10_000_000, strict=True)
     max_prompt_tokens: int | None = Field(default=None, ge=128, le=10_000_000, strict=True)
-    max_output_tokens: int | None = Field(default=None, ge=1, le=10_000_000, strict=True)
+    max_output_tokens: int | None = Field(default=None, ge=64, le=10_000_000, strict=True)
 
 
 SAMPLING_FIELDS = frozenset({"top_p", "top_k", "frequency_penalty", "presence_penalty", "seed"})
@@ -44,7 +44,7 @@ def capability_matrix(pack):
     elif p == "anthropic" and c.supports_temperature and m.startswith("claude-3"):
         number("top_p", 0, 1)
         number("top_k", 1, 1000, True)
-    elif p == "gemini" and re.match(r"^gemini-(2\.0|2\.5)-(flash|pro)(?:-|$)", m):
+    elif p == "gemini" and re.match(r"^gemini-(2\.0|2\.5)-(flash|pro)(?:$|-\d{3}$)", m):
         number("top_p", 0, 1)
         number("seed", 0, 2147483647, True)
         if m.startswith("gemini-2.0-flash"):
@@ -54,11 +54,12 @@ def capability_matrix(pack):
     if p == "anthropic" and c.supports_thinking and re.match(r"^(claude-3-7-sonnet|claude-sonnet-4|claude-opus-4)(?:$|-\d{8}$)", m):
         number("reasoning_budget", 1024, min(32768, (c.max_output_tokens or 32769)-1), True)
     elif p == "gemini" and c.supports_thinking and m.startswith("gemini-2.5-"):
-        if re.match(r"^gemini-2\.5-(flash|pro)(?:$|-\d|-preview)", m) or m in {"gemini-2.5-flash", "gemini-2.5-pro"}:
+        if re.match(r"^gemini-2\.5-(flash|pro)(?:$|-\d{3}$)", m):
             number("reasoning_budget", 128, 24576 if "flash" in m else 32768, True)
     number("max_context_tokens", 1024, c.context_tokens or 8192, True)
     number("max_prompt_tokens", 128, c.context_tokens or 8192, True)
-    number("max_output_tokens", 1, c.max_output_tokens or c.context_tokens or 8192, True)
+    if (c.max_output_tokens or c.context_tokens or 8192) >= 64:
+        number("max_output_tokens", 64, c.max_output_tokens or c.context_tokens or 8192, True)
     return matrix
 
 

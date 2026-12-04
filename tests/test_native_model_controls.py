@@ -67,3 +67,25 @@ def test_pg_native_model_settings_are_isolated_and_frozen(monkeypatch,tmp_path):
     assert c2.get(beta,headers=auth).json()["model_settings"]=={"temperature":0.9,"max_output_tokens":256}
     assert patch(beta,2,{"temperature":None,"max_output_tokens":None}).status_code==200
     assert c.get(beta,headers=auth).json()["model_settings"]=={}
+
+
+def test_native_anthropic_gemini_body_and_no_widening():
+    from double_miroir.adapters.providers.anthropic import AnthropicProvider
+    from double_miroir.adapters.providers.gemini import GeminiProvider
+    from double_miroir.app.generation.ceiling import resolve_generation_budget
+    messages=[{"role":"user","content":"hello"}]
+    pack=anthropic_pack(model="claude-3-haiku-20240307")
+    a=AnthropicProvider(pack=pack,api_key="fixture")
+    opts=explicit_wire(pack,validate_native(pack,{"top_p":0.8,"top_k":5}))
+    body=a._body(messages,stream=True,temperature=0.4,max_tokens=256,tools=None,options=opts)
+    assert body["top_p"]==0.8 and body["top_k"]==5 and "temperature" not in body
+    pack=gemini_pack(model="gemini-2.5-pro")
+    g=GeminiProvider(pack=pack,api_key="fixture")
+    opts=explicit_wire(pack,validate_native(pack,{"top_p":0.8,"seed":9,"reasoning_budget":1024}))
+    body=g._body(messages,temperature=0.4,max_tokens=2048,tools=None,options=opts)
+    gen=body["generationConfig"]
+    assert gen["topP"]==0.8 and gen["seed"]==9 and gen["thinkingConfig"]["thinkingBudget"]==1024
+    assert "top_p" not in gen
+    assert not resolve_generation_budget(context_tokens=8192,provider_max_output=32).fits
+    with pytest.raises(DomainError):
+        validate_native(pack,{"max_output_tokens":32})

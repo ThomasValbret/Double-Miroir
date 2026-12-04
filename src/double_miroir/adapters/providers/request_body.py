@@ -355,7 +355,9 @@ def prepare_request_body(
         envelope["max_tokens"] = int(max_tokens)
         if (native.get("kind") or "") == "gemini":
             envelope["maxOutputTokens"] = int(max_tokens)
-    if temperature is not None:
+    has_thinking = bool(clean_opts.get("thinking") or clean_opts.get("reasoning_effort"))
+    anthropic_sampling = native.get("kind") == "anthropic" and "top_p" in clean_opts
+    if temperature is not None and not has_thinking and not anthropic_sampling:
         envelope["temperature"] = float(temperature)
     if tools_wire:
         envelope["tools"] = True  # flag only in envelope meta; full tools counted apart

@@ -40,6 +40,7 @@
       }
       $("#thread-system-reset").disabled=false;
       $("#thread-native-reset").disabled=false;
+      $("#thread-legacy-reset").hidden=!["temperature","max_context_tokens","max_prompt_tokens"].some(k=>row[k]!=null);
       const box=$("#thread-native-controls");box.replaceChildren();
       for(const [key,label] of Object.entries(nativeLabels)){
         const spec=d.native_controls?.[key];if(!spec)continue;
@@ -53,8 +54,9 @@
         input.addEventListener("change",()=>{if(input.checkValidity())enqueueModel(path,key,input.value===""?null:spec.choices?input.value:Number(input.value));});
         wrap.append(input);box.append(wrap);
       }
-      $("#thread-temperature").placeholder=d.supports_temperature===false?"Non accepté":("Défaut harnais : "+(d.temperature??"inconnu"));
-      $("#thread-max-context").placeholder=d.context_tokens??"Inconnu";
+      $("#thread-temperature").placeholder=d.supports_temperature===false?"Non accepté":(row.temperature!=null?"Hérité du fil : "+row.temperature:"Défaut harnais : "+(d.temperature??"inconnu"));
+      $("#thread-max-context").placeholder=row.max_context_tokens!=null?"Hérité du fil : "+row.max_context_tokens:d.context_tokens??"Inconnu";
+      $("#thread-max-prompt").placeholder=row.max_prompt_tokens!=null?"Hérité du fil : "+row.max_prompt_tokens:"Automatique";
       $("#thread-model-defaults").textContent="Défauts déclarés : fenêtre "+(d.context_tokens??"inconnue")+
         " · sortie "+(d.max_output_tokens??"selon fenêtre")+" · température "+(d.temperature??"non applicable")+
         ". Une limite personnalisée ne peut agrandir le modèle.";
@@ -64,7 +66,7 @@
   function disableThread(){
     for(const id of Object.keys(threadFields)){$("#"+id).disabled=true;$("#"+id).value="";}
     $("#thread-system-reset").disabled=true;
-    $("#thread-native-reset").disabled=true;$("#thread-native-controls").replaceChildren();
+    $("#thread-native-reset").disabled=true;$("#thread-legacy-reset").hidden=true;$("#thread-native-controls").replaceChildren();
     $("#thread-model-defaults").textContent="";
   }
   async function load(path,withDefaults=false){
@@ -198,9 +200,13 @@
       $("#thread-system-prompt").value=e.row?.defaults?.system_prompt||"";
       enqueue(current,{system_prompt:null},0);
     });
+    $("#thread-legacy-reset").addEventListener("click",()=>{
+      if(!current)return;enqueue(current,{temperature:null,max_context_tokens:null,max_prompt_tokens:null},0);
+      $("#thread-legacy-reset").hidden=true;
+    });
     $("#thread-native-reset").addEventListener("click",()=>{
       if(!current)return;const e=entry(current);
-      for(const key of Object.keys(e.row?.model_settings||{}))enqueueModel(current,key,null);
+      for(const key of new Set([...Object.keys(e.row?.model_settings||{}),...Object.keys(e.pending.__model_patch||{})]))enqueueModel(current,key,null);
       for(const [key,id] of Object.entries(nativeFields))$("#"+id).value="";
       $("#thread-native-controls").querySelectorAll("input,select").forEach(el=>el.value="");
     });
