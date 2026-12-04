@@ -299,9 +299,12 @@ class RecoveryBundle:
 
 
 def _aspect_keys_for_text(text: str, aspects: list[CoverageAspect]) -> list[str]:
+    from double_miroir.app.research.investigation import matched_aspects
     lower = (text or "").lower()
-    keys: list[str] = []
+    keys: list[str] = [a.key for a in matched_aspects(text, [a for a in aspects if a.key.startswith("facet:")])]
     for aspect in aspects:
+        if aspect.key.startswith("facet:"):
+            continue
         if aspect.key == "aspect:overall":
             if text.strip():
                 keys.append(aspect.key)

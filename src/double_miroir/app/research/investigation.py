@@ -120,7 +120,7 @@ def assessment(matrix, sources, contradictions=()):
         unique={str(r["source_id"]):r for r in rows}
         read=[r for r in unique.values() if source_quality(r)=="page_read"]
         groups=sorted({publisher_group(str(r.get("uri") or "")) for r in read}-{""})
-        conflict=any(str(r["source_id"]) in conflicts for r in read)
+        conflict=any(str(r["source_id"]) in conflicts for r in unique.values())
         status=("contested" if conflict else "diverse_candidates" if len(groups)>=2 else
                 "single_publisher" if read else "discovery_only" if unique else "uncovered")
         facets.append({"key":a.key,"label":a.label,"status":status,"candidate_count":len(unique),
@@ -146,3 +146,42 @@ def next_step(plan,offset,report):
     priority={"uncovered":4,"discovery_only":3,"contested":3,"single_publisher":2,"diverse_candidates":0}
     ranks={f["key"]:priority[f["status"]] for f in report["facets"]}
     return max(range(offset,len(plan)),key=lambda i:(ranks.get(plan[i].get("gap"),1),-i))
+
+
+def merge_plan(question,families,facets,host_plan,advice):
+    """Model proposes bounded query variants; host preserves mandate and controls scope."""
+    if not isinstance(advice,dict) or not isinstance(advice.get("axes"),list):
+        return host_plan,0
+    qwords=tokens(question)
+    allowed=set(families) & {"web_public","web_crawl"}
+    proposed=[]
+    seen={(s["family"]," ".join(s["query"].casefold().split())) for s in host_plan}
+    for row in advice["axes"][:8]:
+        if not isinstance(row,dict):
+            continue
+        family=row.get("family")
+        query=row.get("query")
+        label=row.get("label")
+        if (not isinstance(family,str) or family not in allowed or
+                not isinstance(query,str) or not isinstance(label,str)):
+            continue
+        query=" ".join(query.split())
+        if not query or len(query)>360 or not (tokens(query)&qwords):
+            continue
+        if any(s in query.lower() for s in ("http://","https://","file://","localhost","127.0.0.1")):
+            continue
+        key=(family,query.casefold())
+        if key in seen:
+            continue
+        candidates=[(len(tokens(f.label)&tokens(label+" "+query)),f.key) for f in facets]
+        overlap,gap=max(candidates,default=(0,""))
+        if overlap==0:
+            continue
+        seen.add(key)
+        proposed.append({"family":family,"query":query,"gap":gap,"stop":"adaptive_gap",
+                         "variant":"model_proposal","prompt_meta":{"mode":"bounded_llm","prompt_id":"research.plan"}})
+    if not proposed:
+        return host_plan,0
+    first=[x for x in host_plan if x.get("gap")=="full_question"]
+    remaining=[x for x in host_plan if x.get("gap")!="full_question"]
+    return (first+proposed+remaining)[:96],len(proposed)

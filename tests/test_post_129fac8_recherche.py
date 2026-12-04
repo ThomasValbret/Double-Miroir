@@ -353,7 +353,7 @@ def test_engine_down_and_zero_results_distinguished():
         set_public_backend(None)
 
 
-def test_budget_cancel_complete_outcomes_and_job_resume():
+def test_budget_cancel_complete_outcomes_and_job_resume(monkeypatch):
     research = DeepResearchService(
         evidence=EvidenceRegister(), workers=DurableWorkerStore()
     )
@@ -426,16 +426,27 @@ def test_budget_cancel_complete_outcomes_and_job_resume():
     assert payload["outcome"] == ResearchOutcome.ANNULATION.value
     assert payload.get("already_terminal") is False
 
-    # Cancel on already-complete job stays honest (no crash)
-    done = research.run(
-        "policy decides assembly hash",
-        profile_id=uuid4(),
-        families=["corpus"],
-        budget=ResearchBudget(max_queries=2, min_coverage=0.1),
-    )
+    # Complete a genuine two-publisher fixture, then prove cancellation cannot
+    # rewrite the completed outcome. Demo corpus must not satisfy coverage.
+    from double_miroir.domain.entities import Source, SourceKind, SourceSpan
+    def _two_publishers(family, query, **kwargs):
+        rows = []
+        for uri,text in [("https://a.example/atlas", "Atlas latency measured during a trial."),
+                         ("https://b.example/atlas", "Atlas latency reported in another benchmark.")]:
+            source = Source(uri=uri, title=uri, kind=SourceKind.WEB,
+                profile_id=kwargs.get("profile_id"), project_id=kwargs.get("project_id"),
+                metadata={"family":"web_public","provider":"page_fetch","stub":False})
+            rows.append((source,SourceSpan(source_id=source.id,start=0,end=len(text),text=text)))
+        return rows
+    monkeypatch.setattr("double_miroir.app.research.deep_search.search_family",_two_publishers)
+    done = research.run("Atlas latency", profile_id=uuid4(), families=["web_public"],
+        budget=ResearchBudget(max_queries=2, min_coverage=1.0))
+    assert done.stop_reason == StopReason.COVERAGE_MET
+    assert research.workers.get(done.job_id).status == WorkerStatus.COMPLETED
     done_payload = research.cancel(done.job_id)
-    assert done_payload["outcome"] == ResearchOutcome.ANNULATION.value
+    assert done_payload["outcome"] == ResearchOutcome.TERMINE.value
     assert done_payload.get("already_terminal") is True
+    assert research.get_result(done.job_id).stop_reason == StopReason.COVERAGE_MET
 
 
 def test_outcome_taxonomy_mapping():

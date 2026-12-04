@@ -186,6 +186,7 @@ class DeepResearchService:
         self._results: dict[UUID, DeepResearchResult] = {}
         self._cancelled: set[UUID] = set()
         self.cancel_run_check = None
+        self.plan_advisor = None
 
     def cancel(self, job_id: UUID) -> dict[str, Any]:
         """Mark a research job cancelled; durable trails stay readable."""
@@ -200,8 +201,10 @@ class DeepResearchService:
                 "outcome": ResearchOutcome.ANNULATION.value,
             }
         if job.status is WorkerStatus.COMPLETED:
+            result = self.get_result(job_id)
             return {"ok": False, "untrusted": True, "tool": "research.cancel",
-                    "job_id": str(job_id), "already_terminal": True, "error": "job_already_completed"}
+                    "job_id": str(job_id), "already_terminal": True, "error": "job_already_completed",
+                    "outcome": result.outcome.value if result is not None else "termine"}
         self._cancelled.add(job_id)
         mem = dict(job.working_memory or {})
         mem["stop_reason"] = StopReason.CANCELLED.value
@@ -255,7 +258,22 @@ class DeepResearchService:
         budget = (budget or self.default_budget).model_copy(deep=True)
         controller = ResearchCostController(budget, cost_tracker=self.costs, run_id=run_id)
 
-        proposed_plan = diversify_query_plan(question, families=families or list(DEFAULT_FAMILIES))
+        chosen_families = list(dict.fromkeys(families or DEFAULT_FAMILIES))
+        proposed_plan = diversify_query_plan(question, families=chosen_families)
+        facets = aspects_for(question)
+        planning = {"mode": "host_deterministic", "accepted": 0}
+        if (job_id is None and run_id is not None and callable(self.plan_advisor)
+                and budget.max_queries > 1 and budget.max_steps > 1):
+            try:
+                from double_miroir.app.research.investigation import merge_plan
+                advice = self.plan_advisor(run_id, question, chosen_families,
+                                           proposed_plan, budget)
+                proposed_plan, accepted = merge_plan(question, chosen_families, facets,
+                                                      proposed_plan, advice)
+                planning = {"mode": "hybrid" if accepted else "host_deterministic",
+                            "accepted": accepted}
+            except Exception:
+                planning["fallback"] = "planner_unavailable"
         if job_id is not None:
             job = self.workers.get(job_id)
             if (job.profile_id, job.project_id) != (profile_id, project_id):
@@ -288,10 +306,10 @@ class DeepResearchService:
                 run_id=run_id,
                 profile_id=profile_id,
                 project_id=project_id,
-                working_memory={"plan": proposed_plan},
+                working_memory={"plan": proposed_plan, "planning": planning},
             )
             job = self.workers.resume(job.id)
-            matrix = empty_matrix(question, job_id=job.id, aspects=aspects_for(question))
+            matrix = empty_matrix(question, job_id=job.id, aspects=facets)
             plan_offset = 0
             evidence_ids = []
             families_used = []
@@ -303,6 +321,7 @@ class DeepResearchService:
         resumable = False
         source_rows: list[dict[str, Any]] = list(job.working_memory.get("source_rows") or [])
         query_log = list(job.working_memory.get("query_log") or [])
+        planning = dict(job.working_memory.get("planning") or planning)
         contradictions = [ResearchContradiction.model_validate(c)
                           for c in job.working_memory.get("contradictions", [])]
         seen_uris = {canonical_url(str(r.get("uri") or "")) for r in source_rows}
@@ -448,7 +467,7 @@ class DeepResearchService:
             # Detect contradictions among collected consulted texts.
             span_triples = []
             real_ids = {r["source_id"] for r in source_rows
-                        if source_quality(r) == "page_read" and r.get("matched_aspects")}
+                        if source_quality(r) != "demo" and r.get("matched_aspects")}
             for row in claim_rows:
                 if row["source_id"] not in real_ids:
                     continue
@@ -484,6 +503,7 @@ class DeepResearchService:
                 "matrix": matrix.model_dump(mode="json"),
                 "investigation": report,
                 "query_log": query_log,
+                "planning": planning,
                 "contradictions": [c.model_dump(mode="json") for c in contradictions],
                 "plan": plan,
                 "plan_offset": plan_offset,
@@ -541,7 +561,7 @@ class DeepResearchService:
                   "no_relevant_sources" if not relevant_rows else
                   "insufficient_diversity_or_unresolved_gaps" if not coverage_ready(report, controller.budget.min_coverage)
                   else "candidate_coverage_met")
-        report.update(detail=detail, live_source_count=len(real_rows),
+        report.update(detail=detail, planning=planning, live_source_count=len(real_rows),
                       relevant_source_count=len(relevant_rows), consulted_count=len(source_rows),
                       engine_unavailable=engine_down)
         outcome = classify_research_outcome(stop_reason, source_count=len(relevant_rows))
@@ -589,6 +609,7 @@ class DeepResearchService:
             "seen_uris": sorted(seen_uris),
             "investigation": report,
             "query_log": query_log,
+            "planning": planning,
             "stop_reason": stop_reason.value,
             "outcome": outcome.value,
             "backend": result.backend,

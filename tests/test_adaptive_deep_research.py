@@ -95,3 +95,44 @@ def test_citation_requires_exact_read_and_scope():
     citation=stack.invoker.invoke("evidence.cite",payload,run_id=run).output
     assert citation["ok"] and citation["verification"]=="exact_quote_only"
     assert not stack.invoker.invoke("evidence.cite",{**payload,"run_id":str(uuid4())},run_id=uuid4()).output["ok"]
+
+
+def test_model_planner_cannot_change_family_or_lose_topic():
+    from double_miroir.app.research.investigation import aspects_for, merge_plan
+    from double_miroir.app.research.sources import diversify_query_plan
+    q="Atlas latency; memory consumption"
+    plan=diversify_query_plan(q,families=["web_public"])
+    advice={"axes":[{"family":"web_public","query":"Atlas memory consumption benchmark",
+                     "label":"memory consumption"},
+                    {"family":"connector","query":"Atlas private notes","label":"Atlas"},
+                    {"family":"web_public","query":"unrelated recipe","label":"recipe"}]}
+    merged,n=merge_plan(q,["web_public"],aspects_for(q),plan,advice)
+    assert n==1 and merged[0]==plan[0]
+    assert merged[1]["query"]=="Atlas memory consumption benchmark"
+    assert all(x["family"]=="web_public" for x in merged)
+    assert all(x in merged for x in plan)
+
+
+def test_chat_deep_planner_is_called_once(monkeypatch):
+    from uuid import uuid4
+    from double_miroir.adapters.providers.base import CompletionResult
+    from double_miroir.adapters.providers.mock_alpha import MockAlphaProvider
+    from double_miroir.app.conversation.service import ConversationService
+    from double_miroir.app.conversation.inference import ChatInferenceConfig
+    def complete(self,request):
+        return CompletionResult(text='{"axes":[{"label":"Atlas latency","family":"web_public","query":"Atlas latency benchmark"}]}',
+                                usage={"input_tokens":20,"output_tokens":20})
+    monkeypatch.setattr(MockAlphaProvider,"complete",complete)
+    monkeypatch.setattr(deep_search,"search_family",lambda *a,**kw:[])
+    svc=ConversationService(inference=ChatInferenceConfig(enable_async_memory=False,
+        enable_compaction=False,enable_intake_aux=False))
+    owner,_=svc.bootstrap_profile(email=f"research-{uuid4()}@test.local",display_name="Test")
+    conv=svc.create_conversation(profile_id=owner.id)
+    run,_=svc.send_message(conversation_id=conv.id,actor=owner.id,
+        content="Recherche approfondie sur Atlas latency",provider="mock-alpha",start_executor=False)
+    list(svc.stream_run(run.id))
+    work=svc.orchestrator.working_memory(run.id)
+    assert work["research_planner_status"]=="proposal_received"
+    assert sum(r.phase=="research.plan" for r in svc.call_port.records() if r.run_id==str(run.id))==1
+    outputs=[o["output"] for o in work.get("tool_observations",[]) if o["tool"]=="research.deep" and o.get("ok")]
+    assert outputs and outputs[0]["investigation"]["planning"]["mode"]=="hybrid"
