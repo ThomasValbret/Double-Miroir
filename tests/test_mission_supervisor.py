@@ -65,6 +65,8 @@ def test_postgres_inspection_is_read_only_and_mission_scoped(monkeypatch, tmp_pa
     assert data.status_code == 200, data.text
     assert data.json()["run_id"] == str(rid) and data.json()["candidate"] is None
     assert svc.get(owner.id, m.id) == m
+    summary = client.get(path + "?summary=1", headers=auth).json()
+    assert summary["run_id"] == str(rid) and "events" not in summary and "candidate" not in summary
     assert client.get(f"/missions/{another.id}/runs/{rid}", headers=auth).status_code == 404
     assert client.get(path).status_code == 401
     _, other_token = account()
@@ -162,8 +164,35 @@ def test_browser_chat_to_document_mission(monkeypatch, tmp_path):
             assert not any("/events" in url for method,url in requests)
             page.locator("#mission-chat").click()
             expect(page.locator("#chat-input")).to_have_value("Produce a short report")
+            expect(page.locator("#chat-log")).to_contain_text("Prepared the file")
             browser.close()
     finally:
         server.should_exit = True
         thread.join(timeout=10)
         sock.close()
+
+
+def test_postgres_operator_rejection_blocks_only_its_branch(monkeypatch, tmp_path):
+    app, owner, token, project, conv, _ = setup(monkeypatch, tmp_path)
+    svc = MissionService(app)
+    plan = [Objective(task="first", criterion="criterion", worker_mode="text"),
+            Objective(task="independent", criterion="criterion", worker_mode="text"),
+            Objective(task="dependent", criterion="criterion", worker_mode="text", depends_on=[0])]
+    spec = MissionSpec(conversation_id=conv.id, goal="reject", provider="mock-alpha",
+        max_cost_usd=1, objectives=plan, dag_parallelism=2)
+    m = svc.create(owner.id, spec)
+    m = svc.drive(owner.id, m.id, max_runs=2)
+    assert [s.status for s in m.dag_slots] == ["review","review","ready"]
+    client = TestClient(create_app(app))
+    auth = {"Authorization": f"Bearer {token}"}
+    path = f"/missions/{m.id}/reject"
+    assert client.post(path, headers=auth, json={"revision":m.revision-1,"note":"reject","objective_index":0}).status_code == 409
+    res = client.post(path, headers=auth, json={"revision":m.revision,"note":"Insufficient","objective_index":0})
+    assert res.status_code == 200, res.text
+    rejected = svc.get(owner.id, m.id)
+    assert rejected.dag_slots[0].status == "blocked" and rejected.dag_slots[1].status == "review"
+    assert rejected.dag_slots[0].detail == "operator_rejected: Insufficient"
+    accepted = svc.accept(owner.id, m.id, rejected.revision, "checked", objective_index=1)
+    assert accepted.status == "blocked" and len(accepted.acquired) == 1
+    assert svc.tick(owner.id, m.id) == accepted
+    assert len(accepted.run_ids) == 2

@@ -188,6 +188,8 @@ class MissionDagMixin:
             branch = self._branch(index)
             if action == "accept":
                 branch.accept(actor, mid, revision, note)
+            elif action == "reject":
+                branch.reject(actor, mid, revision, note)
             else:
                 branch.review(actor, mid, revision)
             return self.get(actor, mid)

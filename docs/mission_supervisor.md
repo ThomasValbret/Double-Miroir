@@ -2,7 +2,8 @@
 
 The embedded SPA now has a Missions tab and a Create mission button beside
 the chat. The latter copies the draft into a mandate without sending it or
-clearing the composer. The active conversation is the creation scope; the list
+clearing the composer. Returning to the chat reloads committed messages when
+no ordinary chat run is active, preserving the draft. The active conversation is the creation scope; the list
 defaults to that conversation, with an explicit all-my-threads filter.
 
 Create a mission with an explicit budget, principal and optional worker model,
@@ -11,7 +12,7 @@ cognitive and repair allocations, and step/time caps. Production objectives
 have structured output-file and CLI-case editors. The JSON array field for
 CLI arguments preserves argv boundaries; expected stdout includes newlines.
 Creation does not start inference. Explicit buttons propose/approve, advance,
-drive bounded waves, request reviews, accept with an operator note, opt in/out
+drive bounded waves, request reviews, accept or explicitly reject with an operator note, opt in/out
 of the scheduler, and cancel. Sequential uncommitted suffixes can be edited in
 the advanced JSON editor; the server enforces plan invariants. DAGs are immutable.
 
@@ -20,7 +21,10 @@ buttons locate predecessor nodes. States and receipts are server-owned. A node
 is accepted only when present in the accepted witnesses. Per-node allocation
 and mission reserved/settled costs are estimates, not live billing. Run
 inspection shows actual persisted steps/cost, sanitized journal events and
-the bounded complete candidate. The new GET /missions/{id}/runs/{run_id}
+the bounded complete candidate. A summary-only query refreshes the actual run
+state and cost without the journal. Explicit operator rejection blocks the
+selected objective, preserves its candidate, and cannot implicitly retry or
+satisfy its dependents. Independent branches remain eligible. The new GET /missions/{id}/runs/{run_id}
 requires a session, mission ownership, and linked run identity; it never
 starts a run or streams SSE. It does not expose raw prompts or tool inputs.
 

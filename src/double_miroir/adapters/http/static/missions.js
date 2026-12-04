@@ -2,7 +2,7 @@
 (() => {
   "use strict";
   let host, opened = false, epoch = 0, selected = null, current = null, timer = null;
-  let busy = false, reading = false, inspectorSeq = 0, inspectorDownload = null;
+  let busy = false, reading = false, inspectorSeq = 0, inspectorDownload = null, readSeq = 0;
   const $ = id => document.getElementById(id);
   const el = (tag, text, cls) => {
     const n = document.createElement(tag);
@@ -248,7 +248,7 @@
     if(busy||!current||!opened)return;
     if(confirmText&&!window.confirm(confirmText))return;
     const e=epoch,id=selected,revision=current.revision,token=host.state.token;
-    busy=true; error(""); status("Commande : "+action+"…");
+    busy=true; readSeq++; reading=false; error(""); status("Commande : "+action+"…");
     $("mission-detail").querySelectorAll("[data-mission-action]").forEach(b=>b.disabled=true);
     try {
       const result=await host.api(base(id)+"/"+action,{method:"POST",json:{revision,...body}});
@@ -276,6 +276,7 @@
     const summary=el("section",undefined,"mission-summary");
     summary.append(el("h2",m.spec.goal),el("p",(labels[m.status]||m.status)+" · révision "+m.revision+" · "+m.bound_provider+" / "+m.bound_model,"hint"));
     if(m.detail)summary.append(el("p",m.detail,"hint"));
+    summary.append(button("Ouvrir le fil de cette mission",()=>host.openMissionChat(m.spec.conversation_id,m.project_id).catch(ex=>error(ex.message))));
     const metrics=el("div",undefined,"mission-metrics");
     metrics.append(metric("Acceptés",(m.acquired||[]).length+"/"+m.spec.objectives.length),
       metric("Plafond",money(m.spec.max_cost_usd)),metric("Réservé",money(m.reserved_cost_usd)),metric("Coût soldé (estimé)",money(m.settled_cost_usd)));
@@ -327,17 +328,19 @@
       if(slot?.detail)n.append(el("p",slot.detail,"hint"));
       if(acquired)n.append(el("p","Réception : "+acquired.accepted_by,"hint"));
       const run=acquired?.run_id||slot?.active_run_id||(i===m.cursor?m.active_run_id:null);
-      if(run)n.append(button("Inspecter le run",()=>inspectRun(run)));
+      if(run){const live=el("p","État du run à actualiser…","hint");live.dataset.runStatus=run;n.append(live,button("Inspecter le run",()=>inspectRun(run)));}
       const proofs=(m.production_receipts||[]).filter(p=>p.objective_index===i);
       for(const proof of proofs)n.append(proofPanel(proof));
       if(st==="review"){
         const body=m.spec.dag_parallelism?{objective_index:i}:{};
         if(!o.production)n.append(actionButton("Revue cognitive","review",body,"Utiliser le budget cognitif restant pour cette revue ?"));
+        const note=textarea("",2);note.placeholder="Justification de réception ou de rejet";n.append(note);
         if(!o.production||proofs.some(p=>p.run_id===run&&p.status==="pass")){
-          const note=textarea("",2);note.placeholder="Justification de réception";
           const b=button("Accepter",()=>{if(!note.value.trim()){error("Justification obligatoire.");return;}act("accept",{...body,note:note.value.trim()});});
-          b.dataset.missionAction="accept";b.disabled=busy;n.append(note,b);
+          b.dataset.missionAction="accept";b.disabled=busy;n.append(b);
         }
+        const reject=button("Rejeter",()=>{if(!note.value.trim()){error("Justification obligatoire.");return;}act("reject",{...body,note:note.value.trim()},"Bloquer cet objectif sans relance automatique ?");});
+        reject.dataset.missionAction="reject";reject.disabled=busy;n.append(reject);
       }
       for(const a of (m.auxiliary||[]).filter(a=>a.cursor===i)){
         const d=el("details");d.append(el("summary",a.role+" · "+a.status+" · "+money(a.cost_usd)));
@@ -355,10 +358,10 @@
   }
   async function refresh(force=false) {
     if(!opened||reading||busy||!host.state.token)return;
-    const e=epoch;reading=true;
+    const e=epoch,seq=++readSeq;reading=true;
     try{
       const data=await host.api("/missions");
-      if(!valid(e))return;
+      if(!valid(e)||seq!==readSeq||busy)return;
       const conv=host.state.conversationId;
       $("mission-scope").textContent="Fil actif : "+(conv?conv.slice(0,8):"aucun");
       const list=data.filter(m=>$("mission-all").checked||m.spec.conversation_id===conv);
@@ -370,17 +373,29 @@
       }
       if(!list.length){status("Aucune mission dans ce périmètre.");return;}
       const id=selected, m=await host.api(base(id));
-      if(!still(e,id)||busy)return;
+      if(!still(e,id)||seq!==readSeq||busy)return;
       // Preserve operator input and open details during unchanged polls.
       if(force||!current||m.revision!==current.revision){current=m;renderDetail(m);}
-      status("Lecture seule · actualisé "+new Date().toLocaleTimeString("fr-FR"));
-    }catch(ex){if(valid(e))error(ex.message);}
-    finally{if(epoch===e)reading=false;}
+      await updateRunStates(e,id,seq);
+      if(still(e,id)&&seq===readSeq&&!busy)status("Lecture seule · actualisé "+new Date().toLocaleTimeString("fr-FR"));
+    }catch(ex){if(valid(e)&&seq===readSeq)error(ex.message);}
+    finally{if(epoch===e&&seq===readSeq)reading=false;}
+  }
+  async function updateRunStates(e,id,seq) {
+    const rows=[...$("mission-detail").querySelectorAll("[data-run-status]")];
+    await Promise.all(rows.map(async row=>{
+      const rid=row.dataset.runStatus;
+      try{
+        const run=await host.api(base(id)+"/runs/"+encodeURIComponent(rid)+"?summary=1");
+        if(!still(e,id)||seq!==readSeq||busy||!row.isConnected)return;
+        row.textContent=run.state+" · "+run.provider+" / "+run.model+" · "+money(run.budget.cost_usd_used)+" / "+money(run.budget.max_cost_usd)+" · "+run.budget.steps_used+" étapes";
+      }catch(ex){if(still(e,id)&&seq===readSeq&&row.isConnected)row.textContent="État du run indisponible : "+ex.message;}
+    }));
   }
   async function create(e) {
     e.preventDefault();if(busy||!opened)return;
     let spec;try{spec=buildSpec();}catch(ex){error(ex.message);return;}
-    const gen=epoch,token=host.state.token;busy=true;error("");
+    const gen=epoch,token=host.state.token;busy=true;readSeq++;reading=false;error("");
     const submit=$("mission-create").querySelector("button[type=submit]");submit.disabled=true;
     try{
       const m=await host.api("/missions",{method:"POST",json:spec});
@@ -389,12 +404,12 @@
     }catch(ex){if(valid(gen))error(ex.message);}
     finally{submit.disabled=false;if(host.state.token===token){busy=false;if(opened)await refresh(true);}}
   }
-  function close(){opened=false;epoch++;clearInterval(timer);timer=null;reading=false;clearInspector();}
+  function close(){opened=false;epoch++;readSeq++;clearInterval(timer);timer=null;reading=false;clearInspector();}
   function reset(){close();busy=false;selected=null;current=null;$("mission-list").replaceChildren();$("mission-detail").replaceChildren();$("mission-create").reset();$("mission-create").hidden=true;$("mission-objectives").replaceChildren();$("mission-all").checked=false;error("");status("");}
   function open(){if(opened)return;opened=true;epoch++;refresh(true);timer=setInterval(()=>refresh(),2500);}
   function init(ctx){
     host=ctx;
-    $("mission-chat").addEventListener("click",()=>host.activateTab("overview"));
+    $("mission-chat").addEventListener("click",()=>host.openMissionChat().catch(ex=>error(ex.message)));
     $("mission-refresh").addEventListener("click",()=>{error("");refresh(true);});
     $("mission-new").addEventListener("click",()=>newMission());
     $("mission-all").addEventListener("change",()=>{if(busy)return;selected=null;current=null;clearInspector();$("mission-detail").replaceChildren();refresh(true);});

@@ -24,7 +24,8 @@ def mission_routes(service, require_session):
                     result = await run_in_threadpool(svc.list, actor)
                     return JSONResponse([m.model_dump(mode="json") for m in result])
                 if "run_id" in request.path_params:
-                    result = await run_in_threadpool(inspect_run, svc, actor, mid, UUID(request.path_params["run_id"]))
+                    result = await run_in_threadpool(inspect_run, svc, actor, mid, UUID(request.path_params["run_id"]),
+                        include_trace=request.query_params.get("summary") != "1")
                     return JSONResponse(result)
                 if request.url.path.endswith("/results"):
                     result = await run_in_threadpool(svc.result_manifest, actor, mid)
@@ -51,9 +52,10 @@ def mission_routes(service, require_session):
                                                          objective_index=body.get("objective_index"))
                     else:
                         result = await run_in_threadpool(method, actor, mid, int(body["revision"]))
-                elif action == "accept":
+                elif action in {"accept", "reject"}:
                     body = await request.json()
-                    result = await run_in_threadpool(svc.accept, actor, mid,
+                    method = svc.accept if action == "accept" else svc.reject
+                    result = await run_in_threadpool(method, actor, mid,
                                                      int(body["revision"]), str(body["note"]),
                                                      objective_index=body.get("objective_index"))
                 elif action == "revise":
@@ -83,12 +85,16 @@ def mission_routes(service, require_session):
     ]
 
 
-def inspect_run(svc, actor, mid, rid):
+def inspect_run(svc, actor, mid, rid, *, include_trace=True):
     """Read-only supervisor trace. Unlike SSE, never ensure an executor."""
     mission = svc.get(actor, mid)
     if rid not in mission.run_ids:
         raise NotFoundError("Run not linked to this mission")
     run = svc._run(mission, rid)
+    summary = {"run_id": str(rid), "state": run.state.value, "provider": run.provider,
+               "model": run.model, "budget": run.budget.model_dump(mode="json")}
+    if not include_trace:
+        return summary
     # No opaque provider messages, prompt internals or raw tool inputs.
     events = svc.service.events_since(rid)
     trace = []
@@ -102,8 +108,7 @@ def inspect_run(svc, actor, mid, rid):
                        ok=bool(e.payload.get("ok")), refused=bool(e.payload.get("refused")))
         trace.append(row)
     message = svc._message(mission, run)
-    return {"run_id": str(rid), "state": run.state.value, "provider": run.provider,
-            "model": run.model, "budget": run.budget.model_dump(mode="json"),
+    return {**summary,
             "events": trace[-100:], "event_count": len(trace),
             "candidate": ({"message_id": str(message.id), "excerpt": message.content[:12000],
                            "truncated": len(message.content) > 12000} if message else None)}
