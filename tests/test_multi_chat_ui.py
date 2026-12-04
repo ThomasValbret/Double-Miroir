@@ -43,7 +43,8 @@ def test_pg_multi_overview_sources_and_read_only_stream(monkeypatch,tmp_path):
         rec=app.attachments.upload(actor=actor,profile_id=actor,project_id=project.id,
             filename=marker+".txt",content=("Sentinelle "+marker).encode(),content_type="text/plain")
         source=app.project_sources.add(actor=actor,profile_id=actor,project_id=project.id,kind="attachment",ref_id=str(rec.id),label=marker)
-        app.corpus.index_attachment(actor=actor,profile_id=actor,attachment=rec)
+        result=app.corpus.ingest_attachments(actor=actor,profile_id=actor,project_id=project.id,attachment_ids=[rec.id])
+        assert result["ingested"]==1,result
         return rec,source
     rec,src=document("DOCUMENT_ALLOWED_23")
     _,excluded=document("DOCUMENT_NOT_SELECTED_23")
