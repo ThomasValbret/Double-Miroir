@@ -1601,7 +1601,7 @@
     input.style.height = `${Math.min(input.scrollHeight, 192)}px`;
   }
 
-  $("[data-research-prefix]").forEach(b => b.addEventListener("click", () => {
+  $$("[data-research-prefix]").forEach(b => b.addEventListener("click", () => {
     const input = $("#chat-input");
     if (!input.value.startsWith(b.dataset.researchPrefix)) input.value = b.dataset.researchPrefix + input.value;
     autosizeChatInput(); saveComposerDraft(); input.focus();
