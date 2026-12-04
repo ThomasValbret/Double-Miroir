@@ -122,7 +122,7 @@ def test_pg_multi_cycle_real_order_pause_restart_and_intervention(monkeypatch,tm
     assert c2.get(path,headers=auth).status_code==200
 
 
-def test_pg_multi_stop_before_dispatch_and_reject_other_memory_modes(monkeypatch,tmp_path):
+def test_pg_multi_stop_before_dispatch_and_require_memory_consent(monkeypatch,tmp_path):
     from test_mission_supervisor import setup
     app,owner,token,project,conv,_=setup(monkeypatch,tmp_path)
     a,b=str(uuid4()),str(uuid4())
@@ -132,7 +132,7 @@ def test_pg_multi_stop_before_dispatch_and_reject_other_memory_modes(monkeypatch
     app.multi_chat.save(owner.id,conv.id,0,spec)
     cycle=uuid4()
     body={"cycle_id":str(cycle),"content":"Hi","config_revision":1,"max_cost_usd":1,"consent_share_transcript":True}
-    with pytest.raises(DomainError,match="fresh"):
+    with pytest.raises(DomainError,match="consent"):
         app.multi_runtime.start(owner.id,conv.id,body,launch=False)
     app.multi_chat.save(owner.id,conv.id,1,{**spec,"memory":"fresh"})
     row=app.multi_runtime.start(owner.id,conv.id,{**body,"config_revision":2},launch=False)

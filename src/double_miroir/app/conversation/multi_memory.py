@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import replace
 from uuid import UUID
 from math import isfinite
+from datetime import datetime, timezone
 
 from double_miroir.app.conversation.multi_chat import provider_family
 from double_miroir.app.conversation.memory_async import (
@@ -114,7 +115,15 @@ class MultiMemory:
                 "role":role,"text":content}
 
     def allowed(self,run,policy,mode,item):
-        if not policy.allow_read or item.scope==MemoryScope.TEMP or item.status!=MemoryStatus.ACTIVE:
+        if (not policy.allow_read or item.scope==MemoryScope.TEMP or item.status!=MemoryStatus.ACTIVE
+                or item.purged or item.forgotten_at or (item.expires_at and item.expires_at<=datetime.now(timezone.utc))
+                or item.profile_id!=run.profile_id):
+            return False
+        if item.project_id is None and not policy.include_profile:
+            return False
+        if item.project_id is not None and (not policy.include_project or item.project_id!=run.project_id):
+            return False
+        if item.scope==MemoryScope.THREAD and item.conversation_id!=run.conversation_id:
             return False
         p=item.provenance or {}
         family=provider_family(run.provider or "") if mode=="provider" else None
@@ -235,6 +244,9 @@ class MultiMemory:
             payload={"anchor_id":str(run.user_message_id),"family":key})
         self.svc.orchestrator.save_checkpoint(run.id)
         items=extract_memories(provider,exchange=text,params=params,call_port=self.svc.call_port,run_id=run.id)
+        records=[e.payload for e in self.svc.events_since(run.id,0) if e.event_type=="run.call_record" and e.payload.get("phase")=="extract"]
+        if not records or any(r.get("cost_usd") is None for r in records):
+            raise DomainError("Uncertain memory extraction billing")
         with self.svc.lifecycle.thread_lock(run.conversation_id):
             policy=self.live_policy(run,working)
             if self.svc.get_run(run.id).cancel_requested:

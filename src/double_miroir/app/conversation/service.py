@@ -1914,6 +1914,8 @@ class ConversationService:
         """
         run=self.orchestrator.get(run_id)
         events=self._restore_stream_text(run_id)
+        if working.get("multi_turn") and any(e.event_type=="multi.memory_extract_started" for e in events) and not any(e.event_type=="multi.memory_extract_complete" for e in events):
+            return False  # an uncertain auxiliary call must not be replayed or hidden
         completed=next((e for e in reversed(events) if e.event_type=="run.completion_outcome"),None)
         if completed is not None:
             working["finish_reason"]=completed.payload.get("finish_reason")

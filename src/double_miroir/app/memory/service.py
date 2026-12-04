@@ -486,6 +486,10 @@ class MemoryService:
             preference_origin=preference_origin,
             scope=scope_enum.value,
         )
+        family=(provenance or {}).get("multi_memory_family")
+        if subject.startswith("provider-") or family:
+            if not family or not subject.startswith(f"provider-{family}:") or not (provenance or {}).get("run_id") or not source_message_id:
+                raise PolicyDeniedError("Provider-scoped memory requires source run and matching family")
         explicit = preference_origin == PreferenceOrigin.EXPLICIT
         origin_text = (origin or "").strip() or (
             preference_origin.value
@@ -743,6 +747,8 @@ class MemoryService:
         subject = subject_key.strip()
         if not subject:
             raise PolicyDeniedError("correct() requires a stable subject_key independent of value")
+        if subject.startswith("provider-"):
+            raise PolicyDeniedError("Correct provider memory in a source-attributed turn, or archive/forget it")
         scope_enum = self._coerce_scope(scope, project_id=project_id, conversation_id=None)
         if scope_enum in {MemoryScope.THREAD, MemoryScope.TEMP}:
             raise PolicyDeniedError("Use scoped write with conversation_id for thread corrections")
@@ -1115,6 +1121,8 @@ class MemoryService:
                 continue
             # Provider-isolated learned rows never enter ambient/global recall.
             family=(item.provenance or {}).get("multi_memory_family")
+            if item.subject_key.startswith("provider-") and not family:
+                continue
             if family and family != provider_family:
                 continue
             if candidate_filter is not None and not candidate_filter(item):
