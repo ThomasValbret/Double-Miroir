@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from double_miroir.app.run.mission_cognition import AuxiliaryCall, MissionCognitionMixin, PlanProposal, validate_dependencies
 from double_miroir.app.run.mission_autonomy import BoundWorker, MissionAutonomyMixin, RepairReceipt, WorkerTransport
+from double_miroir.app.run.mission_dag import DagSlot, MissionDagMixin
 from double_miroir.domain.entities import Budget
 from double_miroir.domain.errors import DomainError, IsolationError, NotFoundError, VersionConflictError
 from double_miroir.domain.states import RunState, TERMINAL_STATES
@@ -40,6 +41,8 @@ class MissionSpec(BaseModel):
     auto_review_text: bool = False
     worker_transport: WorkerTransport | None = None
     max_repairs: int = Field(default=0, ge=0, le=8)
+    dag_parallelism: int = Field(default=0, ge=0, le=4)
+    auto_schedule: bool = False
     repair_budget_usd: float = Field(default=0, ge=0, le=50)
     provider: str = Field(min_length=1, max_length=200)
     model: str = Field(default="", max_length=200)
@@ -65,6 +68,10 @@ class MissionSpec(BaseModel):
         if (self.auto_review_text or any(o.specialty for o in self.objectives)) and not self.cognition_budget_usd:
             raise ValueError("cognitive roles require an explicit budget")
         validate_dependencies(self.objectives)
+        if self.dag_parallelism and (self.planning_slots or any(not o.worker_mode for o in self.objectives)):
+            raise ValueError("DAG requires an explicit approved plan of restricted workers")
+        if self.auto_schedule and not self.dag_parallelism:
+            raise ValueError("Automatic scheduling requires DAG mode")
         return self
 
 
@@ -103,9 +110,12 @@ class Mission(BaseModel):
     proposed_plan: PlanProposal | None = None
     worker_binding: BoundWorker | None = None
     repairs: list[RepairReceipt] = Field(default_factory=list)
+    dag_slots: list[DagSlot] = Field(default_factory=list)
+    dag_cancel_requested: bool = False
+    schedule_enabled: bool = False
 
 
-class MissionService(MissionCognitionMixin, MissionAutonomyMixin):
+class MissionService(MissionCognitionMixin, MissionAutonomyMixin, MissionDagMixin):
     """One explicit dispatch per objective; only an accepted witness advances."""
 
     def __init__(self, service):
@@ -145,6 +155,8 @@ class MissionService(MissionCognitionMixin, MissionAutonomyMixin):
                 actor=actor, provider=worker.provider, model=worker.model,
                 connection_id=worker.connection_id, effort=spec.effort))
         mission = Mission(worker_binding=worker_binding, profile_id=actor, project_id=conv.project_id, spec=spec,
+                          dag_slots=[DagSlot(index=i) for i in range(len(spec.objectives))] if spec.dag_parallelism else [],
+                          schedule_enabled=spec.auto_schedule,
                           status="ready" if spec.objectives else "planning",
                           bound_provider=pack.provider, bound_model=pack.model,
                           bound_connection_id=conn.id if conn is not None else None,
@@ -317,6 +329,8 @@ class MissionService(MissionCognitionMixin, MissionAutonomyMixin):
 
     def tick(self, actor: UUID, mission_id: UUID, *, launch: bool = True) -> Mission:
         mission = self.get(actor, mission_id)
+        if self._is_dag_root(mission):
+            return self.dag_tick(actor, mission_id, launch=launch)
         if mission.status == "planning":
             if mission.proposed_plan is None and not self._attempt(mission, "plan") and not self._aux_blocked(mission):
                 return self.propose(actor, mission_id, mission.revision)
@@ -399,6 +413,8 @@ class MissionService(MissionCognitionMixin, MissionAutonomyMixin):
         """Bounded synchronous driver. No detached scheduler, no implicit retries."""
         if not 1 <= max_runs <= 16:
             raise DomainError("max_runs must be between 1 and 16")
+        if self._is_dag_root(self.get(actor, mission_id)):
+            return self.dag_drive(actor, mission_id, max_runs=max_runs)
         for _ in range(max_runs):
             mission = self.tick(actor, mission_id, launch=False)
             if mission.status != "running":
@@ -414,8 +430,12 @@ class MissionService(MissionCognitionMixin, MissionAutonomyMixin):
                 return mission
         return mission
 
-    def accept(self, actor: UUID, mission_id: UUID, revision: int, note: str) -> Mission:
+    def accept(self, actor: UUID, mission_id: UUID, revision: int, note: str, *, objective_index=None) -> Mission:
         mission = self.get(actor, mission_id)
+        if self._is_dag_root(mission):
+            return self._dag_operator(actor, mission_id, revision, objective_index, "accept", note)
+        if objective_index is not None:
+            raise DomainError("objective_index is only valid for a DAG")
         if self._aux_blocked(mission):
             raise DomainError("Uncertain auxiliary call; reconcile before acceptance")
         if mission.revision != revision or mission.status != "review":
@@ -433,6 +453,8 @@ class MissionService(MissionCognitionMixin, MissionAutonomyMixin):
 
     def revise(self, actor: UUID, mission_id: UUID, revision: int, objectives: list[Objective]) -> Mission:
         mission = self.get(actor, mission_id)
+        if mission.spec.dag_parallelism:
+            raise DomainError("DAG plan is immutable; cancel and create a new approved mission")
         if mission.revision != revision or mission.status not in {"ready", "planning"}:
             raise VersionConflictError("Only a current ready or planning mission may be revised")
         if mission.status == "planning":
@@ -458,6 +480,8 @@ class MissionService(MissionCognitionMixin, MissionAutonomyMixin):
 
     def cancel(self, actor: UUID, mission_id: UUID) -> Mission:
         mission = self.get(actor, mission_id)
+        if self._is_dag_root(mission):
+            return self.dag_cancel(actor, mission_id)
         if mission.status in {"complete", "cancelled"}:
             return mission
         if mission.status == "dispatching":

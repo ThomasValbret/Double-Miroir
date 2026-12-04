@@ -211,6 +211,8 @@ class MissionCognitionMixin:
         from double_miroir.app.run.missions import Objective
 
         mission = self.get(actor, mission_id)
+        if mission.spec.dag_parallelism:
+            raise DomainError("DAG plan is explicitly approved and immutable")
         self._aux_scope(mission, revision, {"planning", "ready"})
         if mission.proposed_plan is not None:
             raise DomainError("A proposal already awaits approval")
@@ -241,6 +243,8 @@ class MissionCognitionMixin:
         from double_miroir.app.run.missions import MissionSpec, Objective
 
         mission = self.get(actor, mission_id)
+        if mission.spec.dag_parallelism:
+            raise DomainError("DAG plan is explicitly approved and immutable")
         self._aux_scope(mission, revision, {"planning", "ready"})
         if mission.proposed_plan is None:
             raise DomainError("No current proposal")
@@ -262,12 +266,15 @@ class MissionCognitionMixin:
             msg = self._message(mission, self._run(mission, witness.run_id))
             if msg is None or sha256(msg.content.encode()).hexdigest() != witness.content_hash:
                 raise DomainError("Dependency changed")
-            selected.append({"index": index, "message_id": str(msg.id),
+            selected.append({"index": index, "message_id": str(msg.id), "run_id": str(witness.run_id),
+                             "content_sha256": witness.content_hash, "accepted_by": witness.accepted_by,
                              "excerpt": msg.content[:1200], "truncated": len(msg.content) > 1200})
         return selected
 
     def specialist(self, actor, mission_id, revision):
         mission = self.get(actor, mission_id)
+        if self._is_dag_root(mission):
+            raise DomainError("DAG specialists are dispatched by the scheduler")
         self._aux_scope(mission, revision, {"ready"})
         if mission.proposed_plan is not None:
             raise DomainError("Resolve the plan proposal first")
@@ -279,8 +286,12 @@ class MissionCognitionMixin:
                           "criterion": obj.criterion, "dependencies": self._dependencies(mission)},
                          SpecialistResult.model_validate)
 
-    def review(self, actor, mission_id, revision):
+    def review(self, actor, mission_id, revision, *, objective_index=None):
         mission = self.get(actor, mission_id)
+        if self._is_dag_root(mission):
+            return self._dag_operator(actor, mission_id, revision, objective_index, "review")
+        if objective_index is not None:
+            raise DomainError("objective_index is only valid for a DAG")
         self._aux_scope(mission, revision, {"review"})
         run = self._run(mission, mission.active_run_id)
         message = self._message(mission, run)
