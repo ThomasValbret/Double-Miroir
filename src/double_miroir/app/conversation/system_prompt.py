@@ -37,7 +37,7 @@ def build_system_skeleton(
         SYSTEM_MAIN_V1.content.strip() if custom_prompt is None else custom_prompt.strip(),
         "",
         f"[META] produit={config.product_name} date={now} tz={config.timezone}",
-        "[PROMPT] " + str(system_prompt_meta(custom_prompt)),
+        f"[PROMPT] id={system_prompt_meta(custom_prompt)['prompt_id']} v={system_prompt_meta(custom_prompt)['prompt_version']} fp={system_prompt_meta(custom_prompt)['prompt_fingerprint']}",
         f"[RUN] effort={effort or 'auto'} outils_annonces={tools_line}",
     ]
     if budget_note:

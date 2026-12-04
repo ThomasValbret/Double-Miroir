@@ -4620,6 +4620,8 @@ class ConversationService:
             "phase","provider","model","kind","attempt","ok","interrupted","input_tokens",
             "output_tokens","reflection_tokens","cache_read_tokens","cache_write_tokens",
             "quality","cost_usd","latency_ms","ttft_ms"}}
+        if payload.get("cost_usd") == 0 and not record.provider.startswith("mock-"):
+            payload["cost_usd"] = None  # absence of a known tariff is not free usage
         self.orchestrator.journal.append(rid,"run.call_record",payload=payload)
 
     def _record_usage(
