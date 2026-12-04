@@ -390,6 +390,7 @@ def test_local_folder_and_remote_status(tmp_path: Path, monkeypatch):
     assert statuses["notion"]["mode"] == "fixtures"
     assert statuses["notion"]["live_qualification"] == "open"
     assert statuses["drive"]["auth_present"] is False
+    assert statuses["drive"]["mode"] == "unconfigured"
     result = hub.fetch(actor=actor, profile_id=actor, provider="notion", limit=1)
     assert result["ok"] is True
     assert result["mode"] == "fixtures"

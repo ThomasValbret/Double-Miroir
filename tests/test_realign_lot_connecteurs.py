@@ -11,7 +11,16 @@ from double_miroir.app.connectors.local_folder import LocalFolderConnector
 from double_miroir.app.connectors.project_url import ProjectUrlCaptureService
 from double_miroir.app.connectors.remote import NOTION_FIXTURES, RemoteConnectorHub
 from double_miroir.app.conversation.service import ConversationService
-from double_miroir.app.corpus.phases import CorpusPhaseRunner, measure_vector_vs_lexical
+from double_miroir.app.corpus.phases import (
+    CorpusPhaseRunner,
+    measure_semantic_recall_witness,
+    measure_vector_vs_lexical,
+)
+from double_miroir.sandboxd.isolation import (
+    detect_isolation,
+    generated_code_execution_status,
+    microvm_driver_ready,
+)
 from double_miroir.app.corpus.service import CorpusService
 from double_miroir.app.prompt.catalog import (
     CLAIM_VERIFY_V1,
@@ -251,3 +260,72 @@ def test_vector_not_wired_without_paraphrase_gain():
     report = measure_vector_vs_lexical(docs=docs, paraphrase_queries=queries)
     assert report["wire_vector"] is False
     assert "lexical" in report["reason"].lower() or "Paraphrase" in report["reason"] or "lexical" in report["reason"]
+
+
+def test_semantic_witness_mixed_no_wire_on_hash_stub():
+    """§11.3 — témoin mixte ; hash stub ≠ sémantique ; oubli exclus."""
+    docs = [
+        ("d1", "Le dossier liège contient les archives couleur bleu marine."),
+        ("d2", "Banque : le solde du compte courant est de 1200 euros."),
+        ("d3", "Correction : le plafond est 5000 et non 50."),
+    ]
+    cases = [
+        {
+            "kind": "paraphrase",
+            "query": "où sont les archives bleues dans le classeur liège",
+            "expected_id": "d1",
+        },
+        {
+            "kind": "homonym",
+            "query": "banque du fleuve et rive gauche",
+            "expected_id": None,  # must not prefer financial d2 on lexical alone
+        },
+        {
+            "kind": "off_topic",
+            "query": "recette de tarte aux pommes",
+            "expected_id": None,
+        },
+        {
+            "kind": "correction",
+            "query": "plafond 5000",
+            "expected_id": "d3",
+        },
+        {
+            "kind": "forget",
+            "query": "archives couleur bleu marine",
+            "expected_id": None,  # d1 forgotten → miss
+        },
+    ]
+    report = measure_semantic_recall_witness(
+        docs=docs, cases=cases, forgotten_ids={"d1"}, embed_fn=None
+    )
+    assert report["wire_vector"] is False
+    assert report["semantic_label"] is False
+    assert "d1" in report["forgotten_excluded"]
+    assert "paraphrase" in report["kinds"]
+    assert "forget" in report["kinds"]
+    forget_rows = [c for c in report["cases"] if c["kind"] == "forget"]
+    assert forget_rows and forget_rows[0]["lexical_ok"] is True
+
+
+def test_microvm_binary_without_driver_stays_unavailable(monkeypatch, tmp_path: Path):
+    fake = tmp_path / "firecracker"
+    fake.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("DM_MICROVM_BIN", str(fake))
+    assert microvm_driver_ready() is False
+    caps = detect_isolation()
+    assert caps.microvm_available is False
+    assert caps.backend.value == "reinforced_subprocess"
+    gen = generated_code_execution_status(caps)
+    assert gen["status"] == "unavailable"
+    assert "driver" in gen["detail"].lower() or "detect" in gen["detail"].lower()
+
+
+def test_drive_unconfigured_without_auth(monkeypatch):
+    monkeypatch.delenv("GOOGLE_DRIVE_TOKEN", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    st = RemoteConnectorHub().drive.status()
+    assert st.available is False
+    assert st.mode == "unconfigured"
+    assert st.live_qualification == "open"

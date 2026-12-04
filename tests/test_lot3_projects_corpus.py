@@ -226,6 +226,9 @@ def test_remote_adapters_clear_status_without_auth(monkeypatch):
     assert statuses["notion"]["mode"] == "fixtures"
     assert statuses["notion"]["live_qualification"] == "open"
     assert statuses["drive"]["auth_present"] is False
+    assert statuses["drive"]["available"] is False
+    assert statuses["drive"]["mode"] == "unconfigured"
+    assert statuses["drive"]["live_qualification"] == "open"
     actor = uuid4()
     result = hub.fetch(actor=actor, profile_id=actor, provider="notion", limit=1)
     assert result["ok"] is True
