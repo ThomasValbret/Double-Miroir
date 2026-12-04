@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -30,7 +31,7 @@ def checkpoint_from_run(run: Run, *, working_memory: dict[str, Any] | None = Non
         state=run.state,
         goal=run.goal,
         budget=run.budget.model_copy(deep=True),
-        working_memory=working_memory or {},
+        working_memory=deepcopy(working_memory or {}),
     )
 
 

@@ -38,6 +38,7 @@ class ReadToolStack:
 def build_read_tool_stack(
     *, allow_sensitive: bool = False, evidence: EvidenceRegister | None = None,
     workers: DurableWorkerStore | None = None,
+    ledger: ReceiptLedger | None = None,
 ) -> ReadToolStack:
     evidence = evidence if evidence is not None else EvidenceRegister()
     search = CitedSearchTool(evidence)
@@ -356,7 +357,7 @@ def build_read_tool_stack(
     )
 
     policy = ToolPolicy(registry, allow_sensitive=allow_sensitive)
-    ledger = ReceiptLedger()
+    ledger = ledger if ledger is not None else ReceiptLedger()
     invoker = ToolInvoker(registry, policy, ledger)
     return ReadToolStack(
         registry=registry,

@@ -177,6 +177,7 @@ class ConversationService:
         self.tools = tools or build_read_tool_stack()
         self.tools.research.cancel_run_check = self._research_cancel_requested
         self.tools.research.plan_advisor = self._research_plan_advice
+        self.tools.invoker.execution_guard=self._effect_guard
         # Share one ArtifactManager across tools, context, and the code canvas.
         if artifacts is not None:
             self.artifacts = artifacts
@@ -335,6 +336,7 @@ class ConversationService:
         # Share invoker/policy so receipts cover chat + exec tools.
         self.tools.policy = stack.policy
         self.tools.invoker = stack.invoker
+        self.tools.invoker.execution_guard=self._effect_guard
         self._execution_stack = stack
         return stack
 
@@ -1177,8 +1179,14 @@ class ConversationService:
         )
         if idem_lock is not None:
             idem_lock.acquire()
+        # A local mutex cannot serialize two HTTP processes admitting the same command.
+        from contextlib import nullcontext
+        command_lock=(self.chat_store.command_lock(idempotency_key)
+                      if idempotency_key and self.chat_store is not None and
+                         hasattr(self.chat_store,"command_lock") else nullcontext())
         try:
-            return self._send_message_locked(
+            with command_lock:
+                return self._send_message_locked(
                 conversation_id=conversation_id,
                 actor=actor,
                 content=content,
@@ -1607,6 +1615,10 @@ class ConversationService:
                 attachment_ids=att_ids,
                 vision_capable=vision_capable,
             )
+        working["durable_prompt_package"]=package.model_dump(mode="json")
+        working["recovery_boundary"]="admitted"
+        self.orchestrator.save_checkpoint(run.id)
+        run=self.orchestrator.get(run.id)
         if start_executor:
             self.ensure_executor(run.id)
         return run, user_msg
@@ -1614,16 +1626,16 @@ class ConversationService:
     def ensure_executor(self, run_id: UUID) -> bool:
         """Start at most one background executor for the run (bail / lease)."""
         run = self.orchestrator.get(run_id)
-        if run.state in TERMINAL_STATES:
-            return False
+        if run.state in TERMINAL_STATES and run.assistant_message_id is not None:
+            if any(e.event_type in {"run.completed","run.failed","run.cancelled","run.budget_exceeded",
+                                    "run.output_limited","run.refused"}
+                   for e in self.orchestrator.journal.list_events(run_id)):
+                return False
         with self._executor_lock:
             existing = self._executor_threads.get(run_id)
             if existing is not None and existing.is_alive():
                 return False
             owner = self._executor_id
-            if self.chat_store is not None:
-                if not self.chat_store.try_acquire_lease(run_id, owner):
-                    return False
             self._executor_owners[run_id] = owner
 
             def _worker() -> None:
@@ -1634,11 +1646,7 @@ class ConversationService:
                     with self._executor_lock:
                         self._executor_owners.pop(run_id, None)
                         self._executor_threads.pop(run_id, None)
-                    if self.chat_store is not None:
-                        try:
-                            self.chat_store.release_lease(run_id, owner)
-                        except Exception:  # noqa: BLE001
-                            pass
+                    # stream_run owns and releases its database session lock.
 
             thread = threading.Thread(
                 target=_worker, name=f"dm-run-{run_id}", daemon=True
@@ -1671,16 +1679,35 @@ class ConversationService:
                 # Enforce frozen revision: refuse silent upgrade mid-run.
                 frozen_rev = working.get("connection_revision")
                 if frozen_rev is not None and int(conn.revision) != int(frozen_rev):
-                    # Rematerialize still uses current secret but same id/endpoint intent.
-                    pass
+                    raise DomainError("Frozen provider connection revision changed")
+                run=self.orchestrator.get(run_id)
+                if getattr(conn,"profile_id",None) not in {None,run.profile_id}:
+                    raise IsolationError("Provider connection scope changed")
                 prov = materialize_provider(self.connections, conn, model=model)
+                if (prov.pack.provider!=run.provider or prov.pack.model!=run.model
+                        or (working.get("endpoint") and conn.base_url!=working["endpoint"])
+                        or (working.get("active_pack") or {}).get("tool_dialect") not in {None,prov.pack.tool_dialect}):
+                    raise DomainError("Frozen provider identity changed")
                 self._run_bound_providers[run_id] = prov
                 return prov
-            except Exception:
-                pass
-        base = self.gateway.provider_for_run(run_id)
+            except DomainError:
+                raise
+            except Exception as exc:
+                raise DomainError("Frozen provider connection unavailable") from exc
+        run=self.orchestrator.get(run_id)
+        try:
+            base = self.gateway.provider_for_run(run_id)
+        except DomainError:
+            if not run.provider:
+                raise
+            base=self.gateway.bind_run(run_id,run.provider)
         if model and model != base.pack.model:
-            return self.gateway.resolve(base.pack.provider, model=model)
+            base=self.gateway.resolve(base.pack.provider, model=model)
+        if run.provider and (base.pack.provider!=run.provider or base.pack.model!=run.model
+                or (working.get("endpoint") and getattr(base,"base_url",None)!=working["endpoint"])
+                or (working.get("active_pack") or {}).get("tool_dialect") not in {None,base.pack.tool_dialect}):
+            raise DomainError("Frozen provider identity changed")
+        self._run_bound_providers[run_id]=base
         return base
 
     def _aux_for_run(self, run_id: UUID, preferred: str | None = None) -> Any:
@@ -1725,23 +1752,132 @@ class ConversationService:
             )
         return portable
 
-    def stream_run(self, run_id: UUID) -> Iterator[RunEvent]:
-        """Advance ReAct with intake/context/tools/stream/post — single harness.
+    def _execution_guard(self, run_id):
+        if self.chat_store is not None and hasattr(self.chat_store,"assert_lease"):
+            self.chat_store.assert_lease(run_id,self._executor_id)
 
-        Only one caller may advance a given run; additional callers return
-        immediately so SSE subscribers stay journal readers.
+    def _effect_guard(self,run_id):
+        self._execution_guard(run_id)
+        if self.orchestrator.get(run_id).cancel_requested:
+            raise DomainError("Run cancelled before tool invocation")
+
+    def _restore_stream_text(self,run_id):
+        events=self.orchestrator.journal.list_events(run_id)
+        self._stream_buffers[run_id]="".join(str(e.payload.get("text","")) for e in events
+                                               if e.event_type=="message.token")
+        return events
+
+    def _recover_boundary(self,run_id,working):
+        """Resume only a known safe boundary, otherwise close honestly.
+
+        A provider request/effect whose outcome is unknown must not be replayed.
+        Completed native batches can be synthesized with no further tool effects.
         """
-        run = self.orchestrator.get(run_id)
-        if run.state in TERMINAL_STATES:
-            self._ensure_terminal_event(run_id)
-            return
+        run=self.orchestrator.get(run_id)
+        events=self._restore_stream_text(run_id)
+        completed=next((e for e in reversed(events) if e.event_type=="run.completion_outcome"),None)
+        if completed is not None:
+            working["finish_reason"]=completed.payload.get("finish_reason")
+            self._token_stream_done.add(run_id)
+            return True
+        boundary=working.get("recovery_boundary")
+        if boundary=="synthesis_complete" and working.get("finish_reason"):
+            self._token_stream_done.add(run_id)
+            return True
+        if run.state in {RunState.INTAKE,RunState.CONTEXTUALIZE} and boundary in {"admitted","intake_done"}:
+            if not working.get("durable_prompt_package"):
+                return False
+            # Recheck the frozen instruction versions and selected source rights.
+            # Native multimedia may contain staged bytes; require a fresh turn.
+            if working.get("vision_parts"):
+                return False
+            try:
+                profile=self.workspace.get_profile(run.profile_id)
+                project=self.workspace.get_project(run.project_id,actor=run.profile_id) if run.project_id else None
+                if run.instruction_versions.get("profile") not in {None,profile.instructions_version}:
+                    return False
+                if project is not None and run.instruction_versions.get("project") not in {None,project.instructions_version}:
+                    return False
+                attachment_ids=[UUID(str(a)) for a in working.get("attachment_ids",[])]
+                for aid in attachment_ids:
+                    rec=self.attachments.get(aid,actor=run.profile_id)
+                    if rec.project_id not in {None,run.project_id} or str((rec.rights or {}).get("mode") or "read").lower() in {"deny","none","forbidden","blocked"}:
+                        return False
+                if self._attachment_command_digests(actor=run.profile_id,attachment_ids=attachment_ids)!=list(working.get("attachment_digests") or []):
+                    return False
+                ids,tokens=self._resolve_source_revisions(actor=run.profile_id,project_id=run.project_id,
+                    source_ids=list(working.get("source_ids") or []))
+                if sorted(ids)!=sorted(working.get("source_ids") or []) or sorted(tokens)!=sorted(working.get("source_revisions") or []):
+                    return False
+            except Exception:
+                return False
+            return True
+        # Retained context may contain revoked private memory or source material.
+        # Until every block has a live re-admission receipt, do not replay it.
+        private=bool(working.get("source_ids") or working.get("attachment_ids")
+                     or working.get("memory_recalled") or working.get("canvas_pins")
+                     or working.get("documentary_report") or run.project_id
+                     or (working.get("memory_policy") or {}).get("temporary")
+                     or any(o.get("tool") not in {"search.cited","research.deep","research.status"}
+                            for o in working.get("tool_observations",[]))
+                     or any(m.get("layer") in {"artifacts","artifact","memory"} for m in working.get("provider_messages",[])))
+        if not private and run.state in {RunState.PLAN,RunState.VERIFY,RunState.SYNTHESIZE}:
+            if boundary=="context_ready" and not self._stream_buffers.get(run_id):
+                return True
+            if boundary in {"preloads_complete","native_batch_complete"} and working.get("provider_messages"):
+                # No replay of earlier tool calls, even if an old receipt exists.
+                working["resume_final_only"]=True
+                return True
+        return False
 
-        lock = self._advance_locks.setdefault(run_id, threading.Lock())
+    def stream_run(self, run_id: UUID) -> Iterator[RunEvent]:
+        """One process and one session-owned database lock may advance a run."""
+        lock=self._advance_locks.setdefault(run_id,threading.Lock())
         if not lock.acquire(blocking=False):
             return
+        leased=False
         try:
-            yield from self._stream_run_locked(run_id)
+            if self.chat_store is not None:
+                leased=self.chat_store.try_acquire_lease(run_id,self._executor_id)
+                if not leased:
+                    return
+            run=self.orchestrator.refresh_for_executor(run_id)
+            if run.state in TERMINAL_STATES:
+                self._restore_stream_text(run_id)
+                self._finalize_assistant_message(run_id)
+                return
+            working=self.orchestrator.working_memory(run_id)
+            if run.cancel_requested:
+                self._restore_stream_text(run_id)
+                yield from self._cancel_now(run_id)
+                return
+            if run_id in self.orchestrator._recovered:
+                if not self._recover_boundary(run_id,working):
+                    self.orchestrator.journal.append(run_id,"run.recovery_blocked",state=run.state,
+                        payload={"reason":"uncertain_effect_or_stale_context","boundary":working.get("recovery_boundary")})
+                    if RunState.FAILED in allowed_transitions(run.state):
+                        self.orchestrator.advance(run_id,RunState.FAILED,reason="unsafe_restart_boundary")
+                    if self.orchestrator.get(run_id).state in TERMINAL_STATES:
+                        self._finalize_assistant_message(run_id)
+                    return
+                working["recovered_execution"]=True
+                self.orchestrator._recovered.discard(run_id)
+                self.orchestrator.journal.append(run_id,"run.recovered",state=run.state,
+                    payload={"boundary":working.get("recovery_boundary"),"final_only":bool(working.get("resume_final_only"))})
+            try:
+                yield from self._stream_run_locked(run_id)
+            except Exception as exc:
+                # A failed ownership check is not permission to write state.
+                self._execution_guard(run_id)
+                run=self.orchestrator.get(run_id)
+                self.orchestrator.journal.append(run_id,"run.executor_error",state=run.state,
+                    payload={"error":type(exc).__name__})
+                if RunState.FAILED in allowed_transitions(run.state):
+                    self.orchestrator.advance(run_id,RunState.FAILED,reason="executor_error")
+                self._finalize_assistant_message(run_id)
         finally:
+            if leased:
+                self.chat_store.release_lease(run_id,self._executor_id)
             lock.release()
 
     def _stream_run_locked(self, run_id: UUID) -> Iterator[RunEvent]:
@@ -1751,13 +1887,23 @@ class ConversationService:
             return
 
         package_id = run.prompt_package_id
-        if package_id is None or package_id not in self._packages:
-            raise DomainError(f"Missing prompt package for run {run_id}")
+        working=self.orchestrator.working_memory(run_id)
+        if package_id not in self._packages:
+            frozen=working.get("durable_prompt_package")
+            if not frozen:
+                raise DomainError("Missing durable prompt package")
+            package=PromptPackage.model_validate(frozen)
+            if package.id!=package_id or package.provider!=run.provider or package.model!=run.model:
+                raise DomainError("Frozen prompt package mismatch")
+            self._packages[package.id]=package
         package = self._packages[package_id]
-        provider = self._provider_for_run(run_id)
+        provider = self._provider_for_run(run_id) if run_id not in self._token_stream_done else None
 
         # --- INTAKE: classify + rewrite (aux via same gateway) ---------------
         if run.state is RunState.INTAKE:
+            self._execution_guard(run_id)
+            working["recovery_boundary"]="intake_inflight"
+            self.orchestrator.save_checkpoint(run_id)
             yield from self._run_intake(run_id)
             run = self.orchestrator.get(run_id)
             if run.state in TERMINAL_STATES:
@@ -1772,11 +1918,15 @@ class ConversationService:
             return
         # Keep package available across resume; prefer frozen snapshot package id.
         if run.state is RunState.CONTEXTUALIZE and "context_assembly_hash" not in working:
+            self._execution_guard(run_id)
+            working["recovery_boundary"]="contextualize_inflight"
+            self.orchestrator.save_checkpoint(run_id)
             yield from self._contextualize(run_id, package)
         elif (
             run.state is RunState.INTAKE
             and RunState.CONTEXTUALIZE in allowed_transitions(run.state)
         ):
+            working["recovery_boundary"]="intake_done"
             self.orchestrator.advance(run_id, RunState.CONTEXTUALIZE, reason="intake_done")
             yield self._latest_transition_event(run_id, RunState.CONTEXTUALIZE)
             yield from self._contextualize(run_id, package)
@@ -1788,6 +1938,8 @@ class ConversationService:
             return
 
         if run.state is RunState.CONTEXTUALIZE and RunState.PLAN in allowed_transitions(run.state):
+            working=self.orchestrator.working_memory(run_id)
+            working["recovery_boundary"]="context_ready"
             self.orchestrator.advance(run_id, RunState.PLAN, reason="context_ready")
             yield self._latest_transition_event(run_id, RunState.PLAN)
 
@@ -1799,6 +1951,7 @@ class ConversationService:
         if (
             run.state is RunState.PLAN
             and intent.needs_tools
+            and not working.get("resume_final_only")
             and RunState.SELECT_TOOL in allowed_transitions(run.state)
         ):
             yield from self._tool_loop(run_id, intent)
@@ -1823,17 +1976,22 @@ class ConversationService:
                 e.event_type in {"message.token", "message.token_done"}
                 for e in self.orchestrator.journal.list_events(run_id)
             )
-            if already:
+            if already and not working.get("resume_final_only"):
                 parts = [
                     str(e.payload.get("text", ""))
                     for e in self.orchestrator.journal.list_events(run_id)
                     if e.event_type == "message.token"
                 ]
                 self._stream_buffers[run_id] = "".join(parts)
+                # A token or tool-call done marker alone is not a completed answer.
+                completed=next((e for e in reversed(self.orchestrator.journal.list_events(run_id))
+                                if e.event_type=="run.completion_outcome"),None)
+                working["finish_reason"]=completed.payload.get("finish_reason") if completed else "interrupted"
             else:
                 try:
                     yield from self._synthesize_stream(run_id, package, provider)
                 except Exception as exc:  # noqa: BLE001 — provider/network fault
+                    self._execution_guard(run_id)
                     self.orchestrator.journal.append(
                         run_id,
                         "run.provider_error",
@@ -1955,6 +2113,7 @@ class ConversationService:
         )
         yield event
         # Stay on happy path: INTAKE → CONTEXTUALIZE (skip CLARIFY by default).
+        working["recovery_boundary"]="intake_done"
         self.orchestrator.advance(run_id, RunState.CONTEXTUALIZE, reason="intake_done")
         yield self._latest_transition_event(run_id, RunState.CONTEXTUALIZE)
 
@@ -3077,6 +3236,7 @@ class ConversationService:
         working["announced_tools"] = announced
         allowed = frozenset(announced)
 
+        working["recovery_boundary"]="tools_inflight"
         self.orchestrator.advance(run_id, RunState.SELECT_TOOL, reason="intent_tools")
         yield self._latest_transition_event(run_id, RunState.SELECT_TOOL)
         self.orchestrator.advance(run_id, RunState.AUTHORIZE, reason="auth_batch")
@@ -3160,7 +3320,8 @@ class ConversationService:
                     "call_id": call_id,
                     "announced": True,
                     "authorized": not bool(obs.get("refused")),
-                    "executed": bool(obs.get("ok")) and not bool(obs.get("refused")),
+                    "executed": bool(obs.get("ok")) and not bool(obs.get("refused"))
+                        and not bool((obs.get("output") or {}).get("duplicate")),
                     "attested": bool(obs.get("receipt_id")),
                     "receipt_id": obs.get("receipt_id"),
                     "ok": obs.get("ok"),
@@ -3193,6 +3354,8 @@ class ConversationService:
                 working["provider_messages"] = feedback_messages(messages, feedback)
             self.orchestrator.journal.append(run_id, "cognition.observed", state=RunState.VERIFY,
                 payload=cognitive["observations"][-1])
+        working["recovery_boundary"]="preloads_complete"
+        self.orchestrator.save_checkpoint(run_id)
 
     def _cognitive_pass(self, run_id: UUID, provider: Any, messages: list[dict[str, Any]],
                         phase: str, prior: dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -3418,7 +3581,7 @@ class ConversationService:
         announced = self._resolve_announced_tools(intent, pack=pack)
         working["announced_tools"] = announced
         allowed = frozenset(announced)
-        if intent.needs_tools and pack.capabilities.tools:
+        if intent.needs_tools and pack.capabilities.tools and not working.get("resume_final_only"):
             tool_defs: list[tuple[str, str, dict[str, Any]]] = []
             for name in announced:
                 try:
@@ -3437,8 +3600,9 @@ class ConversationService:
 
         # Seed uploaded attachments into files.read before any tool cycle.
         self._seed_attachment_files(run_id)
-        messages = self._cognitive_admission(run_id, provider, messages,
-                                              include_tools=bool(tools_payload))
+        if not working.get("resume_final_only"):
+            messages = self._cognitive_admission(run_id, provider, messages,
+                                                  include_tools=bool(tools_payload))
         # Admission can update the locked effective output ceiling.
         main_max_tokens = int((working.get("locked_inference") or {}).get("main_max_tokens", main_max_tokens))
         base_messages = list(messages)
@@ -3448,8 +3612,8 @@ class ConversationService:
         repeated_read_count = 0
         stop_no_progress = False
 
-        parts: list[str] = []
-        index = 0
+        parts: list[str] = [self._stream_buffers[run_id]] if working.get("resume_final_only") and self._stream_buffers.get(run_id) else []
+        index = sum(e.event_type=="message.token" for e in self.orchestrator.journal.list_events(run_id)) if parts else 0
         # Empty until an explicit terminal chunk — premature EOF ≠ stop/COMPLETE.
         finish_reason = ""
         got_terminal_chunk = False
@@ -3515,7 +3679,7 @@ class ConversationService:
                 working["provider_messages"] = messages
             # Preloads and continuation observations are part of the actual request.
             # Always measure them before the provider call, with the exact tool set.
-            if tool_round > 0 or working.get("tool_preloads_sourced") or tools_payload:
+            if tool_round > 0 or working.get("tool_preloads_sourced") or tools_payload or working.get("resume_final_only"):
                 rebudget = self._rebudget_after_body_change(
                     run_id, call_index=tool_round, include_tools=bool(stream_tools)
                 )
@@ -3562,6 +3726,9 @@ class ConversationService:
                 main_max_tokens = int(
                     (working.get("locked_inference") or {}).get("main_max_tokens", main_max_tokens)
                 )
+            self._execution_guard(run_id)
+            working["recovery_boundary"]="provider_inflight"
+            self.orchestrator.save_checkpoint(run_id)
             for chunk, call_rec in self.call_port.stream(
                 provider,
                 messages,
@@ -3594,6 +3761,7 @@ class ConversationService:
                     )
                     continue
                 if chunk.done:
+                    self._execution_guard(run_id)
                     # Explicit done with empty finish_reason ⇒ protocole EOF valide → stop.
                     finish_reason = chunk.finish_reason or "stop"
                     got_terminal_chunk = True
@@ -3837,7 +4005,8 @@ class ConversationService:
                         "call_id": call_id,
                         "announced": canonical in allowed,
                         "authorized": not bool(obs.get("refused")),
-                        "executed": bool(obs.get("ok")) and not bool(obs.get("refused")),
+                        "executed": bool(obs.get("ok")) and not bool(obs.get("refused"))
+                            and not bool((obs.get("output") or {}).get("duplicate")),
                         "attested": bool(obs.get("receipt_id")),
                         "receipt_id": obs.get("receipt_id"),
                         "ok": obs.get("ok"),
@@ -3911,6 +4080,9 @@ class ConversationService:
                     "tools": [o["tool"] for o in observations],
                 }
             )
+            self._execution_guard(run_id)
+            working["recovery_boundary"]="native_batch_complete"
+            self.orchestrator.save_checkpoint(run_id)
 
         cognitive = working.get("cognitive") or {}
         if cognitive.get("aux_status") == "awaiting_observation_review":
@@ -3930,6 +4102,8 @@ class ConversationService:
         )
         working["finish_reason"] = finish_reason
         working["completion_outcome"] = outcome.value
+        working["recovery_boundary"]="synthesis_complete"
+        self.orchestrator.save_checkpoint(run_id)
         self.orchestrator.journal.append(
             run_id,
             "run.completion_outcome",
@@ -4344,36 +4518,31 @@ class ConversationService:
         return run
 
     def resume(self, run_id: UUID, checkpoint_id: str | None = None) -> Run:
-        """Resume from portable checkpoint; provider remains the locked one."""
-        run = self.orchestrator.resume(run_id, checkpoint_id=checkpoint_id)
-        if run.cancel_requested and run.state not in TERMINAL_STATES:
-            run = run.model_copy(update={"cancel_requested": False})
-            run = self.orchestrator.update_run(run)
-        working = self.orchestrator.working_memory(run.id)
-        bind_key = str(working.get("gateway_bind_key") or "")
-        if not bind_key and working.get("connection_id"):
-            from double_miroir.app.connections.materialize import (
-                connection_alias,
-                materialize_provider,
-            )
-
-            try:
-                conn = self.connections.get(UUID(str(working["connection_id"])))
-                model = str(working.get("bound_model") or run.model or "")
-                prov = materialize_provider(self.connections, conn, model=model)
-                bind_key = connection_alias(conn.id)
-                if hasattr(self.gateway, "register_alias"):
-                    self.gateway.register_alias(bind_key, prov)
-                self._run_bound_providers[run.id] = prov
-            except Exception:
-                bind_key = ""
-        if not bind_key and run.provider:
-            bind_key = run.provider
-        if bind_key:
-            self.gateway.bind_run(run.id, bind_key)
-        return run
+        """Validate latest boundary; never rewind a live or terminal run."""
+        lock=self._advance_locks.setdefault(run_id,threading.Lock())
+        if not lock.acquire(blocking=False):
+            raise DomainError("Run already executing")
+        leased=False
+        try:
+            if self.chat_store is not None:
+                leased=self.chat_store.try_acquire_lease(run_id,self._executor_id)
+                if not leased:
+                    raise DomainError("Run already executing")
+            self.orchestrator.refresh_for_executor(run_id)
+            run=self.orchestrator.resume(run_id,checkpoint_id=checkpoint_id)
+            self.orchestrator._recovered.add(run_id)
+            return run
+        finally:
+            if leased:
+                self.chat_store.release_lease(run_id,self._executor_id)
+            lock.release()
 
     def get_run(self, run_id: UUID) -> Run:
+        if self.chat_store is not None:
+            # SSE in another process must observe committed state, not a stale cache.
+            stored=self.chat_store.get_run(run_id)
+            if stored is not None:
+                return stored
         return self.orchestrator.get(run_id)
 
     def list_messages(
@@ -4711,20 +4880,32 @@ class ConversationService:
 
         run = self.orchestrator.get(run_id)
         text = self._stream_buffers.get(run_id, "")
+        # Recover an already inserted assistant after a crash before linking it.
+        if run.assistant_message_id is None:
+            existing=next((m for m in self.workspace.list_messages(run.conversation_id,actor=run.profile_id)
+                           if m.run_id==run.id and m.role==MessageRole.ASSISTANT),None)
+            if existing is not None:
+                run=self.orchestrator.update_run(run.model_copy(update={"assistant_message_id":existing.id}))
         # Idempotent: one assistant commit + one terminal event per run.
         if run.assistant_message_id is not None:
             self._ensure_terminal_event(run_id)
             return None
         # Promote substantial fenced code into versioned artifacts so the
         # thread stores refs only (ChatGPT-style code canvas).
-        rewritten, refs = promote_code_to_artifacts(
-            text,
-            manager=self.artifacts,
-            profile_id=run.profile_id,
-            conversation_id=run.conversation_id,
-            project_id=run.project_id,
-            run_id=run.id,
-        )
+        # If a process died during artifact promotion, a second promotion
+        # could create duplicate files. Preserve the raw answer on recovery.
+        working=self.orchestrator.working_memory(run_id)
+        if run_id in self.orchestrator._recovered or working.get("recovered_execution"):
+            rewritten,refs=text,[]
+        else:
+            rewritten, refs = promote_code_to_artifacts(
+                text,
+                manager=self.artifacts,
+                profile_id=run.profile_id,
+                conversation_id=run.conversation_id,
+                project_id=run.project_id,
+                run_id=run.id,
+            )
         partial = run.state in {
             RunState.CANCELLED,
             RunState.FAILED,

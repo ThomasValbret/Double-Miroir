@@ -55,6 +55,7 @@ def compose_service(
     from double_miroir.adapters.persistence.corpus_store import PostgresCorpusStore
     from double_miroir.adapters.persistence.research_store import PostgresEvidenceRegister, PostgresWorkerStore
     from double_miroir.app.tools.builtin import build_read_tool_stack
+    from double_miroir.app.tools.receipts import PostgresReceiptLedger
     from double_miroir.adapters.persistence.object_store import LocalObjectStore
     from double_miroir.adapters.persistence.project_source_store import (
         PostgresProjectSourceStore,
@@ -105,7 +106,8 @@ def compose_service(
         "project_sources": project_sources,
         "artifacts": artifacts,
         "tools": build_read_tool_stack(evidence=PostgresEvidenceRegister(pg),
-                                       workers=PostgresWorkerStore(pg)),
+                                       workers=PostgresWorkerStore(pg),
+                                       ledger=PostgresReceiptLedger(pg)),
     }
     if gateway is not None:
         kwargs["gateway"] = gateway

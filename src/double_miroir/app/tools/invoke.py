@@ -46,6 +46,10 @@ class ToolInvoker:
         allowed_tools: Collection[str] | None = None,
     ) -> ToolInvocation:
         key = idempotency_key or f"{tool_name}:{uuid4()}"
+        if run_id is not None:
+            guard=getattr(self,"execution_guard",None)
+            if guard is not None:
+                guard(run_id)
         try:
             definition = self.registry.get(tool_name)
         except KeyError:
@@ -57,6 +61,12 @@ class ToolInvoker:
                 payload=payload if isinstance(payload, dict) else {"value": payload},
                 tool_version="0",
             )
+            if receipt.status=="duplicate":
+                prior=self.ledger.get(key)
+                return ToolInvocation(run_id=run_id or uuid4(),tool_name=tool_name,tool_version="0",
+                    input=payload,output={"ok":False,"untrusted":True,"duplicate":True,
+                    "prior_status":prior.status if prior else "unknown"},idempotency_key=key,
+                    receipt_id=receipt.id,untrusted_output=True)
             refused = {
                 "ok": False,
                 "untrusted": True,
@@ -101,9 +111,11 @@ class ToolInvoker:
             # Replay prior response from ledger payload if present.
             prior = self.ledger.get(key)
             invocation.output = {
-                "ok": True,
+                "ok": bool(prior and prior.status=="succeeded"),
                 "untrusted": True,
                 "duplicate": True,
+                "executed": False,
+                "reconciliation_required": bool(prior and prior.status=="pending"),
                 "tool": tool_name,
                 "prior_status": prior.status if prior else "duplicate",
             }
@@ -146,17 +158,25 @@ class ToolInvoker:
             return invocation
 
         try:
+            # Authorization/schema work may have outlived ownership. Recheck
+            # immediately before dispatch, after durable reservation.
+            if run_id is not None and guard is not None:
+                guard(run_id)
             raw = self.registry.invoke_stub(tool_name, payload)
             assert_untrusted_payload(raw if isinstance(raw, dict) else {"value": raw})
             if isinstance(raw, dict):
                 raw = {**raw, "untrusted": True}
             else:
                 raw = {"ok": True, "untrusted": True, "value": raw}
-            completed = self.ledger.complete(key, response=raw)
+            completed = self.ledger.complete(key, response=raw,
+                failed=bool(raw.get("refused") or raw.get("ok") is False))
             invocation.output = raw
             invocation.receipt_id = completed.id
         except Exception as exc:
-            self.ledger.complete(key, response={"error": str(exc)}, failed=True)
+            # For a side effect, an exception can occur after dispatch. Keep
+            # the reservation pending until an operator/provider reconciles it.
+            if definition.effect_class is EffectClass.READ:
+                self.ledger.complete(key, response={"error": str(exc)}, failed=True)
             invocation.output = {"ok": False, "untrusted": True, "error": str(exc)}
             raise
         finally:
