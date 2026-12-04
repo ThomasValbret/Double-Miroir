@@ -44,8 +44,8 @@ class WorkspaceLifecycle:
                 raise DomainError("Durable conversation lifecycle requires PostgreSQL")
             active=self.pg.fetchall("SELECT 1 FROM runs WHERE conversation_id=%s AND NOT(state=ANY(%s)) LIMIT 1",
                 (str(thread),[x.value for x in TERMINAL_STATES]))
-            if active:
-                raise DomainError("Finish or cancel active runs first")
+            if active or self.svc.multi_runtime.has_active(thread):
+                raise DomainError("Finish or cancel active runs/cycles first")
             if action=="move":
                 self.project_access(actor,project_id)
                 checks=("SELECT 1 FROM messages WHERE conversation_id=%s",

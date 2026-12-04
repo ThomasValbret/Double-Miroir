@@ -83,6 +83,7 @@ jobs:
             tests/test_realign_sources_durables.py \
             tests/test_chat_reliability.py \
             tests/test_chat_personal_controls.py \
+            tests/test_multi_chat_runtime.py \
             tests/test_native_model_controls.py \
             tests/test_memory_project_lifecycle.py \
             tests/test_product_audit_ui.py \

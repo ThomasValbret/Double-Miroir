@@ -30,12 +30,13 @@ class Participant(BaseModel):
     connection_id: UUID | None = None
     effort: Literal["auto","rapide","approfondi"] = "auto"
     max_output_tokens: int | Literal["auto"] = Field(default="auto")
+    max_cost_usd: float = Field(default=1.0, gt=0, le=100, allow_inf_nan=False)
     settings: ThreadPreferences = Field(default_factory=ThreadPreferences)
     native_settings: NativeModelSettings = Field(default_factory=NativeModelSettings)
 
     @model_validator(mode="after")
     def check_output(self):
-        if isinstance(self.max_output_tokens,int) and not 1<=self.max_output_tokens<=10_000_000:
+        if isinstance(self.max_output_tokens,int) and not 64<=self.max_output_tokens<=10_000_000:
             raise ValueError("Invalid output limit")
         return self
 
@@ -76,7 +77,8 @@ class MultiChatConfiguration:
         rows=self.pg.fetchall("SELECT revision,config FROM multi_chat_configurations WHERE conversation_id=%s",(str(thread),))
         rev,data=rows[0] if rows else (0,None)
         return {"revision":int(rev),"config":json.loads(data) if isinstance(data,str) else data,
-                "execution_available":False}
+                "execution_available":bool(data and (json.loads(data) if isinstance(data,str) else data).get("memory")=="fresh"),
+                "execution_modes":["fresh"], "requires_transcript_consent":True}
 
     def save(self,actor,thread,revision,config):
         self._owner(actor,thread)
