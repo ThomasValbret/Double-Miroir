@@ -9,6 +9,7 @@ from double_miroir.app.memory.service import (
     MemoryOpResult,
     MemoryService,
     MemoryWriteResult,
+    derive_memory_queries,
     subject_aliases,
     subject_identity_key,
     useful_search_terms,
@@ -24,4 +25,5 @@ __all__ = [
     "subject_aliases",
     "subject_identity_key",
     "useful_search_terms",
+    "derive_memory_queries",
 ]

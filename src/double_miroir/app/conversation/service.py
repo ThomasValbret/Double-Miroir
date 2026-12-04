@@ -71,7 +71,7 @@ from double_miroir.app.conversation.system_prompt import (
     format_memory_header,
     system_prompt_meta,
 )
-from double_miroir.app.memory.service import MemoryService
+from double_miroir.app.memory.service import MemoryService, derive_memory_queries
 from double_miroir.app.prompt.compiler import PromptCompiler
 from double_miroir.app.run.orchestrator import RunOrchestrator
 from double_miroir.app.telemetry.call_port import CallPort
@@ -1713,7 +1713,10 @@ class ConversationService:
         working["compaction_fingerprint"] = compaction_fingerprint
 
         memory_query = str(working.get("rewritten_query") or run.goal)
+        memory_queries = derive_memory_queries(memory_query)
+        working["memory_queries"] = list(memory_queries)
         mem_pol_raw = (locked.get("memory_policy") or working.get("memory_policy") or {})
+        # Reuse admission-locked policy once — do not re-derive a divergent mode.
         mem_policy = resolve_memory_policy(
             project=project,
             project_id=run.project_id,
@@ -1722,6 +1725,7 @@ class ConversationService:
         )
         if mem_policy.allow_read:
             # Chat recall stays lexical (no pgvector) until a proven lexical gap.
+            # Short derived queries keep preference hits under compound turns.
             memory_rows = self.memory.search(
                 actor=run.profile_id,
                 profile_id=run.profile_id,

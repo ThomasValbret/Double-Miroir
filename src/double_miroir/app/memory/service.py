@@ -110,14 +110,30 @@ _SEARCH_STOPWORDS = frozenset(
         "mémoire",
         "memoire",
         "dis",
+        "dit",
+        "dire",
         "moi",
         "peux",
         "pouvez",
         "voudrais",
+        "veux",
+        "voulez",
         "svp",
         "merci",
         "bonjour",
         "hello",
+        "quelle",
+        "quel",
+        "quels",
+        "quelles",
+        "préfères",
+        "preferes",
+        "préfère",
+        "prefere",
+        "préférés",
+        "preferes",
+        "préférée",
+        "preferee",
         "the",
         "and",
         "for",
@@ -143,6 +159,40 @@ _SEARCH_STOPWORDS = frozenset(
     }
 )
 
+# Preference / identity cues kept when deriving short recall queries.
+_MEMORY_CUES = frozenset(
+    {
+        "couleur",
+        "thème",
+        "theme",
+        "préférence",
+        "preference",
+        "langue",
+        "ville",
+        "fuseau",
+        "timezone",
+        "indentation",
+        "alias",
+        "nom",
+        "stack",
+        "éditeur",
+        "editeur",
+        "sombre",
+        "clair",
+        "bleu",
+        "rouge",
+        "vert",
+        "jaune",
+        "noir",
+        "blanc",
+    }
+)
+
+_CLAUSE_SPLIT = re.compile(
+    r"\s+(?:et|and|puis|then|aussi|also)\s+|[?;…]|\n+",
+    re.IGNORECASE,
+)
+
 
 def useful_search_terms(
     query: str,
@@ -161,6 +211,47 @@ def useful_search_terms(
         out.append(tok)
         if len(out) >= max_terms:
             break
+    return out
+
+
+def derive_memory_queries(query: str, *, max_queries: int = 4) -> list[str]:
+    """Derive short recall queries from a compound user turn.
+
+    Compound questions (« Quelle couleur… et que dit le dossier sur le liège ? »)
+    must not drown preference terms under document tokens. Each clause becomes
+    its own short query; preference-cue clauses are listed first.
+    """
+    text = " ".join((query or "").strip().split())
+    if not text:
+        return []
+    parts = [p.strip(" .,?!") for p in _CLAUSE_SPLIT.split(text) if p and p.strip(" .?!")]
+    if len(parts) <= 1:
+        terms = useful_search_terms(text, max_terms=6)
+        return [" ".join(terms)] if terms else ([text] if text else [])
+
+    scored: list[tuple[int, str]] = []
+    for part in parts:
+        terms = useful_search_terms(part, max_terms=6)
+        if not terms:
+            continue
+        short = " ".join(terms)
+        cue_hits = sum(1 for t in terms if t in _MEMORY_CUES)
+        scored.append((cue_hits, short))
+    # Prefer memory-cue clauses, keep order stable among equals.
+    scored.sort(key=lambda x: (-x[0],))
+    out: list[str] = []
+    seen: set[str] = set()
+    for _, short in scored:
+        if short in seen:
+            continue
+        seen.add(short)
+        out.append(short)
+        if len(out) >= max_queries:
+            break
+    if not out:
+        terms = useful_search_terms(text, max_terms=6)
+        if terms:
+            out.append(" ".join(terms))
     return out
 
 
@@ -856,10 +947,20 @@ class MemoryService:
 
         # SQL / lexical first. Vectors only when they add unseen hits.
         # Chat defaults to lexical; hybrid/pgvector is opt-in after a proven gap.
-        lexical = [m for m in candidates if self._is_relevant(q, m)]
+        # Score against short derived queries so compound turns keep preference hits.
+        short_queries = derive_memory_queries(query) or [q]
+        lexical = [
+            m
+            for m in candidates
+            if any(self._is_relevant(sq, m) for sq in short_queries)
+        ]
         # Bounded lexical rank, then recent corrections (higher version).
         lexical.sort(
-            key=lambda m: (self._lexical_score(q, m), m.version, m.created_at),
+            key=lambda m: (
+                max(self._lexical_score(sq, m) for sq in short_queries),
+                m.version,
+                m.created_at,
+            ),
             reverse=True,
         )
         if not hybrid or self._embeddings is None or len(lexical) >= limit:
