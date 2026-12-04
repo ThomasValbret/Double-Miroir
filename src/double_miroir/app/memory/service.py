@@ -909,6 +909,8 @@ class MemoryService:
         embedding_provider: str | None = None,
         statuses: Sequence[str] | None = None,
         diagnostics: dict[str, Any] | None = None,
+        provider_family: str | None = None,
+        candidate_filter: Any | None = None,
     ) -> list[MemoryItem]:
         """Hybrid retrieval (lexical + embeddings) with mandatory ACL filters.
 
@@ -1110,6 +1112,12 @@ class MemoryService:
                 not include_inferred
                 and item.preference_origin == PreferenceOrigin.INFERRED
             ):
+                continue
+            # Provider-isolated learned rows never enter ambient/global recall.
+            family=(item.provenance or {}).get("multi_memory_family")
+            if family and family != provider_family:
+                continue
+            if candidate_filter is not None and not candidate_filter(item):
                 continue
             candidates.append(item)
 
@@ -1567,6 +1575,8 @@ class MemoryService:
             if item.profile_id != profile_id:
                 continue
             if item.project_id != project_id:
+                continue
+            if (item.subject_key.startswith("provider-") or subject_key.startswith("provider-")) and item.subject_key != subject_key:
                 continue
             if item.scope != scope or (item.subject_key != subject_key and not
                     (item.provenance.get("previous_locations") and

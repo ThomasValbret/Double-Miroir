@@ -70,6 +70,7 @@ class MultiChatConfiguration:
             raise IsolationError("Multi-chat configuration is owner-only")
         if conv.temporary:
             raise DomainError("Multi-chat configuration requires a durable conversation")
+        self.service.lifecycle.project_access(actor,conv.project_id)
         return conv
 
     def get(self,actor,thread):
@@ -77,8 +78,9 @@ class MultiChatConfiguration:
         rows=self.pg.fetchall("SELECT revision,config FROM multi_chat_configurations WHERE conversation_id=%s",(str(thread),))
         rev,data=rows[0] if rows else (0,None)
         return {"revision":int(rev),"config":json.loads(data) if isinstance(data,str) else data,
-                "execution_available":bool(data and (json.loads(data) if isinstance(data,str) else data).get("memory")=="fresh"),
-                "execution_modes":["fresh"], "requires_transcript_consent":True}
+                "execution_available":bool(data),
+                "execution_modes":["shared","provider","biography","fresh"], "requires_transcript_consent":True,
+                "requires_memory_consent":True}
 
     def save(self,actor,thread,revision,config):
         self._owner(actor,thread)
