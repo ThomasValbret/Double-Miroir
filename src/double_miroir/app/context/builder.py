@@ -76,7 +76,7 @@ class ContextBuilder:
         memory: MemoryService | None = None,
         token_budget: TokenBudget | None = None,
     ) -> None:
-        self.evidence = evidence or EvidenceRegister()
+        self.evidence = evidence if evidence is not None else EvidenceRegister()
         self.artifacts = artifacts or ArtifactManager()
         self.memory = memory or MemoryService()
         self.token_budget = token_budget or TokenBudget()

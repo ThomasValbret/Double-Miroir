@@ -173,6 +173,7 @@ class ConversationService:
         self.context_builder = context_builder or ContextBuilder(
             memory=self.memory,
             artifacts=self.artifacts,
+            evidence=self.tools.evidence,
         )
         self.inference = inference or config_from_env()
         if classifiers is None:

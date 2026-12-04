@@ -60,19 +60,40 @@ def test_project_evidence_cannot_enter_unscoped_context():
     entry = svc.tools.evidence.record(source=source, span=span)
     assembly = svc.context_builder.build(profile=profile, project=None,
         evidence_entries=[entry], elastic=True)
+    assert svc.context_builder.evidence is svc.tools.evidence
     assert not any("SECRET" in block.content for block in assembly.blocks)
 
 
 def test_profile_memory_origin_thread_does_not_restrict_profile_scope():
-    from double_miroir.domain.entities import MemoryItem, MemoryKind, MemoryScope
+    from double_miroir.domain.entities import MemoryItem, MemoryKind, MemoryScope, PreferenceOrigin
     svc = ConversationService()
     profile, _ = svc.bootstrap_profile(email="memory-origin@example.test", display_name="Test")
     current, other = uuid4(), uuid4()
     global_memory = MemoryItem(profile_id=profile.id, conversation_id=other,
-        scope=MemoryScope.PROFILE, kind=MemoryKind.PREFERENCE, content="GLOBAL-WITNESS")
+        scope=MemoryScope.PROFILE, kind=MemoryKind.SEMANTIC,
+        preference_origin=PreferenceOrigin.EXPLICIT, content="GLOBAL-WITNESS")
     thread_memory = global_memory.model_copy(update={
         "id": uuid4(), "scope": MemoryScope.THREAD, "content": "THREAD-SECRET"})
     assembly = svc.context_builder.build(profile=profile, project=None,
         conversation_id=current, memories=[global_memory, thread_memory], elastic=True)
     assert global_memory.id in {b.memory_id for b in assembly.blocks}
     assert thread_memory.id not in {b.memory_id for b in assembly.blocks}
+
+
+def test_tool_evidence_is_visible_to_context_in_its_own_scope():
+    from double_miroir.domain.entities import Source, SourceSpan
+    svc = ConversationService()
+    profile, _ = svc.bootstrap_profile(email="shared-evidence@example.test", display_name="Test")
+    project = svc.create_project(owner_profile_id=profile.id, name="P")
+    run_id = uuid4()
+    source = Source(uri="https://example.test/receipt", title="Evidence",
+                    profile_id=profile.id, project_id=project.id)
+    span = SourceSpan(source_id=source.id, start=0, end=15, text="VISIBLE-WITNESS")
+    svc.tools.evidence.record(source=source, span=span, run_id=run_id)
+    assembly = svc.context_builder.build(profile=profile, project=project,
+        run_id=run_id, elastic=True)
+    assert any(block.span_id == span.id and "VISIBLE-WITNESS" in block.content
+               for block in assembly.blocks)
+    outside = svc.context_builder.build(profile=profile, project=None,
+        run_id=run_id, elastic=True)
+    assert not any(block.span_id == span.id for block in outside.blocks)
