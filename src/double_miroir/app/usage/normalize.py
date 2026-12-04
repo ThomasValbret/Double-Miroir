@@ -58,6 +58,10 @@ def _as_int(value: Any) -> int | None:
         return None
 
 
+def _first_known(*values):
+    return next((value for value in values if value is not None), None)
+
+
 def normalize_usage(
     raw: dict[str, Any] | None,
     *,
@@ -71,23 +75,19 @@ def normalize_usage(
 ) -> NormalizedUsage:
     raw = dict(raw or {})
     # OpenAI / compat
-    inp = _as_int(raw.get("prompt_tokens") or raw.get("input_tokens"))
-    out = _as_int(raw.get("completion_tokens") or raw.get("output_tokens"))
+    inp = _as_int(_first_known(raw.get("prompt_tokens"), raw.get("input_tokens")))
+    out = _as_int(_first_known(raw.get("completion_tokens"), raw.get("output_tokens")))
     total = _as_int(raw.get("total_tokens"))
     details = raw.get("prompt_tokens_details")
     cached_from_details = (
         details.get("cached_tokens") if isinstance(details, dict) else None
     )
     cache_read = _as_int(
-        raw.get("cache_read_input_tokens")
-        or cached_from_details
-        or raw.get("cached_content_token_count")
-        or raw.get("cachedContentTokenCount")
-        or raw.get("cacheReadTokens")
+        _first_known(raw.get("cache_read_input_tokens"), cached_from_details,
+                     raw.get("cached_content_token_count"),raw.get("cachedContentTokenCount"),raw.get("cacheReadTokens"))
     )
     cache_write = _as_int(
-        raw.get("cache_creation_input_tokens")
-        or raw.get("cacheWriteTokens")
+        _first_known(raw.get("cache_creation_input_tokens"),raw.get("cacheWriteTokens"))
     )
     # Anthropic streams may split input in message_start and output in message_delta.
     if inp is None:

@@ -150,7 +150,7 @@ class ChatPreferences:
                 values.extend(bucket["run.call_record"])
             elif bucket["run.usage"]:
                 legacy+=1
-                values.extend(bucket["run.usage"])
+                values.extend({**x,"cost_usd":None if x.get("cost_usd")==0 and not str(x.get("provider","")).startswith("mock-") else x.get("cost_usd")} for x in bucket["run.usage"])
         fields=("input_tokens","output_tokens","reflection_tokens","cache_read_tokens","cache_write_tokens","cost_usd")
         def summarize(records):
             result={"calls":len(records)}
