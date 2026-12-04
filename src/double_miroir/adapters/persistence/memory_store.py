@@ -6,7 +6,7 @@ import json
 import re
 from datetime import datetime, timezone
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from double_miroir.adapters.persistence.postgres import Postgres
 from double_miroir.domain.entities import (
@@ -197,7 +197,7 @@ class PostgresMemoryStore:
             pass
         if scope_bits:
             clauses.append("(" + " OR ".join(scope_bits) + ")")
-        elif not include_profile_rows and not include_project_rows:
+        else:
             return []
 
         where = " AND ".join(clauses)
@@ -259,6 +259,107 @@ class PostgresMemoryStore:
             (*params, *like_params, int(limit)),
         )
         return [UUID(str(r[0])) for r in rows]
+
+    @staticmethod
+    def _active_scope(*, profile_id, project_id, conversation_id, include_profile, include_project):
+        clauses = ["m.profile_id=%s", "m.purged=false", "m.status='active'",
+                   "(m.expires_at IS NULL OR m.expires_at > now())",
+                   "m.forgotten_at IS NULL", "m.scope <> 'temp'"]
+        params = [str(profile_id)]
+        scopes = []
+        if include_profile:
+            scopes.append("m.project_id IS NULL AND m.scope <> 'project'")
+        if include_project and project_id is not None:
+            scopes.append("m.project_id=%s")
+            params.append(str(project_id))
+        if not scopes:
+            return None, []
+        clauses.append("(" + " OR ".join("(" + s + ")" for s in scopes) + ")")
+        if conversation_id is None:
+            clauses.append("m.scope <> 'thread'")
+        else:
+            clauses.append("(m.scope <> 'thread' OR m.conversation_id=%s)")
+            params.append(str(conversation_id))
+        return " AND ".join(clauses), params
+
+    def upsert_memory_embedding(self, item, result):
+        # Existing embedding_docs registry; variable dimensions are stored as
+        # JSON rather than truncating to the old optional vector(768) schema.
+        # No raw memory content in the vector metadata.
+        import hashlib
+        digest = hashlib.sha256(item.content.encode()).hexdigest()
+        self.pg.execute("""
+            INSERT INTO embedding_docs
+              (id, profile_id, project_id, source_kind, source_id, provider, model,
+               dims, content_preview, metadata)
+            SELECT %s,m.profile_id,m.project_id,'memory',m.id::text,%s,%s,%s,'',%s::jsonb
+            FROM memory_items m WHERE m.id=%s AND m.profile_id=%s AND m.status='active'
+              AND m.purged=false AND m.forgotten_at IS NULL AND m.content=%s
+            ON CONFLICT (profile_id,source_kind,source_id,provider,model)
+            DO UPDATE SET dims=EXCLUDED.dims, metadata=EXCLUDED.metadata,
+                          project_id=EXCLUDED.project_id, content_preview=''
+            """, (str(uuid4()), result.provider, result.model, result.dims,
+                  json.dumps({"vector": result.embedding, "content_digest": digest}),
+                  str(item.id), str(item.profile_id), item.content))
+
+    def delete_memory_embedding(self, memory_id, *, profile_id):
+        self.pg.execute("""
+            DELETE FROM embedding_docs WHERE profile_id=%s
+              AND source_kind='memory' AND source_id=%s
+            """, (str(profile_id), str(memory_id)))
+
+    def unindexed_memories(self, *, profile_id, project_id, conversation_id,
+                           include_profile, include_project, model, limit=16):
+        where, params = self._active_scope(
+            profile_id=profile_id, project_id=project_id, conversation_id=conversation_id,
+            include_profile=include_profile, include_project=include_project)
+        if where is None:
+            return []
+        rows = self.pg.fetchall(f"""
+            SELECT m.id FROM memory_items m WHERE {where}
+            AND NOT EXISTS (SELECT 1 FROM embedding_docs e
+                WHERE e.profile_id=m.profile_id AND e.source_kind='memory'
+                  AND e.source_id=m.id::text AND e.provider='local-semantic' AND e.model=%s)
+            ORDER BY m.created_at DESC,m.id LIMIT %s
+            """, (*params, model, min(64,max(1,int(limit)))))
+        return [item for row in rows if (item := self.get_item(UUID(str(row[0])))) is not None]
+
+    def search_memory_embeddings(self, *, profile_id, project_id, conversation_id,
+                                 include_profile, include_project, query, limit=32):
+        import hashlib
+        import math
+        from double_miroir.app.embeddings.service import cosine
+        where, params = self._active_scope(
+            profile_id=profile_id, project_id=project_id, conversation_id=conversation_id,
+            include_profile=include_profile, include_project=include_project)
+        if where is None or query.stub or query.provider != "local-semantic":
+            return []
+        # Exact cosine over a bounded scoped candidate set. No mixed models
+        # or dimensions, no cross-profile vector fetch, no dependency on pgvector.
+        rows = self.pg.fetchall(f"""
+            SELECT m.id,m.content,e.metadata FROM memory_items m
+            JOIN embedding_docs e ON e.profile_id=m.profile_id AND e.source_id=m.id::text
+              AND e.source_kind='memory'
+            WHERE {where} AND e.provider=%s AND e.model=%s AND e.dims=%s
+            ORDER BY m.created_at DESC,m.id LIMIT 4096
+            """, (*params, query.provider, query.model, query.dims))
+        hits = []
+        for mid, content, metadata in rows:
+            meta = metadata if isinstance(metadata, dict) else json.loads(metadata)
+            if meta.get("content_digest") != hashlib.sha256(content.encode()).hexdigest():
+                continue
+            vec = meta.get("vector")
+            if not isinstance(vec, list) or len(vec) != query.dims:
+                continue
+            try:
+                values = [float(x) for x in vec]
+                if not all(math.isfinite(x) for x in values):
+                    continue
+                hits.append({"id": str(mid), "score": cosine(query.embedding, values)})
+            except (TypeError, ValueError):
+                continue
+        hits.sort(key=lambda hit: hit["score"], reverse=True)
+        return hits[:max(0,int(limit))]
 
     def block_subject(
         self,

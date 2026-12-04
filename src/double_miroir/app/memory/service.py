@@ -978,6 +978,8 @@ class MemoryService:
                             vector_hits = self._embeddings.search(
                                 query, tenant_id=str(profile_id), provider=provider, limit=max(32, limit*4))
                         for hit in vector_hits:
+                            if not isinstance(hit, dict) or not hit.get("id"):
+                                continue
                             mid = UUID(str(hit["id"]))
                             score = float(hit.get("score") or 0)
                             if score < 0.72:
@@ -986,6 +988,7 @@ class MemoryService:
                                    else self._items.get(mid))
                             if row is not None:
                                 semantic_scores[mid] = score
+                                source_items = [x for x in source_items if x.id != mid]
                                 source_items.append(row)
                 except Exception:
                     # Local model missing or incompatible: transparent lexical/concept path.
@@ -997,6 +1000,8 @@ class MemoryService:
                 continue
             seen_candidates.add(item.id)
             if item.purged:
+                continue
+            if item.forgotten_at is not None and not include_history and MemoryStatus.FORGOTTEN not in status_filter:
                 continue
             if item.profile_id != profile_id:
                 continue
@@ -1310,7 +1315,7 @@ class MemoryService:
     def _index_item(self, item: MemoryItem) -> None:
         if self._embeddings is None:
             return
-        if item.status not in {MemoryStatus.ACTIVE, MemoryStatus.PENDING_RESOLUTION}:
+        if item.status is not MemoryStatus.ACTIVE or item.scope is MemoryScope.TEMP:
             return
         try:
             result = self._embeddings.upsert_memory_vector(
@@ -1333,7 +1338,12 @@ class MemoryService:
 
     def _deindex_item(self, memory_id: UUID, *, tenant_id: str) -> None:
         if self._store is not None and hasattr(self._store, "delete_memory_embedding"):
-            self._store.delete_memory_embedding(memory_id, profile_id=UUID(tenant_id))
+            try:
+                self._store.delete_memory_embedding(memory_id, profile_id=UUID(tenant_id))
+            except Exception:
+                # The canonical row is already inactive; scoped SQL joins fail
+                # closed even if cleanup failed. Surface cleanup on next audit.
+                pass
         if self._embeddings is None:
             return
         try:
@@ -1345,7 +1355,7 @@ class MemoryService:
 
     def _require(self, memory_id: UUID, *, actor: UUID) -> MemoryItem:
         item = self._items.get(memory_id)
-        if self._store is not None:
+        if self._store is not None and (item is None or item.scope is not MemoryScope.TEMP):
             item = self._store.get_item(memory_id)
             if item is not None:
                 self._items[item.id] = item
