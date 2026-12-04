@@ -883,7 +883,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             if m.role.value == "assistant" and str(m.run_id) in attribution:
                 row["speaker"] = attribution[str(m.run_id)]
             rows.append(row)
-        return JSONResponse({"messages": rows})
+        return JSONResponse({"messages": rows, "multi_chat":svc.multi_runtime.is_multi(conversation_id)})
 
     async def edit_message(request: Request) -> Response:
         conversation_id = UUID(request.path_params["conversation_id"])
@@ -1065,8 +1065,10 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 status = 403
             return _json_error(exc, status)
 
-        # Ensure an executor owns advancement; SSE only reads the journal.
-        svc.ensure_executor(run_id)
+        # Multi-chat progression belongs exclusively to its durable cycle driver.
+        # Viewing/reconnecting a speaker stream must never restart an executor.
+        if not svc.multi_runtime.is_multi(svc.get_run(run_id).conversation_id):
+            svc.ensure_executor(run_id)
 
         return StreamingResponse(
             _journal_event_stream(svc, run_id, cursor),
@@ -2068,9 +2070,25 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             if request.method=="POST":
                 body=await request.json()
                 return JSONResponse(await asyncio.to_thread(svc.multi_runtime.start,actor,thread,body),status_code=201)
+            if request.query_params.get("summary")=="1":
+                return JSONResponse(await asyncio.to_thread(svc.multi_runtime.overview,actor,thread))
             return JSONResponse({"cycles":await asyncio.to_thread(svc.multi_runtime.list,actor,thread)})
         except (DomainError,ValueError) as exc:
             return _json_error(exc,409 if isinstance(exc,VersionConflictError) else 403 if isinstance(exc,IsolationError) else 400)
+
+    async def multi_chat_model_defaults(request: Request) -> Response:
+        """Resolve the actual transport, without creating a run or modifying settings."""
+        try:
+            actor=_require_session(request,svc).profile_id
+            thread=UUID(request.path_params["conversation_id"])
+            svc.multi_chat._owner(actor,thread)
+            q=request.query_params
+            transport=svc._admit_transport(actor=actor,provider=q.get("provider",""),
+                model=q.get("model",""),connection_id=UUID(q["connection_id"]) if q.get("connection_id") else None,
+                effort=q.get("effort","auto"))
+            return JSONResponse(svc.chat_preferences.defaults(transport["pack"]))
+        except (DomainError,ValueError) as exc:
+            return _json_error(exc,403 if isinstance(exc,IsolationError) else 400)
 
     async def multi_chat_cycle(request: Request) -> Response:
         try:
@@ -2710,6 +2728,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/conversations/{conversation_id}/preferences", chat_preferences, methods=["GET","PATCH"]),
         Route("/conversations/{conversation_id}/usage", chat_usage, methods=["GET"]),
         Route("/conversations/{conversation_id}/multi-chat", multi_chat_configuration, methods=["GET","PATCH"]),
+        Route("/conversations/{conversation_id}/multi-chat/model-defaults", multi_chat_model_defaults, methods=["GET"]),
         Route("/conversations/{conversation_id}/multi-chat/cycles", multi_chat_cycles, methods=["GET","POST"]),
         Route("/conversations/{conversation_id}/multi-chat/cycles/{cycle_id}", multi_chat_cycle, methods=["GET","POST"]),
         Route("/settings/prompts", settings_prompts, methods=["GET", "POST"]),

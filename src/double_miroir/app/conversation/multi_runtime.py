@@ -217,6 +217,38 @@ class MultiChatRuntime:
                                        for k in group[0]} for sid,group in totals.items()}
         return row
 
+    def overview(self,actor,thread):
+        """Read-only cumulative usage across ALL cycles, including retired slots.
+
+        The same run ID is counted only once. An absent/unknown counter is not zero.
+        No dispatch, recovery or transport resolution happens on this path.
+        """
+        from decimal import Decimal
+        self._owner(actor,thread)
+        latest=self.pg.fetchall("SELECT id FROM multi_chat_cycles WHERE conversation_id=%s AND profile_id=%s ORDER BY created_at DESC,id DESC LIMIT 1",(str(thread),str(actor)))
+        rows=self.pg.fetchall("""SELECT DISTINCT ON (s->>'run_id') s->>'run_id',s->>'participant_id',p->>'name',p->>'color'
+            FROM multi_chat_cycles c CROSS JOIN LATERAL jsonb_array_elements(c.data->'steps') s
+            CROSS JOIN LATERAL jsonb_array_elements(c.data->'config'->'participants') p
+            WHERE c.conversation_id=%s AND c.profile_id=%s AND s->>'run_id' IS NOT NULL AND p->>'id'=s->>'participant_id'
+            ORDER BY s->>'run_id',c.created_at DESC""",(str(thread),str(actor)))
+        # Only metadata from persisted call receipts. Empty usage from a currently
+        # running step remains unknown, even when earlier steps were measured.
+        totals={}
+        for rid,sid,name,color in rows:
+            usage=self._usage(UUID(rid))
+            entry=totals.setdefault(sid,{"name":name,"color":color,"calls":0,"runs":0,
+                **{k:0 for k in ("input_tokens","output_tokens","reflection_tokens","cache_read_tokens","cache_write_tokens","cost_usd")}})
+            entry["runs"]+=1
+            for key,value in usage.items():
+                entry[key]=entry[key]+value if entry[key] is not None and value is not None else None
+        fx=self.svc.chat_preferences.get(actor)
+        rate=fx.get("usd_to_eur")
+        for entry in totals.values():
+            cost=entry["cost_usd"]
+            entry["cost_eur"]=str((Decimal(str(cost))*Decimal(str(rate))).quantize(Decimal("0.0001"))) if cost is not None and rate is not None else None
+        return {"latest":self.view(actor,thread,UUID(str(latest[0][0]))) if latest else None,
+                "participant_usage":totals,"fx_date":fx.get("fx_date")}
+
     def list(self,actor,thread):
         self._owner(actor,thread)
         return [self.view(actor,thread,UUID(str(r[0]))) for r in self.pg.fetchall(

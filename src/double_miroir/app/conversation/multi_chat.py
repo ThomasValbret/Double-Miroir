@@ -1,5 +1,5 @@
 """Durable configuration and actual provider participation for multi-chat.
-No scheduler yet: saving a configuration never sends a request.
+Saving a configuration never sends a request.
 """
 from __future__ import annotations
 
@@ -74,16 +74,18 @@ class MultiChatConfiguration:
         return conv
 
     def get(self,actor,thread):
-        self._owner(actor,thread)
+        conv=self._owner(actor,thread)
         rows=self.pg.fetchall("SELECT revision,config FROM multi_chat_configurations WHERE conversation_id=%s",(str(thread),))
         rev,data=rows[0] if rows else (0,None)
         return {"revision":int(rev),"config":json.loads(data) if isinstance(data,str) else data,
-                "execution_available":bool(data),
+                "execution_available":bool(data) and not conv.archived,
                 "execution_modes":["shared","provider","biography","fresh"], "requires_transcript_consent":True,
                 "requires_memory_consent":True}
 
     def save(self,actor,thread,revision,config):
-        self._owner(actor,thread)
+        conv=self._owner(actor,thread)
+        if conv.archived:
+            raise DomainError("Restore the conversation before editing configuration")
         if type(revision) is not int or revision<0:
             raise DomainError("Invalid configuration revision")
         try:
@@ -97,8 +99,7 @@ class MultiChatConfiguration:
             if participant.settings.model_overrides:
                 raise DomainError("Use participant native_settings, not thread model overrides")
             validate_native(pack,participant.native_settings.model_dump(),participant.effort)
-            if participant.settings.temperature is not None and (not pack.capabilities.supports_temperature or (pack.provider=="anthropic" and participant.settings.temperature>1)):
-                raise DomainError("Temperature unsupported for "+participant.name)
+            self.service.multi_runtime.participant_preferences(participant.model_dump(mode="json"),pack)
         self.pg.execute("INSERT INTO multi_chat_configurations(conversation_id,revision,config) VALUES(%s,0,NULL) ON CONFLICT DO NOTHING",(str(thread),))
         rows=self.pg.fetchall("""UPDATE multi_chat_configurations SET revision=revision+1,config=%s::jsonb,
             updated_at=now() WHERE conversation_id=%s AND revision=%s RETURNING revision""",

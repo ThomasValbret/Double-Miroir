@@ -53,6 +53,7 @@
       localStorage.removeItem("dm_last_event_seq");
     }
     window.DMPersonal?.threadChanged();
+    window.DMMulti?.threadChanged();
   }
 
   function draftKey(conversationId) {
@@ -167,7 +168,7 @@
     const text = await res.text();
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
-    if (!res.ok) throw new Error((data && data.error) || res.statusText);
+    if (!res.ok) { const error=new Error((data && data.error) || res.statusText);error.status=res.status;throw error; }
     return data;
   }
 
@@ -196,6 +197,7 @@
     if(state.activeEs){state.activeEs.close();state.activeEs=null;}
     window.DMMissions?.reset();
     window.DMPersonal?.reset();
+    window.DMMulti?.reset();
     activateTab("overview");
     $("#view-login").hidden = false;
     $("#view-app").hidden = true;
@@ -209,6 +211,7 @@
     await bootstrapWorkspace();
     await refreshProviders();
     window.DMPersonal?.threadChanged(true);
+    await window.DMMulti?.threadChanged(true);
     await refreshLibrary();
     await refreshArtifacts();
     await refreshCapabilities();
@@ -314,6 +317,7 @@
         const msgs = await api(`/conversations/${state.conversationId}/messages`);
         renderThread(msgs.messages || []);
         setChatStatus(`Fil ${state.conversationId.slice(0, 8)} · modèle sélectionné ci-dessous`);
+        if(msgs.multi_chat){state.activeRunId=null;state.lastEventSeq=0;}
         await reattachActiveRun();
         persistWorkspace();
         restoreComposerDraft();
@@ -347,6 +351,7 @@
         const msgs = await api(`/conversations/${state.conversationId}/messages`);
         renderThread(msgs.messages || []);
         setChatStatus(`Fil ${state.conversationId.slice(0, 8)}`);
+        if(msgs.multi_chat){state.activeRunId=null;state.lastEventSeq=0;}
         await reattachActiveRun();
         persistWorkspace();
         restoreComposerDraft();
@@ -515,6 +520,7 @@
     if (m.run_id) el.dataset.runId = m.run_id;
     if (m.role === "assistant") {
       renderAssistantContent(el, m.content, m.artifact_refs || [], m.citation_refs || [], m);
+      if(m.speaker)window.DMMulti?.decorate(el,m.speaker);
       if (m.model || m.provider) {
         const meta = document.createElement("div");
         meta.className = "msg-model";
@@ -554,6 +560,7 @@
     editBtn.type = "button";
     editBtn.className = "ghost";
     editBtn.textContent = "Éditer";
+    editBtn.classList.add("ordinary-chat-action");
     editBtn.addEventListener("click", () => beginEditMessage(m, el));
     actions.appendChild(editBtn);
     el.appendChild(actions);
@@ -625,6 +632,7 @@
   async function refreshProviders() {
     const data = await api("/providers");
     state.providerCatalog = data;
+    window.DMMulti?.catalogChanged();
     const sel = $("#chat-provider");
     const modelSel = $("#chat-model");
     sel.innerHTML = "";
@@ -1098,6 +1106,7 @@
       regen.type = "button";
       regen.className = "ghost";
       regen.textContent = "Régénérer";
+      regen.classList.add("ordinary-chat-action");
       regen.addEventListener("click", async () => {
         if(state.sending||state.activeRunId||state.switching)return;
         state.sending=true; regen.disabled=true;
@@ -1470,6 +1479,7 @@
 
   window.DMMissions?.init({ api, state, composerSelection, activateTab, openMissionChat });
   window.DMPersonal?.init({api,state,composerSelection});
+  window.DMMulti?.init({api,state,openMissionChat,refreshThreads,renderThread,renderMarkdown,setChatError,setChatStatus,clearComposerDraft,saveComposerDraft,autosizeChatInput});
   $("#btn-mission-from-chat")?.addEventListener("click", () => {
     activateTab("missions");
     window.DMMissions?.newMission($("#chat-input").value);
@@ -1542,7 +1552,7 @@
   });
 
   $("#btn-logout").addEventListener("click", async () => {
-    try { await window.DMPersonal?.flush(); } catch(ex) { setChatError(ex.message); return; }
+    try { await window.DMPersonal?.flush(); await window.DMMulti?.flush(); } catch(ex) { setChatError(ex.message); return; }
     try { await api("/auth/logout", { method: "POST" }); } catch {}
     state.token = "";
     localStorage.removeItem("dm_token");
@@ -1656,6 +1666,8 @@
     const input = $("#chat-input");
     const content = input.value.trim();
     if (!content || !state.conversationId || state.sending || state.switching || state.activeRunId) return;
+    try { if(await window.DMMulti?.handleSend(content))return; } catch(ex){setChatError(ex.message);return;}
+    if(state.sending||state.switching||state.activeRunId)return;
     let max_output_tokens;
     try { max_output_tokens = resolveComposerCeiling(); }
     catch (ex) { setChatError(ex.message); return; }
@@ -2103,6 +2115,7 @@
           updateComposerProjectLabel();
           await refreshProjectsRail();
           await refreshComposerSources();
+          if(msgs.multi_chat){state.activeRunId=null;state.lastEventSeq=0;}
           await reattachActiveRun();
           } catch(ex){setChatError(ex.message);} finally {state.switching=false;}
         });
@@ -2396,6 +2409,7 @@
         await refreshProjectsRail();
         await refreshProviders();
         window.DMPersonal?.threadChanged(true);
+        await window.DMMulti?.threadChanged(true);
         await refreshLibrary();
         await refreshArtifacts();
         await refreshCapabilities();

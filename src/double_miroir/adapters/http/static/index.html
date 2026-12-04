@@ -44,6 +44,8 @@
             <h1>Chat</h1>
             <div class="row">
               <button type="button" id="btn-chat-advanced" class="ghost" aria-expanded="false" aria-controls="chat-advanced">Réglages du modèle</button>
+              <button type="button" id="btn-multi-advanced" class="ghost" aria-expanded="false" aria-controls="multi-advanced" hidden>Réglages des participants</button>
+              <button type="button" id="btn-new-multi-chat" class="ghost">Chat multi-tour</button>
               <button type="button" id="btn-toggle-projects" class="ghost" aria-controls="projects-rail" aria-expanded="true">Projets et fils</button>
               <button type="button" id="btn-mission-from-chat" class="ghost">Créer une mission</button>
               <button type="button" id="btn-new-chat" class="ghost">Nouveau chat</button>
@@ -86,6 +88,16 @@
               <button type="button" id="btn-save-project" class="ghost">Enregistrer projet</button>
               <p id="project-url-version" class="hint"></p>
               </details>
+              <section id="multi-config" hidden aria-label="Configuration multi-chat">
+                <div class="row"><strong>Participants</strong><button type="button" id="multi-add" class="ghost" aria-label="Ajouter un participant">+</button></div>
+                <div id="multi-participants"></div>
+                <div class="row"><strong>Ordre de parole</strong><button type="button" id="multi-add-step" class="ghost" aria-label="Ajouter une intervention">+</button></div>
+                <ol id="multi-order"></ol>
+                <label>Mémoire<select id="multi-memory"><option value="shared">Partagée</option><option value="provider">Par fournisseur</option><option value="biography">Biographie seule</option><option value="fresh">Vierge</option></select></label>
+                <p id="multi-memory-info" class="hint"></p>
+                <p id="multi-config-status" role="status" class="hint"></p>
+                <button type="button" id="multi-config-reload" class="ghost" hidden>Relire la configuration enregistrée</button>
+              </section>
               <h3 class="rail-sub">Sources</h3>
               <ul id="project-sources-list" class="list"></ul>
               <div class="canvas-rail-head" style="margin-top:0.75rem">
@@ -106,6 +118,11 @@
               <ul id="threads-list-alt" class="list"></ul>
             </aside>
             <div class="chat-main">
+              <section id="multi-cycle" hidden aria-label="Cycle multi-chat">
+                <div class="row"><strong id="multi-cycle-status" role="status">Aucun cycle</strong><button type="button" id="multi-pause" class="ghost" hidden>Pause</button><button type="button" id="multi-resume" class="ghost" hidden>Reprendre</button><button type="button" id="multi-stop" class="ghost" hidden>Arrêter le cycle</button></div>
+                <div id="multi-cycle-order" aria-label="Interventions du cycle"></div>
+                <p id="multi-cycle-budget" class="hint"></p><p id="multi-cycle-note" class="hint"></p>
+              </section>
               <div id="chat-log" class="chat-log" role="log" aria-label="Conversation"></div>
               <aside id="citation-panel" class="citation-panel" hidden>
                 <div class="row" style="justify-content:space-between">
@@ -135,6 +152,12 @@
                   autocomplete="off"
                 ></textarea>
                 <p class="hint composer-keys">Entrée envoie · Maj+Entrée nouvelle ligne · collage multiligne OK</p>
+                <div id="multi-consent" hidden>
+                  <label class="row"><input type="checkbox" id="multi-consent-transcript" /> J’autorise le partage du texte du fil avec les participants de ce cycle.</label>
+                  <label class="row" id="multi-consent-memory-wrap"><input type="checkbox" id="multi-consent-memory" /> J’autorise la transmission des mémoires permises par le mode sélectionné.</label>
+                  <label>Budget du cycle ($)<input type="number" id="multi-budget" min="0.000001" max="100" step="any" value="1" /></label>
+                  <p class="hint">Les réponses peuvent contenir des informations rappelées puis partagées dans le transcript. Les outils et fichiers ne sont pas encore autorisés dans ce moteur.</p>
+                </div>
                 <div class="row composer-modes" aria-label="Type de demande">
                   <button type="button" class="ghost" data-research-prefix="Recherche sur le web : ">Recherche web</button>
                   <button type="button" class="ghost" data-research-prefix="Fais une recherche approfondie sur : ">Recherche approfondie</button>
@@ -191,6 +214,18 @@
               <div id="thread-native-controls"></div>
               <button type="button" class="ghost" id="thread-native-reset">Réinitialiser les paramètres du modèle</button>
               <button type="button" class="ghost" id="thread-legacy-reset" hidden>Effacer les anciens réglages hérités du fil</button>
+            </aside>
+            <aside id="multi-advanced" class="canvas-rail advanced-chat" hidden>
+              <div class="canvas-rail-head"><strong>Réglages du participant</strong><button type="button" id="multi-advanced-close" class="ghost">Fermer</button></div>
+              <label>Participant<select id="multi-settings-participant"></select></label>
+              <p id="multi-model-defaults" class="hint" role="status"></p>
+              <label>Prompt système pur<textarea id="multi-system-prompt" rows="10" maxlength="24000"></textarea></label>
+              <button type="button" id="multi-system-reset" class="ghost">Rétablir le prompt par défaut</button>
+              <label>Budget cumulé du participant ($)<input type="number" id="multi-participant-budget" min="0.000001" max="100" step="any"/></label>
+              <label>Plafond du tour (tokens, vide = Auto)<input type="number" id="multi-participant-ceiling" min="64" max="10000000" step="1"/></label>
+              <div id="multi-native-controls"></div>
+              <button type="button" id="multi-native-reset" class="ghost">Réinitialiser les paramètres natifs</button>
+              <p class="hint">Enregistrement automatique. Les réglages modifiés s’appliquent au cycle suivant. L’autorité, les mémoires et le transcript sont construits par le harnais.</p>
             </aside>
             <aside id="chat-canvas-rail" class="canvas-rail" hidden>
               <div class="canvas-rail-head">
@@ -475,6 +510,7 @@
   <script src="/assets/markdown.js"></script>
   <script src="/assets/missions.js"></script>
   <script src="/assets/personal-controls.js"></script>
+  <script src="/assets/multi-chat.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>
