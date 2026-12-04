@@ -337,7 +337,7 @@ class ConversationService:
                 return False
             try:
                 work = self.orchestrator.working_memory(UUID(str(raw)))
-            except DomainError:
+            except (DomainError, ValueError):
                 return False
             return mode_from_route(str(work.get("command_route") or "")) in PRODUCTION_MODES
 

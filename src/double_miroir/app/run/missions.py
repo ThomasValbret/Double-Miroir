@@ -337,8 +337,8 @@ class MissionService(MissionCognitionMixin, MissionAutonomyMixin, MissionDagMixi
         files = []
         if self._worker_mode(mission) in PRODUCTION_MODES:
             proof = self._production_receipt(mission, run.id)
-            if proof is None or proof.status != "pass":
-                raise DomainError("Production requires a passing host receipt")
+            if proof is None or proof.status != "pass" or not self._production_effects_safe(run.id):
+                raise DomainError("Production requires a passing host receipt and reconciled local effects")
             files = proof.files
         witness = Acquired(objective_index=mission.cursor, run_id=run.id, message_id=message.id,
                            files=files,
