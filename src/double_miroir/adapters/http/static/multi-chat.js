@@ -225,10 +225,10 @@
     if(!current(c))return;
     const r=c.latest,active=r&&ACTIVE.has(r.status),paused=r?.status==="PAUSED";
     $("#multi-cycle-status").textContent=r?"Cycle : "+r.status+" · "+r.cursor+"/"+r.steps.length:"Aucun cycle";
-    $("#multi-cycle-note").textContent=r?.reason?"Motif : "+r.reason:active?"La reprise est explicite après interruption du serveur.":"";
-    $("#multi-cycle-budget").textContent=r?"Estimé : "+Number(r.cost_usd||0).toFixed(4)+" $ / "+r.max_cost_usd+" $ · mémoire "+r.config.memory:"";
+    $("#multi-cycle-note").textContent=r?.reason?"Motif : "+r.reason:active?"La reprise est explicite après interruption du serveur.":(c.fxDate?"Coûts estimés · taux EUR du "+c.fxDate: "Coûts estimés ; EUR indisponible sans taux daté.");
+    $("#multi-cycle-budget").textContent=r?"Estimé : "+Number(r.cost_usd||0).toFixed(4)+" $ / "+r.max_cost_usd+" $ · mémoire "+r.config.memory+(r.source_snapshot?.length?" · "+r.source_snapshot.length+" document(s)":""):"";
     $("#multi-pause").hidden=r?.status!=="RUNNING";$("#multi-resume").hidden=!active;
-    $("#multi-resume").textContent=paused?"Reprendre":"Relancer le suivi / reprendre";
+    $("#multi-resume").textContent=paused?"Reprendre":"Reprendre l’exécution";
     $("#multi-stop").hidden=!active;
     for(const id of ["multi-pause","multi-resume","multi-stop"])$("#"+id).disabled=c.action;
     $("#multi-consent").hidden=!!active;$("#btn-send-chat").textContent=paused?"Intervenir et reprendre":"Lancer le cycle";
@@ -272,7 +272,7 @@
     c.polling=true;
     try{
       const d=await host.api(path(c)+"/cycles?summary=1");if(!current(c)||c.action)return;
-      c.latest=d.latest;c.totals=d.participant_usage||{};renderUsage(c);renderCycle(c);
+      c.latest=d.latest;c.totals=d.participant_usage||{};c.fxDate=d.fx_date;renderUsage(c);renderCycle(c);
       await reloadMessages(c);if(!current(c)||c.action)return;
       const r=c.latest,s=r?.steps?.[r.cursor];
       if(r&&ACTIVE.has(r.status)&&s?.run_id&&s.status==="RUNNING"){

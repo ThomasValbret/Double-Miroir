@@ -272,18 +272,26 @@ class MultiChatRuntime:
         from decimal import Decimal
         self._owner(actor,thread)
         latest=self.pg.fetchall("SELECT id FROM multi_chat_cycles WHERE conversation_id=%s AND profile_id=%s ORDER BY created_at DESC,id DESC LIMIT 1",(str(thread),str(actor)))
-        rows=self.pg.fetchall("""SELECT DISTINCT ON (s->>'run_id') s->>'run_id',s->>'participant_id',p->>'name',p->>'color'
+        rows=self.pg.fetchall("""WITH linked AS (
+            SELECT DISTINCT ON (s->>'run_id') s->>'run_id' AS rid,s->>'participant_id' AS sid,p->>'name' AS name,p->>'color' AS color
             FROM multi_chat_cycles c CROSS JOIN LATERAL jsonb_array_elements(c.data->'steps') s
             CROSS JOIN LATERAL jsonb_array_elements(c.data->'config'->'participants') p
             WHERE c.conversation_id=%s AND c.profile_id=%s AND s->>'run_id' IS NOT NULL AND p->>'id'=s->>'participant_id'
-            ORDER BY s->>'run_id',c.created_at DESC""",(str(thread),str(actor)))
+            ORDER BY s->>'run_id',c.created_at DESC)
+            SELECT l.rid,l.sid,l.name,l.color,e.payload FROM linked l LEFT JOIN run_events e
+              ON e.run_id=l.rid::uuid AND e.event_type='run.call_record' ORDER BY l.rid,e.seq""",(str(thread),str(actor)))
         # Only metadata from persisted call receipts. Empty usage from a currently
         # running step remains unknown, even when earlier steps were measured.
         totals={}
-        for rid,sid,name,color in rows:
-            usage=self._usage(UUID(rid))
-            entry=totals.setdefault(sid,{"name":name,"color":color,"calls":0,"runs":0,
-                **{k:0 for k in ("input_tokens","output_tokens","reflection_tokens","cache_read_tokens","cache_write_tokens","cost_usd")}})
+        grouped={}
+        keys=("input_tokens","output_tokens","reflection_tokens","cache_read_tokens","cache_write_tokens","cost_usd")
+        for rid,sid,name,color,payload in rows:
+            entry=grouped.setdefault(rid,(sid,name,color,[]))
+            if payload is not None:
+                entry[3].append(json.loads(payload) if isinstance(payload,str) else payload)
+        for sid,name,color,records in grouped.values():
+            usage={"calls":len(records),**{k:sum(r[k] for r in records) if records and all(r.get(k) is not None for r in records) else None for k in keys}}
+            entry=totals.setdefault(sid,{"name":name,"color":color,"calls":0,"runs":0,**{k:0 for k in keys}})
             entry["runs"]+=1
             for key,value in usage.items():
                 entry[key]=entry[key]+value if entry[key] is not None and value is not None else None
@@ -293,7 +301,7 @@ class MultiChatRuntime:
             cost=entry["cost_usd"]
             entry["cost_eur"]=str((Decimal(str(cost))*Decimal(str(rate))).quantize(Decimal("0.0001"))) if cost is not None and rate is not None else None
         return {"latest":self.view(actor,thread,UUID(str(latest[0][0]))) if latest else None,
-                "participant_usage":totals,"fx_date":fx.get("fx_date")}
+                "participant_usage":totals,"fx_date":str(fx["fx_date"]) if fx.get("fx_date") else None}
 
     def list(self,actor,thread):
         self._owner(actor,thread)
