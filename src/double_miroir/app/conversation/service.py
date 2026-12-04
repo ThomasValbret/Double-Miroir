@@ -86,6 +86,7 @@ from double_miroir.app.memory.retrieval import (
 from double_miroir.app.prompt.compiler import PromptCompiler
 from double_miroir.app.run.orchestrator import RunOrchestrator
 from double_miroir.app.run.worker_scope import mode_from_route, allowed_worker_tools, authorize_worker_tool
+from double_miroir.app.run.production import PRODUCTION_MODES, check_workspace, workspace_for, stage_production_inputs
 from double_miroir.app.telemetry.call_port import CallPort
 from double_miroir.app.tools.builtin import ReadToolStack, build_read_tool_stack
 from double_miroir.app.tools.execution import ExecutionToolStack, build_execution_tool_stack
@@ -330,10 +331,22 @@ class ConversationService:
         def _register_asset(**kwargs: Any) -> Any:
             return self.attachments.upload(**kwargs)
 
+        def _production_scope(payload):
+            raw = payload.get("run_id")
+            if not raw:
+                return False
+            try:
+                work = self.orchestrator.working_memory(UUID(str(raw)))
+            except DomainError:
+                return False
+            return mode_from_route(str(work.get("command_route") or "")) in PRODUCTION_MODES
+
         stack = build_execution_tool_stack(
             registry=self.tools.registry,
             ledger=self.tools.ledger,
             asset_registrar=_register_asset,
+            production_scope=_production_scope,
+            cancel_check=lambda rid: self.orchestrator.get(rid).cancel_requested,
         )
         # Share invoker/policy so receipts cover chat + exec tools.
         self.tools.policy = stack.policy
@@ -1262,6 +1275,8 @@ class ConversationService:
         if worker_mode == "public_research" and (not pack.capabilities.tools or
                 (pack.supported_tools and "search.cited" not in pack.supported_tools)):
             raise DomainError("Selected worker does not support public search")
+        if worker_mode in PRODUCTION_MODES and not pack.capabilities.tools:
+            raise DomainError("Production worker requires native tools")
         conn = resolved["conn"]
         prov = resolved["prov"]
         bind_key = resolved["bind_key"]
@@ -1791,6 +1806,14 @@ class ConversationService:
         run = self.orchestrator.get(run_id)
         working = self.orchestrator.working_memory(run_id)
         authorize_worker_tool(working, run, definition, payload, self.tools.evidence)
+        if mode_from_route(str(working.get("command_route") or "")) in PRODUCTION_MODES:
+            from double_miroir.sandboxd.isolation import generated_code_execution_status
+            from double_miroir.domain.errors import PolicyDeniedError
+            check_workspace(workspace_for(self, run))
+            if not working.get("production_staged"):
+                raise PolicyDeniedError("production_inputs_not_staged")
+            if definition.name == "code.exec" and generated_code_execution_status(self.execution.supervisor.capabilities)["status"] != "available":
+                raise PolicyDeniedError("production_requires_proven_os_isolation")
 
     def _restore_stream_text(self,run_id):
         events=self.orchestrator.journal.list_events(run_id)
@@ -2105,6 +2128,7 @@ class ConversationService:
             aux_name = aux.pack.provider
         if worker_mode:
             intent = IntentRoute(recherche_web=worker_mode == "public_research",
+                                 code=worker_mode in PRODUCTION_MODES,
                                  conversationnelle=worker_mode == "text",
                                  reason="restricted_mission_worker")
             rewritten = message
@@ -2392,6 +2416,12 @@ class ConversationService:
                        "Do not claim access or execution you did not observe. "
                        "If public search is enabled, use targeted public queries only; never submit private data. "
                        "Report unavailable evidence explicitly.")
+            if worker_mode in PRODUCTION_MODES:
+                system += ("\nProduce actual declared files with workspace.write/modify under out/. "
+                           "Read explicitly staged files under inputs/. Use scratch/ for temporary files. "
+                           "Only code workers can execute Python; no network, Git or external actions. "
+                           "The host validates declared outputs and private acceptance cases separately. "
+                           "Do not merely describe a file or claim tests passed.")
         working["system_prompt_meta"] = system_prompt_meta()
         cognitive = working.get("cognitive") or choose_method(
             str(working.get("raw_user_message") or run.goal), intent,
@@ -3654,6 +3684,8 @@ class ConversationService:
                 )
                 return
 
+        if worker_mode in PRODUCTION_MODES:
+            stage_production_inputs(self, run, working)
         intent = self._intent_from_working(working)
         tools_payload = None
         pack = provider.pack
@@ -3701,7 +3733,7 @@ class ConversationService:
         # Reserve a final synthesis without tools when the limit is reached.
         max_tool_rounds = max(1, min(32, int(self.inference.max_tool_iterations)))
         if worker_mode:
-            max_tool_rounds = min(6, max_tool_rounds)
+            max_tool_rounds = min(12 if worker_mode in PRODUCTION_MODES else 6, max_tool_rounds)
         max_tool_calls = max_tool_rounds
         executed_tool_calls = 0
         working["tool_policy_max_rounds"] = max_tool_rounds
