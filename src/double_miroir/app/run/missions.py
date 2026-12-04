@@ -15,6 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from double_miroir.app.run.mission_cognition import AuxiliaryCall, MissionCognitionMixin, PlanProposal, validate_dependencies
 from double_miroir.app.run.mission_autonomy import BoundWorker, MissionAutonomyMixin, RepairReceipt, WorkerTransport
 from double_miroir.app.run.mission_dag import DagSlot, MissionDagMixin
+from double_miroir.app.run.production import PRODUCTION_MODES, ProductionContract, ProductionReceipt, FileWitness
+from double_miroir.app.run.mission_production import MissionProductionMixin
 from double_miroir.domain.entities import Budget
 from double_miroir.domain.errors import DomainError, IsolationError, NotFoundError, VersionConflictError
 from double_miroir.domain.states import RunState, TERMINAL_STATES
@@ -28,7 +30,21 @@ class Objective(BaseModel):
     depends_on: list[int] = Field(default_factory=list, max_length=15)
     specialty: Literal["analysis", "research_synthesis", "code_review", "writing"] | None = None
     text_only: bool = False
-    worker_mode: Literal["text", "public_research"] | None = None
+    worker_mode: Literal["text", "public_research", "code", "document"] | None = None
+    production: ProductionContract | None = None
+
+    @model_validator(mode="after")
+    def valid_production(self):
+        if bool(self.production) != (self.worker_mode in PRODUCTION_MODES):
+            raise ValueError("Production contract requires an explicit code/document worker")
+        if self.production:
+            if self.text_only or self.exact_output is not None:
+                raise ValueError("Production cannot use a text-only acceptance oracle")
+            if self.worker_mode == "code" and not self.production.cases:
+                raise ValueError("Code production requires owner-defined CLI cases")
+            if self.worker_mode == "document" and (self.production.cases or any(o.format == "python" for o in self.production.outputs)):
+                raise ValueError("Document workers cannot execute code")
+        return self
 
 
 class MissionSpec(BaseModel):
@@ -86,7 +102,8 @@ class Acquired(BaseModel):
     run_id: UUID
     message_id: UUID
     content_hash: str
-    accepted_by: Literal["operator", "exact_output", "model_review"]
+    accepted_by: Literal["operator", "exact_output", "model_review", "production_oracle"]
+    files: list[FileWitness] = Field(default_factory=list)
     note: str = ""
 
 
@@ -116,13 +133,14 @@ class Mission(BaseModel):
     proposed_plan: PlanProposal | None = None
     worker_binding: BoundWorker | None = None
     repairs: list[RepairReceipt] = Field(default_factory=list)
+    production_receipts: list[ProductionReceipt] = Field(default_factory=list)
     dag_slots: list[DagSlot] = Field(default_factory=list)
     dag_fallback_bindings: list[BoundWorker] = Field(default_factory=list)
     dag_cancel_requested: bool = False
     schedule_enabled: bool = False
 
 
-class MissionService(MissionCognitionMixin, MissionAutonomyMixin, MissionDagMixin):
+class MissionService(MissionCognitionMixin, MissionAutonomyMixin, MissionDagMixin, MissionProductionMixin):
     """One explicit dispatch per objective; only an accepted witness advances."""
 
     def __init__(self, service):
@@ -211,6 +229,12 @@ class MissionService(MissionCognitionMixin, MissionAutonomyMixin, MissionDagMixi
 
     def _prompt(self, mission: Mission) -> str:
         obj = mission.spec.objectives[mission.cursor]
+        if obj.worker_mode in PRODUCTION_MODES:
+            names = ", ".join(f"{o.path} ({o.format})" for o in obj.production.outputs)
+            return (f"Delegated objective {mission.cursor + 1}: {obj.task}\n"
+                    f"Acceptance criterion: {obj.criterion}\nDeclared outputs: {names}\n"
+                    "Create these real files with workspace tools. Host validation is separate. "
+                    "Return a short account of work and limitations.")
         if obj.worker_mode:
             return (f"Delegated objective {mission.cursor + 1}: {obj.task}\n"
                     f"Acceptance criterion: {obj.criterion}\n"
@@ -243,6 +267,7 @@ class MissionService(MissionCognitionMixin, MissionAutonomyMixin, MissionDagMixi
             if (message is None or message.id != witness.message_id
                     or sha256(message.content.encode()).hexdigest() != witness.content_hash):
                 raise DomainError("An accepted witness was removed or superseded; mission cannot advance")
+            self._check_production_witness(mission, witness)
 
     def _link(self, mission: Mission, run_id: UUID) -> Mission:
         run = self._run(mission, run_id)
@@ -309,9 +334,17 @@ class MissionService(MissionCognitionMixin, MissionAutonomyMixin, MissionDagMixi
         return linked
 
     def _accept(self, mission, run, message, *, by, note=""):
+        files = []
+        if self._worker_mode(mission) in PRODUCTION_MODES:
+            proof = self._production_receipt(mission, run.id)
+            if proof is None or proof.status != "pass":
+                raise DomainError("Production requires a passing host receipt")
+            files = proof.files
         witness = Acquired(objective_index=mission.cursor, run_id=run.id, message_id=message.id,
+                           files=files,
                            content_hash=sha256(message.content.encode()).hexdigest(),
                            accepted_by=by, note=note)
+        self._check_production_witness(mission, witness)
         next_cursor = mission.cursor + 1
         return self._save(mission, acquired=[*mission.acquired, witness], cursor=next_cursor,
                           active_run_id=None, dispatch_key=None, detail="",
@@ -330,6 +363,8 @@ class MissionService(MissionCognitionMixin, MissionAutonomyMixin, MissionDagMixi
             return self._save(mission, status="blocked", detail="effect_reconciliation_required")
         message = self._message(mission, run)
         obj = mission.spec.objectives[mission.cursor]
+        if obj.worker_mode in PRODUCTION_MODES:
+            return self._production_review(mission, run, message)
         # An output equality oracle does not validate effects on the outside world.
         if (not effects and message is not None and obj.exact_output is not None
                 and message.content == obj.exact_output
@@ -412,6 +447,8 @@ class MissionService(MissionCognitionMixin, MissionAutonomyMixin, MissionDagMixi
         if self._aux_blocked(mission):
             return mission
         obj = mission.spec.objectives[mission.cursor]
+        if obj.worker_mode in PRODUCTION_MODES:
+            return mission
         if (mission.spec.auto_review_text and obj.text_only and obj.exact_output is None
                 and not self._attempt(mission, "review") and len(mission.auxiliary) < mission.spec.max_aux_calls):
             run = self._run(mission, mission.active_run_id)
@@ -495,6 +532,8 @@ class MissionService(MissionCognitionMixin, MissionAutonomyMixin, MissionDagMixi
             return self.dag_cancel(actor, mission_id)
         if mission.status in {"complete", "cancelled"}:
             return mission
+        if any(p.status == "pending" for p in mission.production_receipts):
+            raise DomainError("Reconcile pending production verification before cancellation")
         if mission.status == "dispatching":
             # Never assume that no run was admitted during an uncertain dispatch.
             raise DomainError("Reconcile pending command before cancelling")

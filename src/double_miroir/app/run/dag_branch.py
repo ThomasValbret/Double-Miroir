@@ -2,6 +2,7 @@
 from double_miroir.app.run.missions import MissionService
 from double_miroir.app.run.mission_dag import DagSlot, TransportSwitch, dag_status
 from double_miroir.app.run.mission_autonomy import BoundWorker
+from double_miroir.app.run.production import PRODUCTION_MODES
 from double_miroir.domain.errors import DomainError, VersionConflictError
 
 
@@ -49,6 +50,8 @@ class DagBranchService(MissionService):
                 if BoundWorker.from_admission(admitted) != self._binding(trial):
                     continue
                 pack = admitted["pack"]
+                if self._worker_mode(trial) in PRODUCTION_MODES and not pack.capabilities.tools:
+                    continue
                 if self._worker_mode(trial) == "public_research" and (
                         not pack.capabilities.tools or
                         (pack.supported_tools and "search.cited" not in pack.supported_tools)):
@@ -70,7 +73,7 @@ class DagBranchService(MissionService):
             raise VersionConflictError("DAG advanced concurrently; reload")
         # Never publish a projected cursor or overwrite another slot.
         shared_keys = {"acquired", "run_ids", "reserved_cost_usd", "settled_cost_usd",
-                       "auxiliary", "repairs"}
+                       "auxiliary", "repairs", "production_receipts"}
         slot_keys = {"status", "active_run_id", "dispatch_key", "detail", "transport_index", "transport_switches"}
         if set(changes) - shared_keys - slot_keys - {"cursor"}:
             raise DomainError("Unexpected branch mutation")
