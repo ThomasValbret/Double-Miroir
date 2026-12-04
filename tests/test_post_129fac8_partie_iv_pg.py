@@ -71,3 +71,29 @@ def test_cout_witness_under_postgres_keeps_cost_assertions():
     summary = svc.call_port.summary()
     assert summary["main_calls"] == 8
     assert "cost_usd_total" in summary
+
+
+
+def test_research_and_evidence_survive_new_postgres_composition():
+    from double_miroir.domain.entities import Source, SourceSpan, WorkerKind, WorkerStatus
+    dsn = require_database_url()
+    svc = compose_service(database_url=dsn, gateway=ProviderGateway(register_http=False))
+    owner, project = uuid4(), uuid4()
+    job = svc.tools.research.workers.create(kind=WorkerKind.RESEARCH, goal="durable witness",
+                                            profile_id=owner, project_id=project)
+    source = Source(uri="https://example.test/receipt", profile_id=owner, project_id=project)
+    span = SourceSpan(source_id=source.id, start=0, end=13, text="Durable proof")
+    entry = svc.tools.evidence.record(source=source, span=span, run_id=uuid4(),
+                                      tool_name="research.deep")
+    cp = svc.tools.research.workers.checkpoint(job.id, working_memory={
+        "plan_offset": 1, "evidence_ids": [str(entry.id)], "seen_uris": [source.uri]},
+        cost_usd_used=0.01, steps_used=1)
+    again = compose_service(database_url=dsn, gateway=ProviderGateway(register_http=False))
+    resumed = again.tools.research.workers.resume(job.id)
+    assert resumed.status is WorkerStatus.RUNNING
+    assert resumed.working_memory["plan_offset"] == 1
+    assert resumed.cost_usd_used == 0.01
+    assert again.tools.research.workers.latest_checkpoint(job.id).id == cp.id
+    assert again.tools.evidence.get_span(span.id).text == "Durable proof"
+    assert again.tools.evidence.get_source(source.id).profile_id == owner
+    assert again.tools.evidence.list_entries(run_id=entry.run_id)[0].id == entry.id

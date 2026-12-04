@@ -28,7 +28,7 @@ from double_miroir.domain.entities import (
     WorkerKind,
     WorkerStatus,
 )
-from double_miroir.domain.errors import BudgetExceededError
+from double_miroir.domain.errors import BudgetExceededError, PolicyDeniedError
 from double_miroir.domain.permissions import assert_untrusted_payload
 from double_miroir.workers.base import DurableWorkerStore
 
@@ -237,7 +237,18 @@ class DeepResearchService:
         budget = (budget or self.default_budget).model_copy(deep=True)
         controller = ResearchCostController(budget, cost_tracker=self.costs, run_id=run_id)
 
+        proposed_plan = diversify_query_plan(question, families=families or list(DEFAULT_FAMILIES))
         if job_id is not None:
+            job = self.workers.get(job_id)
+            if (job.profile_id, job.project_id) != (profile_id, project_id):
+                raise PolicyDeniedError("Research job is outside the authorized scope")
+            if job.goal != question:
+                raise PolicyDeniedError("Resume must use the original research question")
+            if job.status is WorkerStatus.COMPLETED:
+                cached = self.get_result(job_id)
+                if cached is not None:
+                    return cached
+                raise PolicyDeniedError("Completed research result unavailable")
             job = self.workers.resume(job_id)
             matrix = CoverageMatrix.model_validate(job.working_memory.get("matrix") or {})
             if not matrix.aspects:
@@ -259,6 +270,7 @@ class DeepResearchService:
                 run_id=run_id,
                 profile_id=profile_id,
                 project_id=project_id,
+                working_memory={"plan": proposed_plan},
             )
             job = self.workers.resume(job.id)
             matrix = empty_matrix(question, job_id=job.id)
@@ -267,7 +279,7 @@ class DeepResearchService:
             families_used = []
             claim_rows = []
 
-        plan = diversify_query_plan(question, families=families or list(DEFAULT_FAMILIES))
+        plan = list(job.working_memory.get("plan") or proposed_plan)
         stop_reason: StopReason | None = None
         checkpoints = job.checkpoint_seq
         resumable = False
@@ -298,7 +310,6 @@ class DeepResearchService:
                 break
 
             step = plan[plan_offset]
-            plan_offset += 1
             family = str(step["family"])
             query = str(step["query"])
 
@@ -379,6 +390,7 @@ class DeepResearchService:
                 )
 
             controller.record_query(cost_usd=QUERY_COST_USD)
+            plan_offset += 1
             controller.record_progress(new_evidence=new_hits)
 
             # Detect contradictions among collected consulted texts.
@@ -414,6 +426,7 @@ class DeepResearchService:
 
             mem = {
                 "matrix": matrix.model_dump(mode="json"),
+                "plan": plan,
                 "plan_offset": plan_offset,
                 "evidence_ids": [str(i) for i in evidence_ids],
                 "families_used": families_used,
@@ -490,6 +503,7 @@ class DeepResearchService:
         result.build_recovery()
         final_mem = {
             "matrix": matrix.model_dump(mode="json"),
+            "plan": plan,
             "plan_offset": plan_offset,
             "evidence_ids": [str(i) for i in evidence_ids],
             "families_used": families_used,
@@ -501,6 +515,8 @@ class DeepResearchService:
             "stop_reason": stop_reason.value,
             "outcome": outcome.value,
             "backend": result.backend,
+            "contradictions": [c.model_dump(mode="json") for c in contradictions],
+            "cost": result.cost,
             "project_id": str(project_id) if project_id else None,
         }
         if stop_reason is StopReason.CANCELLED:
@@ -530,7 +546,7 @@ class DeepResearchService:
 
     def status(self, job_id: UUID, *, compact: bool = True) -> dict[str, Any]:
         job = self.workers.get(job_id)
-        result = self._results.get(job_id)
+        result = self.get_result(job_id)
         payload: dict[str, Any] = {
             "ok": True,
             "untrusted": True,
@@ -618,4 +634,26 @@ class DeepResearchService:
             }
 
     def get_result(self, job_id: UUID) -> DeepResearchResult | None:
-        return self._results.get(job_id)
+        cached = self._results.get(job_id)
+        if cached is not None:
+            return cached
+        job = self.workers.get(job_id)
+        mem = job.working_memory or {}
+        if not mem.get("stop_reason") or not mem.get("matrix"):
+            return None
+        cancelled = job.status is WorkerStatus.CANCELLED
+        return DeepResearchResult(
+            job_id=job.id, question=job.goal,
+            stop_reason=StopReason.CANCELLED if cancelled else StopReason(mem["stop_reason"]),
+            coverage=CoverageMatrix.model_validate(mem["matrix"]),
+            contradictions=[ResearchContradiction.model_validate(c)
+                            for c in mem.get("contradictions", [])],
+            evidence_ids=[UUID(x) for x in mem.get("evidence_ids", [])],
+            families_used=list(mem.get("families_used", [])),
+            sources=list(mem.get("source_rows", [])),
+            cost=dict(mem.get("cost") or {}),
+            checkpoints=job.checkpoint_seq,
+            backend=str(mem.get("backend") or "mixed"),
+            outcome=ResearchOutcome.ANNULATION if cancelled else ResearchOutcome(mem["outcome"]),
+            project_id=job.project_id,
+        )

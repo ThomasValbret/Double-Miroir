@@ -35,12 +35,15 @@ class ReadToolStack:
     research: DeepResearchService
 
 
-def build_read_tool_stack(*, allow_sensitive: bool = False) -> ReadToolStack:
-    evidence = EvidenceRegister()
+def build_read_tool_stack(
+    *, allow_sensitive: bool = False, evidence: EvidenceRegister | None = None,
+    workers: DurableWorkerStore | None = None,
+) -> ReadToolStack:
+    evidence = evidence if evidence is not None else EvidenceRegister()
     search = CitedSearchTool(evidence)
     files = FileReadTool(evidence)
     artifacts = ArtifactManager()
-    workers = DurableWorkerStore()
+    workers = workers if workers is not None else DurableWorkerStore()
     research = DeepResearchService(evidence=evidence, workers=workers)
 
     registry = ToolRegistry()

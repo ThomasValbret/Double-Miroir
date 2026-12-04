@@ -385,7 +385,7 @@ def test_budget_cancel_complete_outcomes_and_job_resume():
     second = research.run(
         first.question,
         job_id=first.job_id,
-        profile_id=uuid4(),
+        profile_id=job.profile_id,
         families=["corpus", "web"],
         budget=ResearchBudget(
             max_queries=10, max_steps=12, max_cost_usd=0.5, min_coverage=1.0
