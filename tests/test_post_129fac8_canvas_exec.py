@@ -8,10 +8,8 @@ double pub, Chromium/API surfaces.
 from __future__ import annotations
 
 import os
-import threading
-import time
 from pathlib import Path
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 from starlette.testclient import TestClient
