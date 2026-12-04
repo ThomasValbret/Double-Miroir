@@ -2166,6 +2166,9 @@ class ConversationService:
             enabled=bool(locked.get("enable_native_delegation", False)),
             route=str(working.get("command_route") or ""),
             temporary=bool((working.get("memory_policy") or {}).get("temporary")))
+        if working["agentic_route"]["strategy"] == "delegated" and not agentic.supports_delegation(self._provider_for_run(run_id).pack):
+            state = working["agentic_route"]
+            state.update(strategy=state["base"], reason="delegation_transport_unavailable", limit=0)
         if working["agentic_route"]["strategy"] == "delegated":
             working["cognitive"].update(aux_requested=False, aux_limit=0, aux_status="native_delegation_selected")
         yield self.orchestrator.journal.append(run_id, "agent.route", state=RunState.INTAKE,
@@ -3870,7 +3873,7 @@ class ConversationService:
                 main_max_tokens = int(
                     (working.get("locked_inference") or {}).get("main_max_tokens", main_max_tokens)
                 )
-            if worker_mode:
+            if worker_mode or (working.get("agentic_route") or {}).get("strategy") == "delegated":
                 from math import isfinite
                 rate = float(getattr(pack, "cost_per_1k_tokens_usd", 0) or 0)
                 estimate = prepare_request_body(
@@ -3883,7 +3886,7 @@ class ConversationService:
                         or budget.would_exceed(extra_cost=(estimate.tokens_est + main_max_tokens) * rate / 1000)):
                     finish_reason = "budget_exceeded"
                     got_terminal_chunk = True
-                    working["tool_stop_reason"] = "worker_call_budget"
+                    working["tool_stop_reason"] = "worker_call_budget" if worker_mode else "delegated_turn_call_budget"
                     break
             self._execution_guard(run_id)
             working["recovery_boundary"]="provider_inflight"

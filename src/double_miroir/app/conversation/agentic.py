@@ -69,6 +69,12 @@ def select_route(message, intent, cognitive, effort, *, enabled, route="send", t
             "attempts":[], "uncertain":False}
 
 
+def supports_delegation(pack):
+    rate = float(getattr(pack, "cost_per_1k_tokens_usd", 0) or 0)
+    return bool(pack.capabilities.tools and (not pack.supported_tools or TOOL in pack.supported_tools)
+                and isfinite(rate) and rate >= 0 and (rate > 0 or pack.provider.startswith("mock-")))
+
+
 def announced(working, names, pack=None):
     names = list(names)
     state = working.get("agentic_route") or {}
