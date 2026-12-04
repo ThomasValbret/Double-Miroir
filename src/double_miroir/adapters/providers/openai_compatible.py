@@ -200,6 +200,8 @@ class OpenAICompatibleProvider:
         # Lot 4: OpenAI reasoning_effort (Responses / o-series / Chat Completions).
         if opts.get("reasoning_effort"):
             body["reasoning_effort"] = opts["reasoning_effort"]
+        from double_miroir.adapters.providers.native_controls import native_sampling_wire
+        body.update(native_sampling_wire(self._pack.tool_dialect, opts))
         # stream_options only when the pack/endpoint advertises support.
         if stream and should_send_stream_options(caps):
             body["stream_options"] = {"include_usage": True}

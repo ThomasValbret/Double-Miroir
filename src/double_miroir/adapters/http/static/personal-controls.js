@@ -3,6 +3,8 @@
   const $=s=>document.querySelector(s), threadFields={"thread-system-prompt":"system_prompt","thread-temperature":"temperature",
     "thread-max-prompt":"max_prompt_tokens","thread-max-context":"max_context_tokens"};
   const profilePath="/settings/chat-preferences";
+  const nativeLabels={top_p:"Top-p",top_k:"Top-k",frequency_penalty:"Pénalité de fréquence",presence_penalty:"Pénalité de présence",seed:"Seed",reasoning_effort:"Effort natif",reasoning_budget:"Budget de réflexion (tokens)",max_output_tokens:"Sortie maximale (tokens)"};
+  const nativeFields={temperature:"thread-temperature",max_prompt_tokens:"thread-max-prompt",max_context_tokens:"thread-max-context"};
   let host=null,current=null,authToken="",usageSeq=0;
   const entries=new Map();
   function entry(path) {
@@ -30,10 +32,27 @@
     }else if(path===current){
       for(const [id,key] of Object.entries(threadFields)){
         const el=$("#"+id);
-        el.value=key==="system_prompt"?(row[key]??d.system_prompt??""):(row[key]??"");
-        el.disabled=id==="thread-temperature"&&d.supports_temperature===false;
+        el.value=key==="system_prompt"?(row[key]??d.system_prompt??""):(row.model_settings?.[key]??"");
+        el.disabled=key!=="system_prompt"&&!d.native_controls?.[key];
+        if(key!=="system_prompt"&&d.native_controls?.[key]) {
+          el.min=d.native_controls[key].min;el.max=d.native_controls[key].max;
+        }
       }
       $("#thread-system-reset").disabled=false;
+      $("#thread-native-reset").disabled=false;
+      const box=$("#thread-native-controls");box.replaceChildren();
+      for(const [key,label] of Object.entries(nativeLabels)){
+        const spec=d.native_controls?.[key];if(!spec)continue;
+        const wrap=document.createElement("label");wrap.textContent=label;
+        const input=document.createElement(spec.choices?"select":"input");
+        input.id="native-"+key;
+        if(spec.choices){for(const option of ["",...spec.choices]){
+          const o=document.createElement("option");o.value=option;o.textContent=option||"Hériter";input.append(o);
+        }}else{input.type="number";input.min=spec.min;input.max=spec.max;input.step=spec.integer?"1":"any";input.placeholder="Hériter";}
+        input.value=row.model_settings?.[key]??"";
+        input.addEventListener("change",()=>{if(input.checkValidity())enqueueModel(path,key,input.value===""?null:spec.choices?input.value:Number(input.value));});
+        wrap.append(input);box.append(wrap);
+      }
       $("#thread-temperature").placeholder=d.supports_temperature===false?"Non accepté":("Défaut harnais : "+(d.temperature??"inconnu"));
       $("#thread-max-context").placeholder=d.context_tokens??"Inconnu";
       $("#thread-model-defaults").textContent="Défauts déclarés : fenêtre "+(d.context_tokens??"inconnue")+
@@ -45,16 +64,19 @@
   function disableThread(){
     for(const id of Object.keys(threadFields)){$("#"+id).disabled=true;$("#"+id).value="";}
     $("#thread-system-reset").disabled=true;
+    $("#thread-native-reset").disabled=true;$("#thread-native-controls").replaceChildren();
     $("#thread-model-defaults").textContent="";
   }
   async function load(path,withDefaults=false){
     const e=entry(path), serial=(e.serial||0)+1;e.serial=serial;
     if(e.busy||Object.keys(e.pending).length)return;
     status(path,"Chargement…");
+    const query=withDefaults?defaultsQuery():"";
     try{
-      const data=await host.api(path+(withDefaults?defaultsQuery():""));
+      const data=await host.api(path+query);
       if(!active(path,e)||e.serial!==serial||e.busy||Object.keys(e.pending).length)return;
-      e.row=data;e.error=null;paint(path,e);
+      if(withDefaults&&(path!==current||query!==defaultsQuery()))return;
+      e.row=data;e.query=query;e.error=null;paint(path,e);
     }catch(ex){
       if(active(path,e)&&e.serial===serial){status(path,ex.message);if(path===current)disableThread();}
     }
@@ -66,6 +88,10 @@
     clearTimeout(e.timer);status(path,"Modification en attente…");
     e.timer=setTimeout(()=>save(path,e).catch(()=>{}),delay);
   }
+  function enqueueModel(path,key,value){
+    const e=entry(path);if(!e.row||e.query!==defaultsQuery())return;
+    enqueue(path,{__model_patch:{...(e.pending.__model_patch||{}),[key]:value}});
+  }
   async function save(path,e){
     clearTimeout(e.timer);e.timer=null;
     if(!active(path,e))return;
@@ -75,14 +101,16 @@
     status(path,"Enregistrement…");
     e.busy=(async()=>{
       try{
-        const data=await host.api(path,{method:"PATCH",json:{revision:e.row.revision,patch}});
+        const {__model_patch,...ordinary}=patch;
+        const data=await host.api(path+(e.query||""),{method:"PATCH",json:{revision:e.row.revision,patch:ordinary,...(__model_patch?{model_patch:__model_patch}:{})}});
         if(!active(path,e))return;
         e.row={...e.row,...data};e.error=null;
         status(path,(data.durable?"Enregistré":"Mode démo, non durable")+" · révision "+data.revision);
         if(path===profilePath)refreshUsage();
       }catch(ex){
         if(active(path,e)){
-          e.pending={...patch,...e.pending};e.error=ex;
+          const modelPatch={...(patch.__model_patch||{}),...(e.pending.__model_patch||{})};
+          e.pending={...patch,...e.pending};if(Object.keys(modelPatch).length)e.pending.__model_patch=modelPatch;e.error=ex;
           status(path,"Non enregistré : "+ex.message);
         }
         throw ex;
@@ -105,8 +133,12 @@
     refreshUsage();
     if(!$("#chat-advanced").hidden&&$("#chat-provider").options.length)load(path,true);
   }
-  function modelChanged(){
-    if(current&&!$("#chat-advanced").hidden&&$("#chat-provider").options.length)load(current,true);
+  async function modelChanged(){
+    if(!current||$("#chat-advanced").hidden||!$("#chat-provider").options.length)return;
+    const path=current,e=entry(path);disableThread();
+    try{if(e.busy||Object.keys(e.pending).length||e.error)await save(path,e);
+      if(path===current)await load(path,true);
+    }catch(ex){status(path,"Non enregistré : "+ex.message);}
   }
   function openPanel(open){
     $("#chat-advanced").hidden=!open;
@@ -156,7 +188,8 @@
       const event=id==="thread-system-prompt"?"input":"change";
       el.addEventListener(event,()=>{
         if(!current||!el.checkValidity())return;
-        enqueue(current,{[key]:id==="thread-system-prompt"?el.value:el.value===""?null:Number(el.value)});
+        if(id==="thread-system-prompt")enqueue(current,{[key]:el.value});
+        else enqueueModel(current,key,el.value===""?null:Number(el.value));
       });
     }
     $("#thread-system-reset").addEventListener("click",()=>{
@@ -164,6 +197,12 @@
       const e=entry(current);
       $("#thread-system-prompt").value=e.row?.defaults?.system_prompt||"";
       enqueue(current,{system_prompt:null},0);
+    });
+    $("#thread-native-reset").addEventListener("click",()=>{
+      if(!current)return;const e=entry(current);
+      for(const key of Object.keys(e.row?.model_settings||{}))enqueueModel(current,key,null);
+      for(const [key,id] of Object.entries(nativeFields))$("#"+id).value="";
+      $("#thread-native-controls").querySelectorAll("input,select").forEach(el=>el.value="");
     });
     $("#profile-biography").addEventListener("input",()=>enqueue(profilePath,{biography:$("#profile-biography").value}));
     function fx(){

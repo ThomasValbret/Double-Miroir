@@ -377,6 +377,9 @@ def prepare_request_body(
             envelope[key] = clean_opts[key]
             effort_chars += len(_canonical_bytes(clean_opts[key]))
 
+    from double_miroir.adapters.providers.native_controls import native_sampling_wire
+    envelope.update(native_sampling_wire(dialect_l, clean_opts))
+
     # Measurable payload = native messages + tools + envelope scalars (no secrets).
     measurable = {
         "dialect": dialect_l,

@@ -71,6 +71,13 @@ def filter_request_options(
         else bool(opts.get("strict_options", True))
     )
     out: dict[str, Any] = {}
+    from double_miroir.adapters.providers.native_controls import SAMPLING_FIELDS, validate_native
+    sampling = {k: v for k, v in opts.items() if k in SAMPLING_FIELDS}
+    if sampling:
+        try:
+            validate_native(pack, sampling)
+        except Exception as exc:
+            raise UnsupportedOptionError(str(exc), provider=pack.provider) from exc
     for key, value in opts.items():
         if key in SOFT_OPTION_KEYS:
             out[key] = value

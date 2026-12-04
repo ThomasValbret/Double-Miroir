@@ -2026,16 +2026,19 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         try:
             actor = _require_session(request,svc).profile_id
             thread = UUID(request.path_params["conversation_id"]) if "conversation_id" in request.path_params else None
-            if request.method == "PATCH":
-                body = await request.json()
-                return JSONResponse(svc.chat_preferences.patch(actor,thread,body.get("revision"),body.get("patch")))
             result = svc.chat_preferences.get(actor,thread)
+            transport = None
             if thread and request.query_params.get("provider"):
                 transport = svc._admit_transport(actor=actor,provider=request.query_params["provider"],
                     model=request.query_params.get("model",""),
                     connection_id=UUID(request.query_params["connection_id"]) if request.query_params.get("connection_id") else None,
                     effort=request.query_params.get("effort","auto"))
-                result["defaults"]=svc.chat_preferences.defaults(transport["pack"])
+            if request.method == "PATCH":
+                body = await request.json()
+                result = svc.chat_preferences.patch(actor,thread,body.get("revision"),body.get("patch",{}),
+                    transport=transport,model_patch=body.get("model_patch"))
+            if transport:
+                result = svc.chat_preferences.model_view(result,transport)
             return JSONResponse(result)
         except (DomainError,ValueError) as exc:
             return _json_error(exc,409 if isinstance(exc,VersionConflictError) else

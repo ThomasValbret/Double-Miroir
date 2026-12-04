@@ -206,6 +206,8 @@ class GeminiProvider:
         thinking = opts.get("thinkingConfig")
         if isinstance(thinking, dict):
             gen["thinkingConfig"] = thinking
+        from double_miroir.adapters.providers.native_controls import native_sampling_wire
+        gen.update(native_sampling_wire(self._pack.tool_dialect, opts))
         if gen:
             body["generationConfig"] = gen
         if prepared.tools_wire:
