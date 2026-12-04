@@ -104,7 +104,7 @@ def test_postgres_specialist_is_advice_not_new_user_mandate(monkeypatch):
     assert run.budget.max_cost_usd == 0.8
     list(app.stream_run(run.id))
     work = app.orchestrator.working_memory(run.id)
-    assert any(m["layer"] == "mission_advice" and "candidate wording" in m["content"]
+    assert any(m.get("layer") == "mission_advice" and "candidate wording" in m["content"]
                for m in work["provider_messages"])
 
 
@@ -189,3 +189,38 @@ def test_postgres_review_never_certifies_external_effect(monkeypatch):
     assert review.status == "review"
     assert svc.review(owner.id, m.id, review.revision) == review
     assert not review.auxiliary
+
+
+def test_postgres_manual_plan_fallback_preserves_slots(monkeypatch):
+    dsn, app, owner, svc, spec = setup_mission()
+    fake_completion(monkeypatch, app, {"rationale": "invalid", "objectives": []})
+    m = svc.create(owner.id, spec)
+    bad = svc.tick(owner.id, m.id, launch=False)
+    assert bad.auxiliary[-1].status == "invalid"
+    with pytest.raises(DomainError):
+        svc.revise(owner.id, m.id, bad.revision, [Objective(task="one", criterion="one")])
+    ready = svc.revise(owner.id, m.id, bad.revision,
+        [Objective(task="one", criterion="one"), Objective(task="two", criterion="two")])
+    assert ready.status == "ready" and ready.reserved_cost_usd == bad.reserved_cost_usd
+
+
+def test_postgres_read_tool_witness_is_not_auto_accepted(monkeypatch):
+    from double_miroir.domain.receipts import EffectClass
+    dsn, app, owner, svc, spec = setup_mission()
+    spec = MissionSpec.model_validate({**spec.model_dump(), "planning_slots": 0,
+        "objectives": [Objective(task="draft", criterion="short", text_only=True)],
+        "auto_review_text": True})
+    m = svc.create(owner.id, spec)
+    started = svc.tick(owner.id, m.id, launch=False)
+    list(app.stream_run(started.active_run_id))
+    run = app.get_run(started.active_run_id)
+    key = f"{run.id}:read-witness"
+    app.tools.ledger.begin(idempotency_key=key, tool_name="read-witness",
+        effect_class=EffectClass.READ, payload={})
+    app.tools.ledger.complete(key, response={"ok": True})
+    message = svc._message(started, run)
+    fake_completion(monkeypatch, app, {"verdict": "pass", "quote": message.content[:10], "reason": "text only"})
+    result = svc.tick(owner.id, m.id)
+    assert result.status == "review" and not result.auxiliary
+    result = svc.review(owner.id, m.id, result.revision)
+    assert result.status == "review" and not result.acquired

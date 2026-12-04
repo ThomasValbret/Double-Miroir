@@ -359,7 +359,7 @@ class MissionService(MissionCognitionMixin):
                 and not self._attempt(mission, "review") and len(mission.auxiliary) < mission.spec.max_aux_calls):
             run = self._run(mission, mission.active_run_id)
             message = self._message(mission, run)
-            if message is not None and len(message.content) <= 12000 and not self._effects(run.id):
+            if message is not None and len(message.content) <= 12000 and self._pure_text_witness(run, message):
                 return self.review(mission.profile_id, mission.id, mission.revision)
         return self._accept_review_if_authorized(mission)
 
@@ -401,8 +401,17 @@ class MissionService(MissionCognitionMixin):
 
     def revise(self, actor: UUID, mission_id: UUID, revision: int, objectives: list[Objective]) -> Mission:
         mission = self.get(actor, mission_id)
-        if mission.revision != revision or mission.status != "ready":
-            raise VersionConflictError("Only a current ready mission may be revised")
+        if mission.revision != revision or mission.status not in {"ready", "planning"}:
+            raise VersionConflictError("Only a current ready or planning mission may be revised")
+        if mission.status == "planning":
+            if self._aux_blocked(mission):
+                raise DomainError("Uncertain auxiliary call; reconcile before revision")
+            if len(objectives) != mission.spec.planning_slots:
+                raise DomainError("Manual plan must preserve authorized slot count")
+            plan = MissionSpec.model_validate({**mission.spec.model_dump(),
+                "planning_slots": 0, "objectives": objectives})
+            return self._save(mission, spec=plan, status="ready", proposed_plan=None,
+                              plan_revision=mission.plan_revision + 1)
         if len(objectives) != len(mission.spec.objectives) - mission.cursor:
             raise DomainError("Replace only pending objectives, without increasing the budget")
         if len(mission.previous_plans) >= 16:

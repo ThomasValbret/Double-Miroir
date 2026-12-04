@@ -33,3 +33,11 @@ provider selection yet. Planner proposals require explicit approval; negative
 review pauses for human resolution, not automatic retry of possibly effectful
 work. No cross-run effect reconciliation. Context is bounded and costs estimated.
 No live paid tests in this delivery.
+
+Manual revise also permits replacing an invalid initial plan while preserving
+authorized slots and consumed reservations. Replanning uses bounded accepted
+witness excerpts. Automatic text acceptance additionally rejects any recorded
+tool invocation, receipt, artifact or citation; advisory review remains available
+for read-only results. A specialist layer that causes context overflow is removed
+before refusing a turn. Per-attempt provider/model, usage quality and token counts
+are persisted when available.

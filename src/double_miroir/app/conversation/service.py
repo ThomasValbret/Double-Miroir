@@ -2640,6 +2640,26 @@ class ConversationService:
             strict_ceilings=True,
             measure_quality=prepared.measure_quality,
         )
+        if not gen_budget.fits and any(m.get("layer") == "mission_advice" for m in provider_messages):
+            provider_messages = [m for m in provider_messages if m.get("layer") != "mission_advice"]
+            working["provider_messages"] = provider_messages
+            working["mission_advice_admitted"] = False
+            prepared = prepare_request_body(
+                dialect=dialect, provider=provider_name, model=model_name,
+                messages=provider_messages, tools=tools_for_measure,
+                max_tokens=provisional_max,
+                temperature=float(locked.get("main_temperature", self.inference.main.temperature)),
+                options=dict(locked.get("effort_wire") or {}), stream=True)
+            gen_budget = resolve_generation_budget(
+                context_tokens=pack_ctx, input_tokens=prepared.tokens_est,
+                effort=str(locked.get("effort") or working.get("effort") or "auto"),
+                profile_ceiling=raw if src == "profile" else None,
+                thread_ceiling=raw if src == "thread" else None,
+                turn_ceiling=raw if src == "turn" else ("auto" if src == "auto" else None),
+                reserve=int(locked.get("reserve") or 256), provider_max_output=pack_max,
+                strict_ceilings=True, measure_quality=prepared.measure_quality)
+        elif working.get("mission_advice"):
+            working["mission_advice_admitted"] = True
         # Re-prepare with the effective max_tokens so send hash matches measure,
         # then lock budget on that final prepared body.
         prepared = prepare_request_body(
