@@ -47,6 +47,7 @@
       localStorage.removeItem("dm_active_run_id");
       localStorage.removeItem("dm_last_event_seq");
     }
+    window.DMPersonal?.threadChanged();
   }
 
   function draftKey(conversationId) {
@@ -189,6 +190,7 @@
     $("#citation-panel").hidden=true; $("#citation-body").textContent="";
     if(state.activeEs){state.activeEs.close();state.activeEs=null;}
     window.DMMissions?.reset();
+    window.DMPersonal?.reset();
     activateTab("overview");
     $("#view-login").hidden = false;
     $("#view-app").hidden = true;
@@ -201,6 +203,7 @@
     showApp();
     await bootstrapWorkspace();
     await refreshProviders();
+    window.DMPersonal?.threadChanged(true);
     await refreshLibrary();
     await refreshArtifacts();
     await refreshCapabilities();
@@ -580,6 +583,7 @@
       state.sending=true; save.disabled=true;
       setChatError("");
       try {
+        await window.DMPersonal?.flush();
         const sel = composerSelection();
         let max_output_tokens = null;
         try {
@@ -681,7 +685,8 @@
       sel.appendChild(opt);
     }
     rebuildModelSelect();
-    sel.onchange = () => rebuildModelSelect();
+    sel.onchange = () => { rebuildModelSelect(); window.DMPersonal?.modelChanged(); };
+    window.DMPersonal?.modelChanged();
 
     // Settings connections cards
     const box = $("#connections-list");
@@ -1076,6 +1081,7 @@
         state.sending=true; regen.disabled=true;
         setChatError("");
         try {
+          await window.DMPersonal?.flush();
           const sel = composerSelection();
           let max_output_tokens = null;
           try {
@@ -1279,6 +1285,7 @@
           state.lastEventSeq = lastEventId;
           assistant.dataset.lastSeq = String(lastEventId);
         }
+        if (data.event_type === "run.call_record" || data.event_type === "run.usage" || data.event_type === "run.aux_complete") window.DMPersonal?.refreshUsage();
         if (["agent.route","agent.delegated","agent.result"].includes(data.event_type)) {
           showAgenticEvent(data, conversationId, posted.run?.goal || "");
         }
@@ -1316,6 +1323,7 @@
           state.activeEs = null;
           state.activeRunId = null;
           persistWorkspace();
+          window.DMPersonal?.refreshUsage();
           $("#btn-cancel-run").hidden = true;
           const statusLabel = {
             "run.completed": `Terminé · ${posted.run?.model || provider}`,
@@ -1439,6 +1447,7 @@
   }
 
   window.DMMissions?.init({ api, state, composerSelection, activateTab, openMissionChat });
+  window.DMPersonal?.init({api,state,composerSelection});
   $("#btn-mission-from-chat")?.addEventListener("click", () => {
     activateTab("missions");
     window.DMMissions?.newMission($("#chat-input").value);
@@ -1456,6 +1465,7 @@
     else window.DMMissions?.close();
     if (name === "capabilities") refreshCapabilities();
     if (name === "settings") {
+      window.DMPersonal?.loadProfile();
       refreshProviders();
       refreshMemories();
       refreshLocalFolders();
@@ -1510,6 +1520,7 @@
   });
 
   $("#btn-logout").addEventListener("click", async () => {
+    try { await window.DMPersonal?.flush(); } catch(ex) { setChatError(ex.message); return; }
     try { await api("/auth/logout", { method: "POST" }); } catch {}
     state.token = "";
     localStorage.removeItem("dm_token");
@@ -1635,6 +1646,10 @@
     state.sending = true;
     $("#btn-send-chat").disabled = true;
     setChatError("");
+    try { await window.DMPersonal?.flush(); } catch(ex) {
+      setChatError(ex.message); state.sending=false; $("#btn-send-chat").disabled=false; return;
+    }
+    if(conversation!==state.conversationId||token!==state.token){state.sending=false;$("#btn-send-chat").disabled=false;return;}
     const sel = composerSelection();
     state.lastProvider = sel.provider;
     persistWorkspace();
@@ -2318,6 +2333,7 @@
         await bootstrapWorkspace();
         await refreshProjectsRail();
         await refreshProviders();
+        window.DMPersonal?.threadChanged(true);
         await refreshLibrary();
         await refreshArtifacts();
         await refreshCapabilities();

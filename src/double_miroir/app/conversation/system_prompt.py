@@ -24,6 +24,7 @@ def build_system_skeleton(
     announced_tools: list[str] | None = None,
     effort: str = "auto",
     budget_note: str = "",
+    custom_prompt: str | None = None,
 ) -> str:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     memory_block = personal_memory.strip() or "(aucune)"
@@ -33,10 +34,10 @@ def build_system_skeleton(
         else "(aucun outil annoncé pour ce tour)"
     )
     parts = [
-        SYSTEM_MAIN_V1.content.strip(),
+        SYSTEM_MAIN_V1.content.strip() if custom_prompt is None else custom_prompt.strip(),
         "",
         f"[META] produit={config.product_name} date={now} tz={config.timezone}",
-        f"[PROMPT] id={SYSTEM_MAIN_V1.id} v={SYSTEM_MAIN_V1.version} fp={SYSTEM_MAIN_V1.fingerprint}",
+        f"[PROMPT] id={system_prompt_meta(custom_prompt)['prompt_id']} v={system_prompt_meta(custom_prompt)['prompt_version']} fp={system_prompt_meta(custom_prompt)['prompt_fingerprint']}",
         f"[RUN] effort={effort or 'auto'} outils_annonces={tools_line}",
     ]
     if budget_note:
@@ -70,5 +71,9 @@ def format_memory_header(entries: list[str]) -> str:
     )
 
 
-def system_prompt_meta() -> dict[str, str]:
-    return SYSTEM_MAIN_V1.meta()
+def system_prompt_meta(custom_prompt: str | None = None) -> dict[str, str]:
+    if custom_prompt is None:
+        return SYSTEM_MAIN_V1.meta()
+    import hashlib
+    fp = hashlib.sha256(custom_prompt.encode("utf-8")).hexdigest()[:16]
+    return {"prompt_id":"system.custom","prompt_version":"user:"+fp,"prompt_fingerprint":fp,"target":"chat"}

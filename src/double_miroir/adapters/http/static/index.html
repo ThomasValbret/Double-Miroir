@@ -43,6 +43,7 @@
           <div class="row" style="justify-content:space-between;align-items:center">
             <h1>Chat</h1>
             <div class="row">
+              <button type="button" id="btn-chat-advanced" class="ghost" aria-expanded="false" aria-controls="chat-advanced">Réglages du modèle</button>
               <button type="button" id="btn-toggle-projects" class="ghost" aria-controls="projects-rail" aria-expanded="true">Projets et fils</button>
               <button type="button" id="btn-mission-from-chat" class="ghost">Créer une mission</button>
               <button type="button" id="btn-new-chat" class="ghost">Nouveau chat</button>
@@ -116,6 +117,7 @@
                 <div class="row"><strong>Diagnostic du tour</strong><button type="button" class="ghost" id="chat-run-inspector-close">Fermer</button></div>
                 <pre id="chat-run-inspector-body" class="code-view"></pre>
               </aside>
+              <div class="composer-and-usage">
               <form id="chat-form" class="composer">
                 <p id="composer-project-label" class="hint composer-project"></p>
                 <div class="composer-attach row">
@@ -167,8 +169,25 @@
                   <button type="submit" id="btn-send-chat">Envoyer</button>
                 </div>
               </form>
+              <aside class="chat-usage" aria-label="Consommation cumulée de la conversation">
+                <strong>Ce fil</strong><dl><dt>Input</dt><dd id="chat-usage-in">—</dd><dt>Output</dt><dd id="chat-usage-out">—</dd><dt>Cache lu</dt><dd id="chat-usage-cache">—</dd><dt>Cache écrit</dt><dd id="chat-usage-write">—</dd></dl>
+                <strong id="chat-usage-price">— €</strong><p id="chat-usage-note" class="hint"></p>
+              </aside>
+              </div>
               <p id="chat-error" class="error" role="alert" hidden></p>
             </div>
+            <aside id="chat-advanced" class="canvas-rail advanced-chat" hidden>
+              <div class="canvas-rail-head"><strong>Réglages du fil</strong><button type="button" class="ghost" id="chat-advanced-close">Fermer</button></div>
+              <p id="advanced-status" role="status" class="hint">Chargement…</p>
+              <label>Prompt système éditable<textarea id="thread-system-prompt" rows="12" maxlength="24000"></textarea></label>
+              <button type="button" class="ghost" id="thread-system-reset">Rétablir le prompt par défaut</button>
+              <p class="hint">Les outils, règles d’autorité et mémoires restent construits par le harnais. Les modifications s’appliquent au prochain tour.</p>
+              <label>Température<input id="thread-temperature" type="number" min="0" max="2" step="any" placeholder="Hériter" /></label>
+              <label>Entrée maximale (tokens)<input id="thread-max-prompt" type="number" min="128" max="10000000" step="1" placeholder="Automatique" /></label>
+              <label>Contexte maximal (tokens)<input id="thread-max-context" type="number" min="1024" max="10000000" step="1" placeholder="Limite du modèle" /></label>
+              <p id="thread-model-defaults" class="hint"></p>
+              <p class="hint">Top-p, top-k et autres paramètres : non encore raccordés.</p>
+            </aside>
             <aside id="chat-canvas-rail" class="canvas-rail" hidden>
               <div class="canvas-rail-head">
                 <strong id="rail-title">Code</strong>
@@ -348,6 +367,12 @@
             <button type="button" id="btn-remote-fetch" class="ghost">Fetch (API / fixtures)</button>
           </div>
 
+          <h2>À propos de moi</h2>
+          <div class="stack"><label>Biographie et informations personnelles<textarea id="profile-biography" rows="7" maxlength="16000" placeholder="Informations que le modèle peut utiliser pour mieux adapter ses réponses"></textarea></label>
+            <p class="hint">Distincte des consignes et des souvenirs appris. Injectée si le fil autorise la mémoire globale, sauf fil temporaire.</p>
+            <label>Taux de conversion : 1 USD = … EUR<input type="number" id="profile-fx-rate" min="0.000001" max="10" step="0.000001" placeholder="Non configuré" /></label>
+            <label>Date du taux<input type="date" id="profile-fx-date" /></label>
+            <p id="profile-preferences-status" class="hint" role="status"></p></div>
           <h2>Mémoire</h2>
           <div class="row">
             <input id="memory-query" placeholder="Rechercher…" />
@@ -440,6 +465,7 @@
   </div>
   <script src="/assets/markdown.js"></script>
   <script src="/assets/missions.js"></script>
+  <script src="/assets/personal-controls.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>

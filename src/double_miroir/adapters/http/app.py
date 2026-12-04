@@ -1966,6 +1966,45 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             return _json_error(exc, 401)
         return JSONResponse({"memories": rows})
 
+    async def chat_preferences(request: Request) -> Response:
+        try:
+            actor = _require_session(request,svc).profile_id
+            thread = UUID(request.path_params["conversation_id"]) if "conversation_id" in request.path_params else None
+            if request.method == "PATCH":
+                body = await request.json()
+                return JSONResponse(svc.chat_preferences.patch(actor,thread,body.get("revision"),body.get("patch")))
+            result = svc.chat_preferences.get(actor,thread)
+            if thread and request.query_params.get("provider"):
+                transport = svc._admit_transport(actor=actor,provider=request.query_params["provider"],
+                    model=request.query_params.get("model",""),
+                    connection_id=UUID(request.query_params["connection_id"]) if request.query_params.get("connection_id") else None,
+                    effort=request.query_params.get("effort","auto"))
+                result["defaults"]=svc.chat_preferences.defaults(transport["pack"])
+            return JSONResponse(result)
+        except (DomainError,ValueError) as exc:
+            return _json_error(exc,409 if isinstance(exc,VersionConflictError) else
+                403 if isinstance(exc,IsolationError) else 400)
+
+    async def multi_chat_configuration(request: Request) -> Response:
+        """Configuration only; this endpoint never dispatches inference."""
+        try:
+            actor = _require_session(request,svc).profile_id
+            thread = UUID(request.path_params["conversation_id"])
+            if request.method == "PATCH":
+                body=await request.json()
+                return JSONResponse(svc.multi_chat.save(actor,thread,body.get("revision"),body.get("config")))
+            return JSONResponse(svc.multi_chat.get(actor,thread))
+        except (DomainError,ValueError) as exc:
+            return _json_error(exc,409 if isinstance(exc,VersionConflictError) else
+                403 if isinstance(exc,IsolationError) else 400)
+
+    async def chat_usage(request: Request) -> Response:
+        try:
+            actor = _require_session(request,svc).profile_id
+            return JSONResponse(svc.chat_preferences.usage(actor,UUID(request.path_params["conversation_id"])))
+        except (DomainError,ValueError) as exc:
+            return _json_error(exc,403 if isinstance(exc,IsolationError) else 400)
+
     async def settings_prompts(request: Request) -> Response:
         try:
             sess = _require_session(request, svc)
@@ -2600,6 +2639,10 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             disable_connection,
             methods=["POST"],
         ),
+        Route("/settings/chat-preferences", chat_preferences, methods=["GET","PATCH"]),
+        Route("/conversations/{conversation_id}/preferences", chat_preferences, methods=["GET","PATCH"]),
+        Route("/conversations/{conversation_id}/usage", chat_usage, methods=["GET"]),
+        Route("/conversations/{conversation_id}/multi-chat", multi_chat_configuration, methods=["GET","PATCH"]),
         Route("/settings/prompts", settings_prompts, methods=["GET", "POST"]),
         Route("/profiles", create_profile, methods=["POST"]),
         Route("/projects", create_project, methods=["POST"]),

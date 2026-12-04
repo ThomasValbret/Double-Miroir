@@ -106,6 +106,7 @@ class CallPort:
 
     _records: list[CallRecord] = field(default_factory=list)
     _cost_usd_total: float = 0.0
+    record_sink: Callable[[CallRecord], None] | None = None
 
     def records(self) -> list[CallRecord]:
         return list(self._records)
@@ -120,6 +121,12 @@ class CallPort:
 
     def _accumulate(self, rec: CallRecord) -> None:
         self._records.append(rec)
+        if self.record_sink is not None and rec.run_id:
+            try:
+                self.record_sink(rec)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("Inference accounting journal failed for run %s",rec.run_id)
         if rec.cost_usd is not None:
             self._cost_usd_total += float(rec.cost_usd)
 
@@ -339,7 +346,7 @@ class CallPort:
                 if ttft is None and (chunk.text or chunk.tool_calls) and not chunk.internal:
                     ttft = (time.perf_counter() - t0) * 1000.0
                 if chunk.usage:
-                    usage_raw = dict(chunk.usage)
+                    usage_raw.update(chunk.usage)
                 if cancel_check and cancel_check():
                     interrupted = True
                 if chunk.done:

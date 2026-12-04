@@ -430,3 +430,23 @@ button:disabled { opacity:.5; cursor:not-allowed; }
 
 #chat-run-inspector { margin-bottom:.75rem; }
 #chat-run-inspector .row { justify-content:space-between; }
+
+/* Personal controls: preserve space for the conversation and keep usage adjacent. */
+.composer-and-usage { display:grid; grid-template-columns:minmax(0,1fr) minmax(110px,145px); gap:.65rem; align-items:start; }
+.chat-usage { border:1px solid var(--line);border-radius:12px;background:rgba(0,0,0,.2);padding:.65rem;font-size:.8rem;min-width:0;font-variant-numeric:tabular-nums; }
+.chat-usage dl { display:grid;grid-template-columns:1fr auto;gap:.3rem .4rem;margin:.5rem 0; }
+.chat-usage dt { color:var(--muted); }
+.chat-usage dd { margin:0;text-align:right;overflow-wrap:anywhere; }
+#chat-usage-price { color:var(--accent);font-size:1rem; }
+#chat-usage-note { font-size:.7rem;overflow-wrap:anywhere;margin:.35rem 0 0; }
+.advanced-chat { display:grid;gap:.6rem;min-width:0;max-height:75vh;overflow:auto; }
+.advanced-chat textarea,.advanced-chat input { width:100%;min-width:0; }
+.advanced-chat p { margin:.25rem 0; }
+.chat-layout.with-advanced { grid-template-columns:minmax(0,1fr) minmax(240px,30%); }
+.chat-layout.with-threads.with-advanced { grid-template-columns:minmax(180px,240px) minmax(0,1fr) minmax(240px,30%); }
+.chat-layout.projects-collapsed.with-advanced { grid-template-columns:minmax(0,1fr) minmax(240px,30%); }
+.chat-layout.with-advanced.with-rail { grid-template-columns:minmax(0,1fr) minmax(240px,30%); }
+.chat-layout.with-threads.with-advanced.with-rail { grid-template-columns:minmax(180px,240px) minmax(0,1fr) minmax(240px,30%); }
+.chat-layout.with-advanced #chat-canvas-rail { grid-column:1/-1; }
+@media(max-width:900px){.chat-layout.with-advanced,.chat-layout.with-threads.with-advanced,.chat-layout.projects-collapsed.with-advanced,.chat-layout.with-threads.with-advanced.with-rail{grid-template-columns:minmax(0,1fr);}.advanced-chat{max-height:none;}}
+@media(max-width:550px){.composer-and-usage{grid-template-columns:minmax(0,1fr);}.chat-usage dl{grid-template-columns:repeat(4,auto);}.chat-usage dd{text-align:left;}}
