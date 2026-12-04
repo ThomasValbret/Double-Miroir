@@ -272,8 +272,12 @@ def _heuristic_intent(message: str) -> IntentRoute:
     )
     deep_hit = next((k for k in deep_markers if k in lower), "")
     corpus_mode = "none"
-    if "tout le corpus" in lower:
+    if any(k in lower for k in ("tout le corpus","tous les documents","toutes les pièces",
+                                "chaque document","ensemble du corpus","corpus exhaustif",
+                                "all documents","entire corpus","every document")):
         corpus_mode = "exhaustive"
+        files=True
+        tools=True
     elif files:
         corpus_mode = "targeted"
     elif deep_hit:

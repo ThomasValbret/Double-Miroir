@@ -153,7 +153,7 @@ class CorpusPhaseRunner:
 
         # Exact host match → skip four LLM calls (brief 11.2).
         exact = self._exact_host_answer(question, host_passages)
-        skipped = exact is not None and not force_llm_phases
+        skipped = exact is not None and not force_llm_phases and mode!="exhaustive"
 
         # --- Phase select ---
         select_m = self._start_phase("corpus.select", budget_chars)
@@ -311,7 +311,7 @@ class CorpusPhaseRunner:
                     "text": text[:500],
                 }
             tokens = [t for t in q.replace("=", " ").split() if len(t) >= 3]
-            if tokens and all(t in text.lower() for t in tokens[:3]):
+            if tokens and q in text.lower():
                 return {
                     "criterion": question,
                     "proposition": text.strip().splitlines()[0][:240],
@@ -328,7 +328,9 @@ class CorpusPhaseRunner:
         tmpl = get_template(phase_id)
         prompt = tmpl.content + "\n\nENTREE_JSON:\n" + json.dumps(
             user_payload, ensure_ascii=False
-        )[: tmpl and 12_000]
+        )
+        if len(prompt)>12000:
+            return None
         raw = self.llm(phase_id, prompt)
         parsed = parse_structured_json(raw, kind="object")
         if not parsed.ok:
@@ -378,10 +380,10 @@ class CorpusPhaseRunner:
                 continue
             rev = str(row.get("revision") or "")
             pid = str(row.get("passage_id") or row.get("id") or "")
-            if rev and rev not in allowed:
-                metric.rejected_reason = "forged_revision"
+            if not pid or not rev or not any(str(p.get("passage_id"))==pid and str(p.get("revision"))==rev for p in passages):
+                metric.rejected_reason = "forged_revision" if rev not in allowed else "forged_passage"
                 continue
-            if pid and pid not in {str(p.get("passage_id")) for p in passages}:
+            if pid not in {str(p.get("passage_id")) for p in passages}:
                 metric.rejected_reason = "forged_passage"
                 continue
             out.append(
@@ -548,8 +550,7 @@ class CorpusPhaseRunner:
                     for p in passages
                     if text and text.lower() in str(p.get("text") or "").lower()
                 ]
-                if not supporting:
-                    supporting = passages[:1]
+                # Never borrow an unrelated passage to support a claim.
                 verdicts.append(
                     {
                         "claim_id": cid,
@@ -617,7 +618,7 @@ class CorpusPhaseRunner:
                     (
                         p
                         for p in passages
-                        if text and text.lower()[:40] in str(p.get("text") or "").lower()
+                        if text and text.lower() in str(p.get("text") or "").lower()
                     ),
                     None,
                 )

@@ -1313,7 +1313,10 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             ):
                 selected = svc.project_sources.selected_ref_ids(
                     actor=sess.profile_id, project_id=project_id
-                ) or None
+                )
+            if selected is not None:
+                selected=svc.project_sources.resolve_for_admission(actor=sess.profile_id,
+                    project_id=project_id,source_ids=selected).get("admitted_source_ids",[])
             batch_size = body.get("batch_size")
             report = svc.corpus.synthesize(
                 actor=sess.profile_id,
