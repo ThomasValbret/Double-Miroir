@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from double_miroir.app.run.mission_cognition import AuxiliaryCall, MissionCognitionMixin, PlanProposal, validate_dependencies
+from double_miroir.app.run.mission_autonomy import BoundWorker, MissionAutonomyMixin, RepairReceipt, WorkerTransport
 from double_miroir.domain.entities import Budget
 from double_miroir.domain.errors import DomainError, IsolationError, NotFoundError, VersionConflictError
 from double_miroir.domain.states import RunState, TERMINAL_STATES
@@ -25,6 +26,7 @@ class Objective(BaseModel):
     depends_on: list[int] = Field(default_factory=list, max_length=15)
     specialty: Literal["analysis", "research_synthesis", "code_review", "writing"] | None = None
     text_only: bool = False
+    worker_mode: Literal["text", "public_research"] | None = None
 
 
 class MissionSpec(BaseModel):
@@ -36,6 +38,9 @@ class MissionSpec(BaseModel):
     cognition_budget_usd: float = Field(default=0, ge=0, le=50)
     max_aux_calls: int = Field(default=8, ge=1, le=32)
     auto_review_text: bool = False
+    worker_transport: WorkerTransport | None = None
+    max_repairs: int = Field(default=0, ge=0, le=8)
+    repair_budget_usd: float = Field(default=0, ge=0, le=50)
     provider: str = Field(min_length=1, max_length=200)
     model: str = Field(default="", max_length=200)
     connection_id: UUID | None = None
@@ -51,8 +56,12 @@ class MissionSpec(BaseModel):
             raise ValueError("objectives or planning_slots required")
         if self.planning_slots and (self.objectives or not self.cognition_budget_usd):
             raise ValueError("planning_slots requires empty objectives and cognitive budget")
-        if self.cognition_budget_usd >= self.max_cost_usd:
-            raise ValueError("cognitive budget must leave execution budget")
+        if self.cognition_budget_usd + self.repair_budget_usd >= self.max_cost_usd:
+            raise ValueError("cognitive and repair budgets must leave execution budget")
+        if bool(self.max_repairs) != bool(self.repair_budget_usd):
+            raise ValueError("repair budget and count must both be explicit")
+        if any(o.worker_mode == "public_research" and o.text_only for o in self.objectives):
+            raise ValueError("Public research cannot be accepted by a text-only criterion")
         if (self.auto_review_text or any(o.specialty for o in self.objectives)) and not self.cognition_budget_usd:
             raise ValueError("cognitive roles require an explicit budget")
         validate_dependencies(self.objectives)
@@ -92,9 +101,11 @@ class Mission(BaseModel):
     connection_revision: int | None = None
     auxiliary: list[AuxiliaryCall] = Field(default_factory=list)
     proposed_plan: PlanProposal | None = None
+    worker_binding: BoundWorker | None = None
+    repairs: list[RepairReceipt] = Field(default_factory=list)
 
 
-class MissionService(MissionCognitionMixin):
+class MissionService(MissionCognitionMixin, MissionAutonomyMixin):
     """One explicit dispatch per objective; only an accepted witness advances."""
 
     def __init__(self, service):
@@ -127,7 +138,13 @@ class MissionService(MissionCognitionMixin):
         conv = self._scope(spec.conversation_id, actor)
         admitted = self._transport(spec, actor)
         pack, conn = admitted["pack"], admitted["conn"]
-        mission = Mission(profile_id=actor, project_id=conv.project_id, spec=spec,
+        worker_binding = None
+        if spec.worker_transport is not None:
+            worker = spec.worker_transport
+            worker_binding = BoundWorker.from_admission(self.service._admit_transport(
+                actor=actor, provider=worker.provider, model=worker.model,
+                connection_id=worker.connection_id, effort=spec.effort))
+        mission = Mission(worker_binding=worker_binding, profile_id=actor, project_id=conv.project_id, spec=spec,
                           status="ready" if spec.objectives else "planning",
                           bound_provider=pack.provider, bound_model=pack.model,
                           bound_connection_id=conn.id if conn is not None else None,
@@ -171,6 +188,10 @@ class MissionService(MissionCognitionMixin):
 
     def _prompt(self, mission: Mission) -> str:
         obj = mission.spec.objectives[mission.cursor]
+        if obj.worker_mode:
+            return (f"Delegated objective {mission.cursor + 1}: {obj.task}\n"
+                    f"Acceptance criterion: {obj.criterion}\n"
+                    "Work only on this objective. Return a result with limitations, not a plan to do it later.")
         return (f"Mission: {mission.spec.goal}\n"
                 f"Objective {mission.cursor + 1}/{len(mission.spec.objectives)}: {obj.task}\n"
                 f"Acceptance criterion: {obj.criterion}\n"
@@ -206,10 +227,15 @@ class MissionService(MissionCognitionMixin):
             raise IsolationError("Mission command does not match reserved objective")
         cp = self.store.get_run_checkpoint(run.checkpoint_id) if run.checkpoint_id else None
         work = cp.working_memory if cp is not None else {}
-        expected_conn = str(mission.bound_connection_id) if mission.bound_connection_id else None
-        if ((run.provider, run.model) != (mission.bound_provider, mission.bound_model)
+        binding = self._binding(mission)
+        expected_conn = str(binding.connection_id) if binding.connection_id else None
+        if ((run.provider, run.model) != (binding.provider, binding.model)
                 or work.get("connection_id") != expected_conn
-                or work.get("connection_revision") != mission.connection_revision
+                or work.get("connection_revision") != binding.connection_revision
+                or (self._worker_mode(mission) and (work.get("command_route") != self._route(mission)
+                    or work.get("mission_advice") != self._execution_advice(mission)
+                    or work.get("source_ids") or work.get("attachment_ids")
+                    or abs(run.budget.max_cost_usd - self._allocation(mission)) > 1e-9))
                 or cp is None or cp.run_id != run.id):
             return self._save(mission, status="blocked", active_run_id=run.id,
                               run_ids=[*mission.run_ids, run.id],
@@ -222,28 +248,31 @@ class MissionService(MissionCognitionMixin):
         if self._aux_blocked(mission) or mission.proposed_plan is not None:
             return mission
         spec = mission.spec
-        admitted = self._transport(spec, mission.profile_id)
-        pack, conn = admitted["pack"], admitted["conn"]
-        revision = int(conn.revision) if conn is not None else None
-        if (pack.provider, pack.model, conn.id if conn is not None else None, revision) != (
-                mission.bound_provider, mission.bound_model, mission.bound_connection_id, mission.connection_revision):
+        admitted = self._execution_transport(mission)
+        binding = self._binding(mission)
+        if BoundWorker.from_admission(admitted) != binding:
             return self._save(mission, status="blocked", detail="provider_or_connection_changed")
-        allocation = (spec.max_cost_usd - spec.cognition_budget_usd) / len(spec.objectives)
+        worker = spec.worker_transport if self._worker_mode(mission) else None
+        allocation = self._allocation(mission)
+        # Re-read acquired and rejected witnesses before consuming another slot.
+        advice = self._execution_advice(mission)
         if mission.reserved_cost_usd + allocation > spec.max_cost_usd + 1e-9:
             return self._save(mission, status="blocked", detail="mission_budget_exhausted")
         # No retry of an unlinked reservation. A crash before command commit
         # can leave an orphan run; the operator must investigate, not replay.
-        reserved = self._save(mission, status="dispatching", dispatch_key=f"mission:{mission.id}:{mission.cursor}",
+        reserved = self._save(mission, status="dispatching", dispatch_key=self._dispatch_key(mission),
                               reserved_cost_usd=mission.reserved_cost_usd + allocation,
                               detail="awaiting_durable_command")
         try:
             run, _ = self.service.send_message(
                 conversation_id=spec.conversation_id, actor=mission.profile_id,
-                content=self._prompt(reserved), provider=spec.provider, model=spec.model,
-                connection_id=spec.connection_id, effort=spec.effort,
-                source_ids=list(spec.source_ids), idempotency_key=reserved.dispatch_key,
-                mission_advice=self._specialist_advice(reserved),
-                route=f"mission:{reserved.id}:{reserved.cursor}:{reserved.plan_revision}",
+                content=self._prompt(reserved), provider=worker.provider if worker else spec.provider,
+                model=worker.model if worker else spec.model,
+                connection_id=worker.connection_id if worker else spec.connection_id, effort=spec.effort,
+                source_ids=[] if self._worker_mode(reserved) else list(spec.source_ids),
+                idempotency_key=reserved.dispatch_key,
+                mission_advice=advice,
+                route=self._route(reserved),
                 budget=Budget(max_cost_usd=allocation, max_steps=spec.steps_per_run,
                               max_duration_seconds=spec.seconds_per_run),
                 start_executor=False)
@@ -279,7 +308,9 @@ class MissionService(MissionCognitionMixin):
         message = self._message(mission, run)
         obj = mission.spec.objectives[mission.cursor]
         # An output equality oracle does not validate effects on the outside world.
-        if not effects and message is not None and obj.exact_output is not None and message.content == obj.exact_output:
+        if (not effects and message is not None and obj.exact_output is not None
+                and message.content == obj.exact_output
+                and (not obj.worker_mode or self._pure_text_witness(run, message))):
             self._check_acquired(mission)
             return self._accept(mission, run, message, by="exact_output")
         return mission
@@ -324,7 +355,7 @@ class MissionService(MissionCognitionMixin):
                 return mission
             mission = self._review_exact(mission)
             if mission.status == "review":
-                return self._maybe_review(mission)
+                return self._consider_repair(self._maybe_review(mission))
             return mission
         if mission.status != "running":
             return mission
@@ -350,12 +381,13 @@ class MissionService(MissionCognitionMixin):
         review = self._save(mission, status="review", settled_cost_usd=actual,
                             detail="awaiting_criterion_validation")
         review = self._review_exact(review)
-        return self._maybe_review(review) if review.status == "review" else review
+        return self._consider_repair(self._maybe_review(review)) if review.status == "review" else review
 
     def _maybe_review(self, mission):
         if self._aux_blocked(mission):
             return mission
-        if (mission.spec.auto_review_text and mission.spec.objectives[mission.cursor].text_only
+        obj = mission.spec.objectives[mission.cursor]
+        if (mission.spec.auto_review_text and obj.text_only and obj.exact_output is None
                 and not self._attempt(mission, "review") and len(mission.auxiliary) < mission.spec.max_aux_calls):
             run = self._run(mission, mission.active_run_id)
             message = self._message(mission, run)
@@ -412,6 +444,8 @@ class MissionService(MissionCognitionMixin):
                 "planning_slots": 0, "objectives": objectives})
             return self._save(mission, spec=plan, status="ready", proposed_plan=None,
                               plan_revision=mission.plan_revision + 1)
+        if self._objective_attempt(mission):
+            raise DomainError("Cannot revise an objective with a queued repair; cancel or resolve it")
         if len(objectives) != len(mission.spec.objectives) - mission.cursor:
             raise DomainError("Replace only pending objectives, without increasing the budget")
         if len(mission.previous_plans) >= 16:
