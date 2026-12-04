@@ -100,6 +100,45 @@ class MultiChatRuntime:
             raise DomainError("Participant tariff unavailable")
         return tr
 
+    def source_snapshot(self,actor,thread,ids):
+        """Only explicit, selected, parsed project attachments; no ambient sources.
+        Verify the durable record rather than a potentially stale attachment cache.
+        """
+        conv=self._owner(actor,thread)
+        if not isinstance(ids,list) or len(ids)>32 or len(set(map(str,ids)))!=len(ids):
+            raise DomainError("Invalid source selection (maximum 32)")
+        if not ids:
+            return []
+        if not conv.project_id:
+            raise DomainError("Document selection requires a project")
+        available={str(s.id):s for s in self.svc.project_sources.list_for_project(
+            actor=actor,project_id=conv.project_id,selected_only=True)}
+        snapshot=[]
+        for sid in ids:
+            source=available.get(str(sid))
+            if not source or source.kind!="attachment" or not source.ref_id:
+                raise DomainError("Selected project attachment unavailable")
+            rights=(source.metadata or {}).get("rights") or {}
+            try:
+                rec=self.svc.attachments.store.get(UUID(source.ref_id))
+            except (ValueError,TypeError):
+                rec=None
+            if (not rec or rec.profile_id!=actor or rec.project_id!=conv.project_id or
+                rec.revoked_at or rec.parse_status!="ok" or rec.modality in {"image","audio"} or
+                not rec.content_hash or str(rights.get("mode") or "read").lower()!="read" or
+                str((rec.rights or {}).get("mode") or "read").lower()!="read"):
+                raise DomainError("Selected project attachment not readable or parsed")
+            snapshot.append({"id":str(source.id),"ref_id":str(rec.id),"hash":rec.content_hash,
+                "segment_version":rec.segment_version,"updated_at":rec.updated_at.isoformat(),
+                "source_digest":(source.metadata or {}).get("digest")})
+        return snapshot
+
+    def assert_sources(self,actor,thread,turn):
+        frozen=turn.get("source_snapshot") or []
+        if frozen and self.source_snapshot(actor,thread,[s["id"] for s in frozen])!=frozen:
+            raise DomainError("Selected document changed or was revoked")
+        return [s["id"] for s in frozen]
+
     def start(self,actor,thread,body,*,launch=True):
         self._owner(actor,thread)
         try:
@@ -107,6 +146,11 @@ class MultiChatRuntime:
             content=body["content"]
             revision=body["config_revision"]
             cap=body["max_cost_usd"]
+            selected=body.get("source_ids",[])
+            if not isinstance(selected,list) or any(not isinstance(s,str) for s in selected):
+                raise ValueError("Invalid document selection")
+            if selected and body.get("consent_share_sources") is not True:
+                raise DomainError("Explicit document-sharing consent required")
             if not isinstance(content,str) or not content.strip() or len(content)>100000:
                 raise ValueError("Invalid user text")
             if type(revision) is not int or type(cap) not in (int,float) or not math.isfinite(cap) or not 0<cap<=100:
@@ -122,7 +166,7 @@ class MultiChatRuntime:
             previous=self.pg.fetchall("SELECT 1 FROM multi_chat_cycles WHERE id=%s",(str(cycle),))
             if previous:
                 row=self._row(actor,thread,cycle)
-                if row["config_revision"]!=revision or row["initial_content"]!=content or row["max_cost_usd"]!=cap:
+                if row["config_revision"]!=revision or row["initial_content"]!=content or row["max_cost_usd"]!=cap or [s["id"] for s in row.get("source_snapshot",[])]!=selected:
                     raise DomainError("Cycle id reused with different command")
                 return row
             if self.has_active(thread):
@@ -140,6 +184,7 @@ class MultiChatRuntime:
             mode=config["config"]["memory"]
             if mode!="fresh" and body.get("consent_share_memory") is not True:
                 raise DomainError("Explicit consent to the selected memory policy required")
+            sources=self.source_snapshot(actor,thread,selected)
             spec=MultiChatConfig.model_validate(config["config"]).model_dump(mode="json")
             transports={}
             for p in spec["participants"]:
@@ -148,7 +193,8 @@ class MultiChatRuntime:
                  "initial_content":content,"anchor_id":None,"cursor":0,
                  "steps":[{"index":i,"participant_id":sid,"status":"PENDING","run_id":None} for i,sid in enumerate(spec["order"])],
                  "max_cost_usd":float(cap),"cost_usd":0.0,"reason":None,"interventions":[],
-                 "memory_consent":body.get("consent_share_memory") is True}
+                 "memory_consent":body.get("consent_share_memory") is True,
+                 "source_snapshot":sources}
             self.pg.execute("INSERT INTO multi_chat_cycles(id,conversation_id,profile_id,status,data) VALUES(%s,%s,%s,'PREPARING',%s::jsonb)",
                             (str(cycle),str(thread),str(actor),json.dumps(row,ensure_ascii=False)))
             row=self._row(actor,thread,cycle)
@@ -216,6 +262,46 @@ class MultiChatRuntime:
         row["participant_usage"]={sid:{k:sum(v[k] for v in group) if all(v[k] is not None for v in group) else None
                                        for k in group[0]} for sid,group in totals.items()}
         return row
+
+    def overview(self,actor,thread):
+        """Read-only cumulative usage across ALL cycles, including retired slots.
+
+        The same run ID is counted only once. An absent/unknown counter is not zero.
+        No dispatch, recovery or transport resolution happens on this path.
+        """
+        from decimal import Decimal
+        self._owner(actor,thread)
+        latest=self.pg.fetchall("SELECT id FROM multi_chat_cycles WHERE conversation_id=%s AND profile_id=%s ORDER BY created_at DESC,id DESC LIMIT 1",(str(thread),str(actor)))
+        rows=self.pg.fetchall("""WITH linked AS (
+            SELECT DISTINCT ON (s->>'run_id') s->>'run_id' AS rid,s->>'participant_id' AS sid,p->>'name' AS name,p->>'color' AS color
+            FROM multi_chat_cycles c CROSS JOIN LATERAL jsonb_array_elements(c.data->'steps') s
+            CROSS JOIN LATERAL jsonb_array_elements(c.data->'config'->'participants') p
+            WHERE c.conversation_id=%s AND c.profile_id=%s AND s->>'run_id' IS NOT NULL AND p->>'id'=s->>'participant_id'
+            ORDER BY s->>'run_id',c.created_at DESC)
+            SELECT l.rid,l.sid,l.name,l.color,e.payload FROM linked l LEFT JOIN run_events e
+              ON e.run_id=l.rid::uuid AND e.event_type='run.call_record' ORDER BY l.rid,e.seq""",(str(thread),str(actor)))
+        # Only metadata from persisted call receipts. Empty usage from a currently
+        # running step remains unknown, even when earlier steps were measured.
+        totals={}
+        grouped={}
+        keys=("input_tokens","output_tokens","reflection_tokens","cache_read_tokens","cache_write_tokens","cost_usd")
+        for rid,sid,name,color,payload in rows:
+            entry=grouped.setdefault(rid,(sid,name,color,[]))
+            if payload is not None:
+                entry[3].append(json.loads(payload) if isinstance(payload,str) else payload)
+        for sid,name,color,records in grouped.values():
+            usage={"calls":len(records),**{k:sum(r[k] for r in records) if records and all(r.get(k) is not None for r in records) else None for k in keys}}
+            entry=totals.setdefault(sid,{"name":name,"color":color,"calls":0,"runs":0,**{k:0 for k in keys}})
+            entry["runs"]+=1
+            for key,value in usage.items():
+                entry[key]=entry[key]+value if entry[key] is not None and value is not None else None
+        fx=self.svc.chat_preferences.get(actor)
+        rate=fx.get("usd_to_eur")
+        for entry in totals.values():
+            cost=entry["cost_usd"]
+            entry["cost_eur"]=str((Decimal(str(cost))*Decimal(str(rate))).quantize(Decimal("0.0001"))) if cost is not None and rate is not None else None
+        return {"latest":self.view(actor,thread,UUID(str(latest[0][0]))) if latest else None,
+                "participant_usage":totals,"fx_date":str(fx["fx_date"]) if fx.get("fx_date") else None}
 
     def list(self,actor,thread):
         self._owner(actor,thread)
@@ -334,12 +420,14 @@ class MultiChatRuntime:
                     turn={"cycle_id":str(cycle),"step_index":index,"participant":participant,
                           "transport":row["transports"][participant["id"]],"anchor_id":row["anchor_id"],
                           "anchor_position":anchor[0],"transcript":transcript,
-                          "memory_mode":row["config"]["memory"],"memory_consent":row.get("memory_consent",False)}
+                          "memory_mode":row["config"]["memory"],"memory_consent":row.get("memory_consent",False),
+                          "source_snapshot":row.get("source_snapshot",[])}
+                    selected=self.assert_sources(actor,thread,turn)
                     run,_=self.svc._send_message_locked(conversation_id=thread,actor=actor,
                         content=anchor[1].content,provider=participant["provider"],model=participant["model"],
                         connection_id=UUID(participant["connection_id"]) if participant.get("connection_id") else None,
                         effort=participant["effort"],max_output_tokens=participant["max_output_tokens"],
-                        source_ids=[],attachment_ids=[],route="multi_chat",multi_turn=turn,
+                        source_ids=selected,attachment_ids=[],route="multi_chat",multi_turn=turn,
                         budget=Budget(max_cost_usd=remaining),start_executor=False,
                         idempotency_key=f"multi:{cycle}:{index}")
                     rid=str(run.id)

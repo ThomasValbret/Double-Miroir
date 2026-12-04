@@ -90,6 +90,8 @@ class MultiMemory:
             AND c.archived=false AND c.temporary=false AND m.hidden=false
             AND ((m.role='user' AND m.id=r.user_message_id) OR
                  (m.role='assistant' AND m.id=r.assistant_message_id AND m.run_id=r.id))
+            AND NOT (m.role='assistant' AND EXISTS(SELECT 1 FROM run_events e WHERE e.run_id=r.id
+                AND e.event_type='multi.speaker_admitted' AND COALESCE(e.payload->>'source_count','0')<>'0'))
             AND EXISTS(SELECT 1 FROM conversation_provider_participation p
                 WHERE p.run_id=r.id AND p.conversation_id=c.id AND p.profile_id=r.profile_id
                 AND (%s::text IS NULL OR p.provider_family=%s))
