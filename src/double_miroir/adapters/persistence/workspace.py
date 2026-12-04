@@ -56,7 +56,15 @@ class WorkspaceStore:
     # --- accounts / profiles -------------------------------------------------
 
     def create_account(self, email: str) -> Account:
-        account = Account(email=email)
+        account = Account(email=email.strip().lower())
+        if self.chat_store is not None and hasattr(self.chat_store, "ensure_account_row"):
+            account = self.chat_store.ensure_account_row(account)
+        elif self.chat_store is not None and hasattr(self.chat_store, "upsert_account"):
+            # Fallback: empty hash — not loginable via auth (get_account_by_email
+            # rejects missing password) but satisfies FK for bootstrap paths.
+            account = self.chat_store.upsert_account(
+                account, password_hash="", is_admin=False
+            )
         self._accounts[account.id] = account
         return account
 
@@ -68,6 +76,12 @@ class WorkspaceStore:
         instructions: str = "",
     ) -> Profile:
         if account_id not in self._accounts:
+            # Warm from durable store when compose injected PostgresChatStore.
+            if self.chat_store is not None:
+                account = self.chat_store.get_account(account_id)
+                if account is not None:
+                    self._accounts[account.id] = account
+        if account_id not in self._accounts:
             raise NotFoundError(f"Unknown account {account_id}")
         profile = Profile(
             account_id=account_id,
@@ -75,6 +89,8 @@ class WorkspaceStore:
             instructions=instructions,
             instructions_version=f"profile:{uuid4().hex[:8]}",
         )
+        if self.chat_store is not None and hasattr(self.chat_store, "upsert_profile"):
+            profile = self.chat_store.upsert_profile(profile)
         self._profiles[profile.id] = profile
         return profile
 

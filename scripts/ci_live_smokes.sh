@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Smokes live facultatifs, bornés (€1 max déclaré via DM_LIVE_SMOKE_MAX_USD).
+# Smokes live facultatifs, bornés.
+# Partie IV : envelope €2 via DM_LIVE_PARTIE_IV_MAX_USD (défaut 2).
 # Distingue : executed / skipped / failed. Ne doit jamais être un job requis.
 set -u
 
 echo "live_smoke_budget_usd=${DM_LIVE_SMOKE_MAX_USD:-1}"
+echo "live_partie_iv_budget_usd=${DM_LIVE_PARTIE_IV_MAX_USD:-2}"
 status_gemini="not_executed"
 status_openai="not_executed"
+status_partie_iv="not_executed"
 rc=0
 
 if [ -n "${GEMINI_API_KEY:-}${GOOGLE_API_KEY:-}" ]; then
@@ -34,6 +37,16 @@ else
   status_openai="not_executed_no_key"
 fi
 
+echo "--- smoke-partie-iv (≤€2) ---"
+export DM_LIVE_PARTIE_IV_MAX_USD="${DM_LIVE_PARTIE_IV_MAX_USD:-2}"
+if PYTHONPATH=src python3 scripts/ci_live_partie_iv.py; then
+  status_partie_iv="executed_ok"
+else
+  status_partie_iv="executed_fail"
+  rc=1
+fi
+
 echo "live_smoke_gemini=$status_gemini"
 echo "live_smoke_openai=$status_openai"
+echo "live_smoke_partie_iv=$status_partie_iv"
 exit "$rc"
