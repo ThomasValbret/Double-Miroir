@@ -264,11 +264,12 @@ class AttachmentService:
         return out
 
     def get(self, attachment_id: UUID, *, actor: UUID) -> AttachmentRecord:
-        item = self._items.get(attachment_id)
-        if item is None:
-            item = self.store.get(attachment_id)
-            if item is not None:
-                self._items[attachment_id] = item
+        # The store owns revocation and rights; the byte cache is not authority.
+        item = self.store.get(attachment_id)
+        if item is not None:
+            self._items[attachment_id] = item
+        else:
+            self._items.pop(attachment_id, None)
         if item is None:
             raise NotFoundError(f"Unknown attachment {attachment_id}")
         if item.profile_id != actor:

@@ -57,6 +57,7 @@ from double_miroir.app.usage import apply_usage_to_budget, normalize_usage
 from double_miroir.app.effort import resolve_effort
 from double_miroir.app.conversation.debate import DebateTurn, moderate_debate
 from double_miroir.app.conversation.inference import ChatInferenceConfig, config_from_env
+from double_miroir.app.conversation.context_authority import ContextAuthority
 from double_miroir.app.conversation.intake import IntentRoute, run_intake
 from double_miroir.app.conversation import agentic
 from double_miroir.app.conversation.cognition import (
@@ -163,6 +164,7 @@ class ConversationService:
         self.multi_runtime = MultiChatRuntime(self)
         from double_miroir.app.conversation.multi_memory import MultiMemory
         self.multi_memory = MultiMemory(self)
+        self.context_authority = ContextAuthority(self)
         from double_miroir.app.conversation.lifecycle import WorkspaceLifecycle
         self.lifecycle = WorkspaceLifecycle(self)
         self.call_port.record_sink = self._persist_call_record
@@ -400,21 +402,7 @@ class ConversationService:
                     locked = working.get("locked_inference") or {}
                     mp = locked.get("memory_policy") or {}
                     if mp:
-                        policy = ResolvedMemoryPolicy(
-                            mode=str(mp.get("mode") or "inherit"),
-                            allow_read=bool(mp.get("allow_read", True)),
-                            allow_write=bool(mp.get("allow_write", True)),
-                            include_profile=bool(mp.get("include_profile", True)),
-                            include_project=bool(mp.get("include_project", True)),
-                            force_project_writes=bool(mp.get("force_project_writes", False)),
-                            project_id=(
-                                UUID(str(mp["project_id"]))
-                                if mp.get("project_id")
-                                else project_id
-                            ),
-                            temporary=bool(mp.get("temporary", False)),
-                            durable_persist=bool(mp.get("durable_persist", True)),
-                        )
+                        policy = service.context_authority.policy(active_run,working,"memory_tool")
                 except Exception:
                     return {"ok": False, "refused": True, "untrusted": True,
                             "error": "memory_scope_unavailable"}
@@ -478,6 +466,10 @@ class ConversationService:
                     except Exception:
                         result["document_hits"] = []
                         result["document_status"] = "source_access_unavailable"
+            if run_id_raw and policy is not None:
+                working.setdefault("tool_memory_receipts", []).extend(
+                    {"id": hit["id"], "version": hit["version"]} for hit in result["hits"])
+                working.setdefault("tool_history_receipts", []).extend(result.get("history_hits", []))
             return result
 
         self.tools.registry.register(
@@ -519,6 +511,9 @@ class ConversationService:
             if self.multi_runtime.is_multi(conv.id):
                 continue
             try:
+                live = self.workspace.get_conversation(conv.id, actor=run.profile_id)
+                if live.archived or live.temporary or live.project_id != conv.project_id:
+                    continue
                 messages = self.workspace.list_messages(conv.id, actor=run.profile_id)
             except DomainError:
                 continue
@@ -1099,6 +1094,10 @@ class ConversationService:
         conv = self.workspace.get_conversation(conversation_id, actor=actor)
         if conv.archived:
             raise DomainError("Restore the archived conversation before sending")
+        if conv.profile_id != actor:
+            # The run is bound to the conversation owner's profile/credentials.
+            # Shared-project members must use their own conversation for inference.
+            raise IsolationError("Only the conversation owner can admit a run")
         if multi_turn is None and self.multi_runtime.is_multi(conversation_id):
             raise DomainError("Use multi-chat cycle admission for this conversation")
         if multi_turn is not None:
@@ -1165,6 +1164,17 @@ class ConversationService:
             endpoint=endpoint,
         )
         profile = self.workspace.get_profile(conv.profile_id)
+        # Pure admission: invalid ceilings must not create/hide a message.
+        try:
+            if max_output_tokens is not None and str(max_output_tokens).strip():
+                parse_ceiling_value(max_output_tokens, allow_empty_as_auto=True)
+            if conv.generation_ceiling and str(conv.generation_ceiling).strip():
+                parse_ceiling_value(conv.generation_ceiling, allow_empty_as_auto=True, allow_inherit=True)
+            profile_ceiling = getattr(profile, "generation_ceiling", None) or self.inference.generation_ceiling
+            if profile_ceiling and str(profile_ceiling).strip():
+                parse_ceiling_value(profile_ceiling, allow_empty_as_auto=True)
+        except InvalidCeilingError as exc:
+            raise DomainError(str(exc)) from exc
         project = (
             self.workspace.get_project(conv.project_id, actor=actor)
             if conv.project_id
@@ -1205,6 +1215,7 @@ class ConversationService:
             "attachment_ids": att_ids,
             "attachment_digests": att_digests,
             "source_ids": admitted_sources,
+            "source_selection": list(effective_sources),
             "source_revisions": source_tokens,
             "content_hash": content_hash,
             "memory_policy": mem_policy,
@@ -1479,6 +1490,7 @@ class ConversationService:
             working["mission_advice"] = mission_advice
         working["attachment_digests"] = list(resolved["attachment_digests"])
         working["source_revisions"] = list(resolved["source_revisions"])
+        working["source_selection"] = list(resolved["source_selection"])
         from double_miroir.app.connections.service import effective_capabilities
 
         declared_caps = {
@@ -1779,6 +1791,8 @@ class ConversationService:
     def assert_run_access(self, run_id: UUID, *, actor: UUID) -> Run:
         run = self.orchestrator.get(run_id)
         if run.profile_id == actor:
+            if run.project_id is not None:
+                self.workspace.get_project(run.project_id, actor=actor)
             return run
         if self.multi_runtime.is_multi(run.conversation_id):
             raise IsolationError("Multi-chat runs are owner-only")
@@ -1937,6 +1951,7 @@ class ConversationService:
             if working.get("vision_parts"):
                 return False
             try:
+                self.context_authority.check(run,working,"recovery")
                 profile=self.workspace.get_profile(run.profile_id)
                 project=self.workspace.get_project(run.project_id,actor=run.profile_id) if run.project_id else None
                 if working.get("multi_turn"):
@@ -1968,7 +1983,9 @@ class ConversationService:
             return True
         # Retained context may contain revoked private memory or source material.
         # Until every block has a live re-admission receipt, do not replay it.
-        private=bool(working.get("multi_history_hits") or (working.get("chat_preferences") or {}).get("biography") or working.get("source_ids") or working.get("attachment_ids")
+        private=bool(working.get("multi_turn") or working.get("mission_advice")
+                     or working.get("tool_memory_receipts") or working.get("tool_history_receipts")
+                     or working.get("multi_history_hits") or (working.get("chat_preferences") or {}).get("biography") or working.get("source_ids") or working.get("attachment_ids")
                      or working.get("memory_recalled") or working.get("canvas_pins")
                      or working.get("documentary_report") or run.project_id
                      or (working.get("memory_policy") or {}).get("temporary")
@@ -2056,6 +2073,7 @@ class ConversationService:
         # --- INTAKE: classify + rewrite (aux via same gateway) ---------------
         if run.state is RunState.INTAKE:
             self._execution_guard(run_id)
+            self.context_authority.check(run,working,"intake")
             working["recovery_boundary"]="intake_inflight"
             self.orchestrator.save_checkpoint(run_id)
             yield from self._run_intake(run_id)
@@ -2073,6 +2091,7 @@ class ConversationService:
         # Keep package available across resume; prefer frozen snapshot package id.
         if run.state is RunState.CONTEXTUALIZE and "context_assembly_hash" not in working:
             self._execution_guard(run_id)
+            self.context_authority.check(run,working,"contextualize")
             working["recovery_boundary"]="contextualize_inflight"
             self.orchestrator.save_checkpoint(run_id)
             yield from self._contextualize(run_id, package)
@@ -2470,13 +2489,8 @@ class ConversationService:
         memory_queries = derive_memory_queries(memory_query)
         working["memory_queries"] = list(memory_queries)
         mem_pol_raw = (locked.get("memory_policy") or working.get("memory_policy") or {})
-        # Reuse admission-locked policy once — do not re-derive a divergent mode.
-        mem_policy = resolve_memory_policy(
-            project=project,
-            project_id=run.project_id,
-            memory_policy=str(mem_pol_raw.get("mode") or "") or None,
-            temporary=bool(mem_pol_raw.get("temporary", False)),
-        )
+        # Retain the admitted upper bound, re-read live restrictions.
+        mem_policy = self.context_authority.policy(run,working,"memory_retrieval")
         working["memory_retrieval"] = {"backend": "disabled", "results": 0}
         if working.get("multi_turn"):
             mem_policy=self.multi_memory.live_policy(run,working)
@@ -3486,6 +3500,7 @@ class ConversationService:
         """One ReAct tool cycle: SELECT → AUTHORIZE → ACT (parallel) → OBSERVE → VERIFY."""
         run = self.orchestrator.get(run_id)
         working = self.orchestrator.working_memory(run_id)
+        self.context_authority.check(run,working,"tool_preload")
         self._seed_attachment_files(run_id)
         tool_names = intent.tool_names()[: self.inference.max_tool_iterations]
         provider = self._provider_for_run(run_id)
@@ -3684,6 +3699,7 @@ class ConversationService:
                 elapsed + 5 >= run.budget.max_duration_seconds):
             state["aux_status"] = "skipped_run_budget"
             return None
+        self.context_authority.check(run,working,"cognition."+phase)
         state["aux_attempts"] += 1
         state["aux_status"] = phase + "_attempted"
         self.orchestrator.journal.append(run_id, "cognition.pass_started", state=run.state,
@@ -4028,13 +4044,12 @@ class ConversationService:
                     working["tool_stop_reason"] = "worker_call_budget" if worker_mode else "delegated_turn_call_budget"
                     break
             self._execution_guard(run_id)
+            self.context_authority.check(run,working,"main" if tool_round==0 else "main_after_tools")
             if working.get("multi_turn"):
                 turn=working["multi_turn"]
                 participant=turn["participant"]
                 transport=self.multi_runtime._participant_transport(run.profile_id,participant)
                 self.multi_runtime.assert_transport(turn,transport)
-                self.multi_memory.before_dispatch(run,working)
-                self.multi_runtime.assert_sources(run.profile_id,run.conversation_id,turn)
             working["recovery_boundary"]="provider_inflight"
             self.orchestrator.save_checkpoint(run_id)
             for chunk, call_rec in self.call_port.stream(
@@ -4497,6 +4512,9 @@ class ConversationService:
     def _run_end_of_turn_aux(self, run_id: UUID) -> None:
         run = self.orchestrator.get(run_id)
         working = self.orchestrator.working_memory(run_id)
+        if run.state is not RunState.COMPLETE:
+            return
+        self.context_authority.check(run,working,"postprocess")
         text = self._stream_buffers.get(run_id, "")
         exchange = f"USER: {working.get('raw_user_message') or run.goal}\nASSISTANT: {text}"
         aux = self._aux_for_run(run_id, self.inference.aux_provider)
@@ -4528,17 +4546,14 @@ class ConversationService:
 
         locked = working.get("locked_inference") or {}
         mem_pol_raw = locked.get("memory_policy") or working.get("memory_policy") or {}
-        mem_policy = resolve_memory_policy(
-            project_id=run.project_id,
-            memory_policy=str(mem_pol_raw.get("mode") or "") or None,
-            temporary=bool(mem_pol_raw.get("temporary", False)),
-        )
+        mem_policy = self.context_authority.policy(run,working,"postprocess_memory")
         if (locked.get("enable_async_memory", self.inference.enable_async_memory)
                 and mem_policy.allow_write and mem_policy.durable_persist):
             user_text = str(working.get("raw_user_message") or run.goal)
             # Étape 8: no extract aux without a durable-memory signal.
             if has_durable_memory_signal(user_text):
                 extract_exchange = user_text
+                self.context_authority.check(run,working,"memory_extract")
                 items = extract_memories(
                     aux,
                     exchange=extract_exchange,
@@ -4557,6 +4572,7 @@ class ConversationService:
                 # Archive and extraction share the durable thread lock.
                 # A delayed extraction cannot repopulate an archived thread.
                 with self.lifecycle.thread_lock(run.conversation_id):
+                    mem_policy = self.context_authority.policy(run,working,"memory_commit")
                     if self.workspace.get_conversation(run.conversation_id,actor=run.profile_id).archived:
                         writes = []
                     else:
@@ -4653,6 +4669,7 @@ class ConversationService:
                                 # Rebuild from the complete frozen old segment.
                                 admitted_old = set(working.get("compaction_old_ids") or [])
                                 compact_msgs = [m for m in history if str(m.id) in admitted_old] or old
+                            self.context_authority.check(run,working,"postprocess_compaction")
                             compact_meta: dict[str, Any] = {}
                             summary = compact_history(
                                 aux,
@@ -4969,6 +4986,9 @@ class ConversationService:
                     use_sources = list(old_working.get("source_ids") or [])
             except Exception:
                 pass
+        self.resolve_turn_admission(actor=actor,conversation_id=conversation_id,content=content,
+            provider=use_provider,model=use_model,effort=use_effort,connection_id=use_conn,
+            max_output_tokens=use_ceiling,attachment_ids=use_attachments,source_ids=use_sources,route="edit")
         self.workspace.hide_from(
             conversation_id, actor=actor, after_message_id=message_id, include_anchor=True
         )
@@ -5052,17 +5072,6 @@ class ConversationService:
         if user_msg is None:
             raise DomainError("no user message found for regeneration")
 
-        self.workspace.update_message(
-            conversation_id, assistant.id, actor=actor, hidden=True
-        )
-        # Hide any messages after the assistant as well (branch cut).
-        self.workspace.hide_from(
-            conversation_id,
-            actor=actor,
-            after_message_id=assistant.id,
-            include_anchor=False,
-        )
-
         old_working = self.orchestrator.working_memory(old_run.id)
         # Client-chosen model/provider wins; otherwise reuse frozen run identity.
         use_provider = provider or old_run.provider or "mock-alpha"
@@ -5088,6 +5097,20 @@ class ConversationService:
         )
         # Prefer frozen verbatim text over any historically polluted bubble body.
         raw_text = str(old_working.get("raw_user_message") or user_msg.content)
+        self.resolve_turn_admission(actor=actor,conversation_id=conversation_id,content=raw_text,
+            provider=use_provider,model=use_model,effort=use_effort,connection_id=use_conn,
+            max_output_tokens=use_ceiling,attachment_ids=use_attachments,source_ids=use_sources,route="regenerate")
+        self.workspace.update_message(
+            conversation_id, assistant.id, actor=actor, hidden=True
+        )
+        # Hide any messages after the assistant as well (branch cut).
+        self.workspace.hide_from(
+            conversation_id,
+            actor=actor,
+            after_message_id=assistant.id,
+            include_anchor=False,
+        )
+
         run, _dup_user = self.send_message(
             conversation_id=conversation_id,
             actor=actor,
@@ -5125,6 +5148,12 @@ class ConversationService:
         working["parent_run_id"] = str(old_run.id)
         working["regenerate_of"] = str(assistant.id)
         working["lineage_kind"] = "regenerate"
+        # Recovery must see the real anchor, not the now-hidden synthetic bubble.
+        snap = working.get("transcript_snapshot") or {}
+        snap["message_ids"] = list(dict.fromkeys(str(user_msg.id) if x==str(_dup_user.id) else x
+                                                for x in snap.get("message_ids", [])))
+        snap["user_message_id"] = str(user_msg.id)
+        self.orchestrator.save_checkpoint(run.id)
         self.orchestrator.journal.append(
             run.id,
             "message.regenerated",
