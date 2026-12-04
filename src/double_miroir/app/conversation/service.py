@@ -1871,6 +1871,12 @@ class ConversationService:
             try:
                 profile=self.workspace.get_profile(run.profile_id)
                 project=self.workspace.get_project(run.project_id,actor=run.profile_id) if run.project_id else None
+                frozen_bio=(working.get("chat_preferences") or {}).get("biography")
+                if frozen_bio:
+                    if self.chat_preferences.get(run.profile_id)["biography"]!=frozen_bio:
+                        return False
+                    if not resolve_memory_policy(project=project,project_id=run.project_id).include_profile:
+                        return False
                 if run.instruction_versions.get("profile") not in {None,profile.instructions_version}:
                     return False
                 if project is not None and run.instruction_versions.get("project") not in {None,project.instructions_version}:
@@ -1891,7 +1897,7 @@ class ConversationService:
             return True
         # Retained context may contain revoked private memory or source material.
         # Until every block has a live re-admission receipt, do not replay it.
-        private=bool(working.get("source_ids") or working.get("attachment_ids")
+        private=bool((working.get("chat_preferences") or {}).get("biography") or working.get("source_ids") or working.get("attachment_ids")
                      or working.get("memory_recalled") or working.get("canvas_pins")
                      or working.get("documentary_report") or run.project_id
                      or (working.get("memory_policy") or {}).get("temporary")

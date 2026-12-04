@@ -76,6 +76,11 @@ def test_pg_settings_frozen_and_counted(monkeypatch,tmp_path):
                            content="Bonjour "*200,max_output_tokens=256,start_executor=False)
     list(app.stream_run(blocked.id))
     assert app.get_run(blocked.id).state.value!="COMPLETE" and len(captured)==1
+    isolated=app.create_project(owner_profile_id=owner.id,name="isolated biography",memory_policy="project")
+    isolated_conv=app.create_conversation(profile_id=owner.id,project_id=isolated.id)
+    run2,_=app.send_message(actor=owner.id,conversation_id=isolated_conv.id,provider="mock-beta",content="Bonjour",start_executor=False)
+    list(app.stream_run(run2.id))
+    assert len(captured)==2 and "BIO_UNIQUE_42" not in str(captured[1][0])
 
 
 def test_pg_multi_configuration_and_participation(monkeypatch,tmp_path):

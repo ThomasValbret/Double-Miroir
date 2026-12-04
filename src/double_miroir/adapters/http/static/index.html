@@ -182,7 +182,7 @@
               <label>Prompt système éditable<textarea id="thread-system-prompt" rows="12" maxlength="24000"></textarea></label>
               <button type="button" class="ghost" id="thread-system-reset">Rétablir le prompt par défaut</button>
               <p class="hint">Les outils, règles d’autorité et mémoires restent construits par le harnais. Les modifications s’appliquent au prochain tour.</p>
-              <label>Température<input id="thread-temperature" type="number" min="0" max="2" step="0.05" placeholder="Hériter" /></label>
+              <label>Température<input id="thread-temperature" type="number" min="0" max="2" step="any" placeholder="Hériter" /></label>
               <label>Entrée maximale (tokens)<input id="thread-max-prompt" type="number" min="128" max="10000000" step="1" placeholder="Automatique" /></label>
               <label>Contexte maximal (tokens)<input id="thread-max-context" type="number" min="1024" max="10000000" step="1" placeholder="Limite du modèle" /></label>
               <p id="thread-model-defaults" class="hint"></p>
