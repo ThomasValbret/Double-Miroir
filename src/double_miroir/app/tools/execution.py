@@ -94,7 +94,7 @@ def build_execution_tool_stack(
         bool(allow_demo_exec)
         if allow_demo_exec is not None
         else demo_exec_allowed()
-    )
+    ) and supervisor.capabilities.backend.value == "reinforced_subprocess"
 
     def _ws_key(payload: dict[str, Any]) -> str:
         run_id = payload.get("run_id") or payload.get("workspace_id") or "default"
@@ -115,6 +115,7 @@ def build_execution_tool_stack(
             run_id=UUID(str(run_raw)) if run_raw else uuid4(),
             project_id=UUID(str(project_raw)) if project_raw else None,
             limits=supervisor.limits,
+            capabilities=supervisor.capabilities,
         )
         workspaces[key] = ws
         return ws
@@ -187,7 +188,7 @@ def build_execution_tool_stack(
                 or "generated-code execution unavailable without proven OS backend",
                 "untrusted": True,
                 "demo_limited": True,
-                "guarantees": isolation_guarantees(limits=supervisor.limits),
+                "guarantees": isolation_guarantees(limits=supervisor.limits, capabilities=supervisor.capabilities),
                 "generated_code": gen,
             }
         source = payload.get("source") or payload.get("code")
@@ -229,7 +230,7 @@ def build_execution_tool_stack(
                     "error": str(exc),
                     "untrusted": True,
                     "demo_limited": demo_marker,
-                    "guarantees": isolation_guarantees(limits=supervisor.limits),
+                    "guarantees": isolation_guarantees(limits=supervisor.limits, capabilities=supervisor.capabilities),
                 }
         # Ephemeral fallback (explicit demos / phase-4 tests).
         result = supervisor.run_code(
@@ -314,7 +315,7 @@ def build_execution_tool_stack(
                 "error": str(exc),
                 "untrusted": True,
                 "allowed": sorted(ALLOWED_HOST_COMMANDS),
-                "guarantees": isolation_guarantees(limits=supervisor.limits),
+                "guarantees": isolation_guarantees(limits=supervisor.limits, capabilities=supervisor.capabilities),
             }
 
     def _env_create(payload: dict[str, Any]) -> dict[str, Any]:
@@ -330,11 +331,11 @@ def build_execution_tool_stack(
             "environment": env.model_dump(mode="json"),
             "isolation": supervisor.isolation_status(),
             "recipe": supervisor.catalog.get(recipe).as_public(),
-            "guarantees": isolation_guarantees(limits=supervisor.limits),
+            "guarantees": isolation_guarantees(limits=supervisor.limits, capabilities=supervisor.capabilities),
         }
 
     def _isolation_status(_: dict[str, Any]) -> dict[str, Any]:
-        return {"ok": True, **isolation_guarantees(limits=supervisor.limits)}
+        return {"ok": True, **isolation_guarantees(limits=supervisor.limits, capabilities=supervisor.capabilities)}
 
     def _git_branch(payload: dict[str, Any]) -> dict[str, Any]:
         return git.create_task_branch(

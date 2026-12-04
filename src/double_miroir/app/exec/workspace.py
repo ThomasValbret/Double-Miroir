@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import mimetypes
 import shutil
+import stat
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -15,6 +16,8 @@ from double_miroir.sandboxd.executor import SandboxExecutor
 from double_miroir.sandboxd.isolation import (
     detect_isolation,
     generated_code_execution_status,
+    IsolationBackend,
+    IsolationCapabilities,
 )
 from double_miroir.sandboxd.limits import DEFAULT_LIMITS, ResourceLimits
 
@@ -39,9 +42,10 @@ ALLOWED_HOST_COMMANDS: dict[str, list[str]] = {
 }
 
 
-def isolation_guarantees(*, limits: ResourceLimits | None = None) -> dict[str, Any]:
+def isolation_guarantees(*, limits: ResourceLimits | None = None,
+                         capabilities: IsolationCapabilities | None = None) -> dict[str, Any]:
     """Announce real isolation guarantees (not aspirational / not false confined)."""
-    caps = detect_isolation()
+    caps = capabilities or detect_isolation()
     lim = limits or DEFAULT_LIMITS
     gen = generated_code_execution_status(caps)
     # Reinforced subprocess: do not publish "closed_by_default" / "confined_*"
@@ -49,6 +53,9 @@ def isolation_guarantees(*, limits: ResourceLimits | None = None) -> dict[str, A
     if caps.microvm_available:
         network = "closed_by_default"
         filesystem = "microvm_rootfs"
+    elif caps.backend == IsolationBackend.BUBBLEWRAP and caps.driver_ready:
+        network = "kernel_network_namespace"
+        filesystem = "linux_mount_namespace"
     else:
         network = "policy_disabled_not_netns"
         filesystem = "path_scoped_userspace"
@@ -74,9 +81,9 @@ def isolation_guarantees(*, limits: ResourceLimits | None = None) -> dict[str, A
         "notes": list(caps.notes)
         + [
             "Path traversal outside the run workspace is refused (userspace check).",
-            "Network remains disabled by policy unless the supervisor is constructed "
-            "with network_enabled=True (still not a kernel netns).",
-            "Reinforced subprocess is not a hard multi-tenant security boundary.",
+            "Bubblewrap uses a private network namespace when its probe succeeds; "
+            "reinforced subprocess only has policy-level network restrictions.",
+            "Neither subprocess nor Bubblewrap is a microVM or a hard multi-tenant resource boundary.",
             (
                 "Generated-code status: "
                 + str(gen.get("status"))
@@ -101,6 +108,7 @@ class RunWorkspace:
         limits: ResourceLimits | None = None,
         max_file_bytes: int = 2 * 1024 * 1024,
         max_executions: int = 8,
+        capabilities: IsolationCapabilities | None = None,
     ) -> None:
         self.profile_id = profile_id
         self.run_id = run_id or uuid4()
@@ -112,7 +120,7 @@ class RunWorkspace:
         self.exec_count = 0
         self.root = Path(root) / str(profile_id) / str(self.run_id)
         self.root.mkdir(parents=True, exist_ok=True)
-        self._executor = SandboxExecutor(limits=self.limits)
+        self._executor = SandboxExecutor(limits=self.limits, capabilities=capabilities)
         self._cancel_requested = False
 
     def cancel_active(self) -> bool:
@@ -129,7 +137,17 @@ class RunWorkspace:
         parts = Path(raw).parts
         if any(p in {"..", ""} for p in parts):
             raise WorkspaceExecError("path traversal refused")
-        candidate = (self.root / Path(*parts)).resolve()
+        raw_path = self.root / Path(*parts)
+        for part in (raw_path, *raw_path.parents):
+            if part == self.root:
+                break
+            if part.is_symlink():
+                raise WorkspaceExecError("symlink refused")
+        if raw_path.exists() and not raw_path.is_dir():
+            info = raw_path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise WorkspaceExecError("non-regular or linked file refused")
+        candidate = raw_path.resolve()
         root_resolved = self.root.resolve()
         try:
             candidate.relative_to(root_resolved)
@@ -155,9 +173,10 @@ class RunWorkspace:
         if not path.is_file():
             raise WorkspaceExecError(f"missing file: {rel}")
         cap = max_bytes or self.max_file_bytes
-        data = path.read_bytes()
-        truncated = len(data) > cap
-        chunk = data[:cap]
+        cap = min(max(1, cap), self.max_file_bytes)
+        with path.open("rb") as stream:
+            chunk = stream.read(cap)
+        truncated = path.stat().st_size > len(chunk)
         meta = self._file_meta(rel, path)
         try:
             text = chunk.decode("utf-8")
@@ -187,6 +206,8 @@ class RunWorkspace:
             updated = text.replace(find, replace, count)
         else:
             updated = text.replace(find, replace)
+        if len(updated.encode("utf-8")) > self.max_file_bytes:
+            raise WorkspaceExecError("modified file exceeds max_file_bytes")
         path.write_text(updated, encoding="utf-8")
         meta = self._file_meta(rel, path)
         meta["ok"] = True
@@ -198,7 +219,9 @@ class RunWorkspace:
         if not self.root.exists():
             return out
         for path in sorted(self.root.rglob("*")):
-            if not path.is_file():
+            if path.is_symlink() or not path.is_file():
+                continue
+            if path.stat().st_nlink != 1 or path.stat().st_size > self.max_file_bytes:
                 continue
             rel = str(path.relative_to(self.root)).replace("\\", "/")
             # Hide sandbox runner entry files from the user-facing listing.
@@ -225,7 +248,7 @@ class RunWorkspace:
         limits = self.limits.model_copy(update={"network_enabled": bool(network_enabled)})
         if network_enabled and not self.limits.network_enabled:
             raise WorkspaceExecError("network remains disabled by sandbox policy")
-        self._executor = SandboxExecutor(limits=limits)
+        self._executor = SandboxExecutor(limits=limits, capabilities=self._executor.capabilities)
         def _cancel() -> bool:
             if self._cancel_requested:
                 return True
@@ -248,7 +271,7 @@ class RunWorkspace:
         result["workspace"] = str(self.root)
         result["run_id"] = str(self.run_id)
         result["exec_count"] = self.exec_count
-        result["guarantees"] = isolation_guarantees(limits=limits)
+        result["guarantees"] = isolation_guarantees(limits=limits, capabilities=self._executor.capabilities)
         return result
 
     def run_host_command(
@@ -286,7 +309,7 @@ class RunWorkspace:
         limits = self.limits.model_copy(update={"network_enabled": bool(network_enabled)})
         if network_enabled and not self.limits.network_enabled:
             raise WorkspaceExecError("network remains disabled by sandbox policy")
-        self._executor = SandboxExecutor(limits=limits)
+        self._executor = SandboxExecutor(limits=limits, capabilities=self._executor.capabilities)
 
         def _cancel() -> bool:
             if self._cancel_requested:
@@ -310,7 +333,7 @@ class RunWorkspace:
         result["workspace"] = str(self.root)
         result["run_id"] = str(self.run_id)
         result["exec_count"] = self.exec_count
-        result["guarantees"] = isolation_guarantees(limits=limits)
+        result["guarantees"] = isolation_guarantees(limits=limits, capabilities=self._executor.capabilities)
         return result
 
     def make_archive(self, rel_out: str = "out.zip", *, include: list[str] | None = None) -> dict[str, Any]:
