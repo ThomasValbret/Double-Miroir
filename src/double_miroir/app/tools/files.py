@@ -1,4 +1,4 @@
-"""File format detection and basic parsing (OCR advanced = stub)."""
+"""File format detection and basic parsing (OCR via AttachmentPipeline when available)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,18 @@ from uuid import UUID
 from double_miroir.app.tools.evidence import EvidenceRegister
 from double_miroir.domain.entities import Source, SourceKind, SourceSpan
 from double_miroir.domain.permissions import assert_untrusted_payload
+
+
+def _ocr_engine_available() -> bool:
+    """True only when Pillow + pytesseract + tesseract binary resolve."""
+    try:
+        from PIL import Image  # type: ignore  # noqa: F401
+        import pytesseract  # type: ignore
+
+        _ = pytesseract.get_tesseract_version()
+        return True
+    except Exception:
+        return False
 
 
 class FileFormat(StrEnum):
@@ -84,7 +96,7 @@ def detect_format(filename: str, *, content: bytes | None = None) -> dict[str, A
         "format": fmt.value,
         "mime": mime or "application/octet-stream",
         "magic_hint": magic_hint,
-        "ocr_available": False,  # advanced OCR intentionally stubbed
+        "ocr_available": _ocr_engine_available(),
     }
 
 
@@ -125,24 +137,14 @@ def parse_content(fmt: FileFormat, content: bytes, *, max_chars: int = 8_000) ->
                 "ocr": None,
             }
     if fmt is FileFormat.PDF:
-        # Structural PDF / OCR workers arrive in a later phase.
-        return {
-            "ok": True,
-            "format": fmt.value,
-            "text": "",
-            "truncated": False,
-            "structure": {"kind": "pdf", "pages": None, "stub": True},
-            "ocr": {"status": "stub", "message": "Advanced OCR not implemented"},
-        }
+        # Prefer AttachmentPipeline for exact pypdf / zone status.
+        from double_miroir.app.attachments.pipeline import AttachmentPipeline
+
+        return AttachmentPipeline(max_chars=max_chars).process("doc.pdf", content).to_dict()
     if fmt is FileFormat.IMAGE:
-        return {
-            "ok": True,
-            "format": fmt.value,
-            "text": "",
-            "truncated": False,
-            "structure": {"kind": "image", "stub": True},
-            "ocr": {"status": "stub", "message": "Image OCR not implemented"},
-        }
+        from double_miroir.app.attachments.pipeline import AttachmentPipeline
+
+        return AttachmentPipeline(max_chars=max_chars).process("img.png", content).to_dict()
     if fmt is FileFormat.ARCHIVE:
         return {
             "ok": True,

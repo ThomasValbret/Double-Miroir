@@ -2338,7 +2338,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         return JSONResponse(rec.to_dict())
 
     async def v1_audio_speech(request: Request) -> Response:
-        """TTS when supported — stub harness (not realtime voice)."""
+        """TTS when playable; otherwise honest preview/unavailable (not realtime)."""
         try:
             actor = _require_actor(request, svc)
             body = await request.json()
@@ -2353,10 +2353,16 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             )
             out["capability"] = "multimodal.tts"
             out["realtime"] = False
+            playable = bool(out.get("playable"))
+            out["playable"] = playable
+            # Never advertise stub marker bytes as a downloadable WAV.
+            if not playable and out.get("stub"):
+                out.setdefault("status", "preview")
         except DomainError as exc:
             status = 401 if isinstance(exc, IsolationError) else 400
             return _json_error(exc, status)
-        return JSONResponse(out, status_code=201)
+        code = 201 if out.get("ok") or out.get("playable") or out.get("stub") else 503
+        return JSONResponse(out, status_code=code)
 
     routes = [
         Route("/health", health),

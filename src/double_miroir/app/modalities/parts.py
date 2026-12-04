@@ -165,22 +165,78 @@ def plan_modalities(
         digests.append(digest[:16])
 
         if part.type == "image":
+            from double_miroir.app.modalities.evidence import format_ocr_evidence
+
             if vision_capable:
                 vision_mode = "native"
                 part.mime_type = mime or "image/png"
                 part.data_b64 = base64.b64encode(blob).decode("ascii")
                 notes.append(f"vision_native:{digest[:12]}")
+                # Keep OCR parse as secondary evidence (segments / zones) without
+                # replacing the pixel path — model still sees native image parts.
+                ocr_meta = (record.parse_result or {}).get("ocr") or {}
+                ocr_text = str((record.parse_result or {}).get("text") or "")
+                if ocr_text.strip() or ocr_meta:
+                    segs = []
+                    if hasattr(attachments, "list_segments"):
+                        try:
+                            segs = [
+                                s.to_dict() if hasattr(s, "to_dict") else dict(s)
+                                for s in attachments.list_segments(
+                                    part.attachment_id, actor=actor
+                                )
+                            ]
+                        except Exception:
+                            segs = list(
+                                (record.parse_result or {}).get("segments") or []
+                            )
+                    text_chunks.append(
+                        format_ocr_evidence(
+                            filename=record.filename,
+                            digest12=digest[:12],
+                            text=ocr_text,
+                            ocr=ocr_meta,
+                            structure=(record.parse_result or {}).get("structure"),
+                            segments=segs,
+                        )
+                    )
             else:
                 vision_mode = "ocr" if vision_mode != "native" else vision_mode
                 ocr_text = str((record.parse_result or {}).get("text") or "")
-                label = f"[IMAGE OCR {record.filename} digest={digest[:12]}]"
-                text_chunks.append(f"{label}\n{ocr_text}".strip())
-                notes.append(f"vision_ocr_fallback:{digest[:12]}")
+                ocr_meta = (record.parse_result or {}).get("ocr") or {}
+                segs = list((record.parse_result or {}).get("segments") or [])
+                if hasattr(attachments, "list_segments"):
+                    try:
+                        segs = [
+                            s.to_dict() if hasattr(s, "to_dict") else dict(s)
+                            for s in attachments.list_segments(
+                                part.attachment_id, actor=actor
+                            )
+                        ]
+                    except Exception:
+                        pass
+                text_chunks.append(
+                    format_ocr_evidence(
+                        filename=record.filename,
+                        digest12=digest[:12],
+                        text=ocr_text,
+                        ocr=ocr_meta,
+                        structure=(record.parse_result or {}).get("structure"),
+                        segments=segs,
+                    )
+                )
+                notes.append(
+                    f"vision_ocr_fallback:{digest[:12]}:"
+                    f"{ocr_meta.get('status') or 'unknown'}"
+                )
             refined.append(part)
         elif part.type == "audio":
+            from double_miroir.app.modalities.evidence import format_audio_evidence
+
             transcript = part.transcript
             asr_meta = (record.parse_result or {}).get("asr") or {}
             origin = str(asr_meta.get("origin") or "")
+            asr_segments = list(asr_meta.get("segments") or [])
             if getattr(record, "transcript_edited", False):
                 audio_mode = "manual"
                 origin = "manual"
@@ -189,7 +245,7 @@ def plan_modalities(
                     (record.parse_result or {}).get("transcript")
                     or ""
                 )
-            if not str(transcript).strip():
+            if not str(transcript).strip() and audio_mode != "manual":
                 from double_miroir.app.multimodal.transcription import resolve_asr
 
                 _, blob_audio = attachments.download(part.attachment_id, actor=actor)
@@ -203,6 +259,7 @@ def plan_modalities(
                 status = str(asr.get("status") or "preview")
                 origin = str(asr.get("origin") or status)
                 transcript = str(asr.get("text") or "")
+                asr_segments = list(asr.get("segments") or [])
                 if status in {"preview", "unavailable"}:
                     audio_mode = status
                     # Do not present preview/stub as a qualified transcript result.
@@ -226,6 +283,7 @@ def plan_modalities(
                             "origin": origin,
                             "stub": bool(asr.get("stub")),
                             "preview": bool(asr.get("preview")),
+                            "segments": asr_segments,
                         },
                     )
             else:
@@ -238,21 +296,16 @@ def plan_modalities(
                         audio_mode = "transcribed"
                 notes.append(f"audio_{audio_mode}:{digest[:12]}")
             part.transcript = str(transcript) if transcript is not None else ""
-            label = {
-                "preview": "AUDIO PREVIEW",
-                "unavailable": "AUDIO ASR UNAVAILABLE",
-                "manual": "AUDIO TRANSCRIPT (manual)",
-                "transcribed": "AUDIO TRANSCRIPT",
-            }.get(audio_mode, "AUDIO")
-            if part.transcript.strip():
-                text_chunks.append(
-                    f"[{label} {record.filename} digest={digest[:12]} origin={origin or audio_mode} — untrusted]\n"
-                    f"{part.transcript}"
+            text_chunks.append(
+                format_audio_evidence(
+                    filename=record.filename,
+                    digest12=digest[:12],
+                    transcript=part.transcript,
+                    audio_mode=audio_mode,
+                    origin=origin or audio_mode,
+                    segments=asr_segments,
                 )
-            elif audio_mode == "unavailable":
-                text_chunks.append(
-                    f"[{label} {record.filename} digest={digest[:12]} — no transcript]"
-                )
+            )
             refined.append(part)
         else:
             refined.append(part)

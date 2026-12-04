@@ -28,8 +28,8 @@ def _asr_capability() -> dict[str, Any]:
     status = str(info.get("status") or "preview")
     # Map engine statuses onto the product capability vocabulary.
     # asr_status may already return harness/qualified/preview/unavailable/live.
-    if status in {"live", "harness", "qualified"}:
-        mapped: CapabilityStatus = "harness" if status != "qualified" else "qualified"
+    if status in {"harness", "qualified", "live"}:
+        mapped: CapabilityStatus = "harness" if status in {"harness", "live"} else "qualified"
     elif status == "unavailable":
         mapped = "unavailable"
     else:
@@ -41,6 +41,65 @@ def _asr_capability() -> dict[str, Any]:
         "provider": info.get("provider"),
         "model": info.get("model"),
         "engine_status": status,
+    }
+
+
+def _tts_capability() -> dict[str, Any]:
+    from double_miroir.app.multimodal.tts import tts_status
+
+    info = tts_status()
+    status = str(info.get("status") or "preview")
+    playable = bool(info.get("playable"))
+    if status in {"harness", "qualified", "live"} and playable:
+        mapped: CapabilityStatus = "harness" if status in {"harness", "live"} else "qualified"
+    elif status == "unavailable":
+        mapped = "unavailable"
+    else:
+        mapped = "preview"
+    return {
+        "status": mapped,
+        "detail": str(info.get("detail") or ""),
+        "demo_stub": bool(info.get("demo_stub")),
+        "provider": info.get("provider"),
+        "model": info.get("model"),
+        "playable": playable,
+        "engine_status": status,
+    }
+
+
+def _ocr_capability() -> dict[str, Any]:
+    """Exact OCR engine status (Pillow/tesseract), independent of native vision."""
+    engine = "unavailable"
+    status = "unavailable"
+    try:
+        from PIL import Image  # type: ignore  # noqa: F401
+
+        try:
+            import pytesseract  # type: ignore
+
+            _ = pytesseract.get_tesseract_version()
+            engine = "pytesseract"
+            status = "harness"
+        except Exception:
+            engine = "pillow-no-tesseract"
+            status = "unavailable"
+    except Exception:
+        engine = "unavailable"
+        status = "unavailable"
+    detail = (
+        "OCR image via pytesseract branché."
+        if status == "harness"
+        else (
+            "Pillow présent mais binaire tesseract / pytesseract absent — OCR image unavailable."
+            if engine == "pillow-no-tesseract"
+            else "Pas de moteur OCR local (pillow/pytesseract) — statut unavailable (vision native inchangée)."
+        )
+    )
+    return {
+        "status": status if status != "harness" else "harness",
+        "engine": engine,
+        "detail": detail,
+        "demo_stub": False,
     }
 
 
@@ -85,6 +144,8 @@ def capability_catalog() -> list[dict[str, Any]]:
     offline = os.environ.get("DM_RESEARCH_OFFLINE", "0") == "1"
     stub_fallback = os.environ.get("DM_RESEARCH_STUB_FALLBACK", "0") == "1"
     asr_cap = _asr_capability()
+    tts_cap = _tts_capability()
+    ocr_cap = _ocr_capability()
 
     return [
         {
@@ -279,11 +340,14 @@ def capability_catalog() -> list[dict[str, Any]]:
                 "Parts image typées (SPA + /v1/turns) → vision native si pack.vision ; "
                 "sinon OCR/texte. Mock-alpha pixels ; Anthropic convertit image_url→image ; "
                 + (
-                    "clés OpenAI/Gemini présentes — vision live qualifiable."
+                    "clés OpenAI/Gemini présentes — vision live qualifiable. "
                     if (openai or gemini)
-                    else "providers live à qualifier avec clé."
+                    else "providers live à qualifier avec clé. "
                 )
+                + f"OCR local: {ocr_cap['engine']} ({ocr_cap['status']})."
             ),
+            "ocr": ocr_cap,
+            "vision_native": bool(openai or gemini),
         },
         {
             "id": "multimodal.audio",
@@ -296,24 +360,23 @@ def capability_catalog() -> list[dict[str, Any]]:
         {
             "id": "multimodal.tts",
             "label": "Synthèse vocale",
-            "status": "preview",
-            "detail": (
-                "TTS via /v1/audio/speech en prévisualisation/stub — "
-                "pas de voix temps réel (lot séparé). Statut explicite, pas « live »."
-            ),
-            "demo_stub": True,
+            "status": tts_cap["status"],
+            "detail": tts_cap["detail"],
+            "demo_stub": bool(tts_cap.get("demo_stub")),
+            "playable": bool(tts_cap.get("playable")),
+            "tts": tts_cap,
         },
         {
             "id": "multimodal.realtime_voice",
             "label": "Voix temps réel",
             "status": "unavailable",
-            "detail": "Hors scope Lot 5 — lot séparé.",
+            "detail": "Hors scope médias étape 12 — lot séparé.",
         },
         {
             "id": "multimodal.image_gen",
             "label": "Génération d’images",
             "status": "unavailable",
-            "detail": "Hors scope Lot 5 — stubs historiques non présentés comme branchés.",
+            "detail": "Hors scope médias étape 12 — stubs historiques non présentés comme branchés.",
             "demo_stub": True,
         },
         {
