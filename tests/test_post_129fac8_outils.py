@@ -110,7 +110,7 @@ def test_announce_research_deep_without_autorun():
 def test_wire_names_search_cited_and_research_deep_reversible():
     for name in ("search.cited", "research.deep"):
         assert name in CHAT_SUPPORTED_TOOLS
-        assert assert_wire_roundtrip(name) == name
+        assert assert_wire_roundtrip(name) == name.replace(".", "-")
         assert from_wire_name(to_wire_name(name)) == name
 
 
@@ -128,7 +128,7 @@ def test_illegal_wire_name_dropped_from_pack_and_sentinel():
         ],
     )
     names = [t["function"]["name"] for t in prepared]
-    assert names == ["search.cited"]
+    assert names == ["search-cited"]
 
 
 def test_strict_simulated_endpoint_rejects_query_only_deep():

@@ -31,7 +31,7 @@ def outcome_from_finish(
     if not reason:
         # No terminal marker from the provider → coupure, not success.
         return CompletionOutcome.CANCEL
-    if reason in {"length", "max_tokens"}:
+    if reason in {"length", "max_tokens", "tool_limit", "tool_calls"}:
         return CompletionOutcome.LIMIT
     if reason in {
         "refusal",
@@ -46,7 +46,7 @@ def outcome_from_finish(
         return CompletionOutcome.CANCEL
     if reason in {"error", "failed", "failure"}:
         return CompletionOutcome.ERROR
-    if reason in {"stop", "tool_calls"}:
+    if reason == "stop":
         return CompletionOutcome.COMPLETE
     # Unknown vendor token: treat as error rather than silent success.
     return CompletionOutcome.ERROR

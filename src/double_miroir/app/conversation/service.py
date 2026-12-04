@@ -26,6 +26,7 @@ from double_miroir.app.tools.wire import (
     from_wire_name,
     inject_host_identity,
     is_legal_wire_name,
+    to_wire_name,
     normalize_tool_arguments,
     sourced_preload_message,
 )
@@ -1539,6 +1540,18 @@ class ConversationService:
             return self.gateway.resolve(base.pack.provider, model=model)
         return base
 
+    def _aux_for_run(self, run_id: UUID, preferred: str | None = None) -> Any:
+        """Use the admitted transport by default; never pick an unrelated live key."""
+        bound = self._provider_for_run(run_id)
+        if preferred:
+            # An explicitly configured auxiliary is an operator decision.
+            if not self.gateway.is_available(preferred):
+                raise DomainError(f"Configured auxiliary {preferred} is unavailable")
+            return self.gateway.get(preferred)
+        if bound.pack.provider.startswith("mock-"):
+            return self.gateway.resolve_aux()
+        return bound
+
     def _portable_history(
         self, history: list[Message], *, new_provider: str
     ) -> list[Message]:
@@ -1745,8 +1758,8 @@ class ConversationService:
         aux = None
         aux_name = None
         if enable_aux:
-            aux = self.gateway.resolve_aux(
-                locked.get("aux_provider") or self.inference.aux_provider
+            aux = self._aux_for_run(
+                run_id, locked.get("aux_provider") or self.inference.aux_provider
             )
             aux_name = aux.pack.provider
         intent, rewritten = run_intake(
@@ -1881,8 +1894,8 @@ class ConversationService:
                     conversation_id=run.conversation_id, old_messages=old
                 ) or self._compaction_by_conv.get(run.conversation_id, "")
             if not after_commit and not summary:
-                aux = self.gateway.resolve_aux(
-                    locked.get("aux_provider") or self.inference.aux_provider
+                aux = self._aux_for_run(
+                    run_id, locked.get("aux_provider") or self.inference.aux_provider
                 )
                 compact_meta: dict[str, Any] = {}
                 summary = compact_history(
@@ -2412,7 +2425,9 @@ class ConversationService:
             )
         return prepare_tools_for_pack(pack, tool_defs) or None
 
-    def _rebudget_after_body_change(self, run_id: UUID, *, call_index: int):
+    def _rebudget_after_body_change(
+        self, run_id: UUID, *, call_index: int, include_tools: bool = True
+    ):
         """Recompute budget + per-call manifest from the real dialect body."""
         working = self.orchestrator.working_memory(run_id)
         messages = list(working.get("provider_messages") or [])
@@ -2446,7 +2461,8 @@ class ConversationService:
             or "unknown"
         )
         tools_for_measure = self._tools_payload_for_working(working, pack=pack_obj)
-        # After tools: still announce tools for next round when allow_tools.
+        if not include_tools:
+            tools_for_measure = None
         prepared = prepare_request_body(
             dialect=dialect,
             provider=provider_name,
@@ -2516,7 +2532,7 @@ class ConversationService:
             "call_index": call_index,
             "body_chars": body_chars,
             "body_tokens_est": input_est,
-            "after_tools": True,
+            "after_tools": bool(call_index or working.get("tool_preloads_sourced")),
             "prepared_body": prepared.as_public_dict(),
             "measure_quality": prepared.measure_quality,
         }
@@ -2814,7 +2830,7 @@ class ConversationService:
         for obs in observations:
             messages.append(sourced_preload_message(obs))
         working["provider_messages"] = messages
-        working["tool_preloads_sourced"] = True
+        working["tool_preloads_sourced"] = bool(observations)
 
     def _synthesize_stream(
         self, run_id: UUID, package: PromptPackage, provider: Any
@@ -2858,7 +2874,7 @@ class ConversationService:
                 turns.append(DebateTurn(provider=name, text="".join(text_parts)))
             if turns:
                 moderated = moderate_debate(
-                    self.gateway.resolve_aux(self.inference.aux_provider),
+                    self._aux_for_run(run_id, self.inference.aux_provider),
                     turns=turns,
                     call_port=self.call_port,
                     run_id=run_id,
@@ -2923,14 +2939,41 @@ class ConversationService:
         usage: dict[str, Any] = {}
         # Explicit 2-tour tool policy: at most two dependent call-id cycles,
         # then a final synthesis without tools.
-        max_tool_rounds = min(2, max(1, int(self.inference.max_tool_iterations)))
-        working["tool_policy_max_rounds"] = 2
+        max_tool_rounds = max(1, min(32, int(self.inference.max_tool_iterations)))
+        max_tool_calls = max_tool_rounds
+        executed_tool_calls = 0
+        working["tool_policy_max_rounds"] = max_tool_rounds
+        working["tool_policy_max_calls"] = max_tool_calls
         working["tool_policy_rounds_allowed"] = max_tool_rounds
         allow_tools = bool(tools_payload)
         for tool_round in range(max_tool_rounds + 1):
             pending_tools: list[ToolCallDelta] = []
             round_done = False
-            stream_tools = tools_payload if allow_tools and tool_round < max_tool_rounds else None
+            got_terminal_chunk = False
+            stream_tools = (
+                tools_payload
+                if allow_tools and tool_round < max_tool_rounds and executed_tool_calls < max_tool_calls
+                else None
+            )
+            # Preloads and continuation observations are part of the actual request.
+            # Always measure them before the provider call, with the exact tool set.
+            if tool_round > 0 or working.get("tool_preloads_sourced"):
+                rebudget = self._rebudget_after_body_change(
+                    run_id, call_index=tool_round, include_tools=bool(stream_tools)
+                )
+                if rebudget is not None and not rebudget.fits:
+                    finish_reason = "context_overflow"
+                    got_terminal_chunk = True
+                    working["refuse_reason"] = "input_exceeds_window_before_provider"
+                    self.orchestrator.journal.append(
+                        run_id, "run.refused", state=RunState.SYNTHESIZE,
+                        payload={"reason": working["refuse_reason"], "call_index": tool_round,
+                                 "provider_called": False, "generation": rebudget.as_dict()},
+                    )
+                    break
+                main_max_tokens = int(
+                    (working.get("locked_inference") or {}).get("main_max_tokens", main_max_tokens)
+                )
             for chunk, call_rec in self.call_port.stream(
                 provider,
                 messages,
@@ -3011,24 +3054,33 @@ class ConversationService:
 
             if not round_done:
                 break
-            if not (
-                pending_tools
-                and finish_reason == "tool_calls"
-                and tool_round < max_tool_rounds
-            ):
+            if finish_reason != "tool_calls":
                 break
+            if not pending_tools:
+                finish_reason = "error"
+                break
+            if not stream_tools or len(pending_tools) > max_tool_calls - executed_tool_calls:
+                # A batch is atomic at the protocol boundary: never silently drop
+                # calls and send an assistant turn with missing results.
+                finish_reason = "tool_limit"
+                working["tool_stop_reason"] = "tool_budget_exhausted"
+                break
+            executed_tool_calls += len(pending_tools)
+            working["tool_calls_executed"] = executed_tool_calls
 
             observations: list[dict[str, Any]] = []
             attestations = list(working.get("tool_attestations") or [])
             seen_call_ids: set[str] = set()
-            for tc in pending_tools[: self.inference.max_tool_iterations]:
+            for tc in pending_tools:
                 call_id = (tc.id or "").strip()
                 try:
                     canonical = from_wire_name(tc.name)
                 except ValueError:
-                    canonical = ""
+                    # Compatibility for older in-process adapters returning canonical IDs.
+                    # Only exact registered, announced IDs can take this path.
+                    canonical = tc.name if tc.name in allowed else ""
                 # Illegal wire name / missing id / duplicate id → refuse, do not invent.
-                if not canonical or not is_legal_wire_name(tc.name) or canonical not in allowed:
+                if not canonical or canonical not in allowed:
                     obs = {
                         "tool": tc.name,
                         "call_id": call_id or "",
@@ -3211,31 +3263,6 @@ class ConversationService:
                     "tools": [o["tool"] for o in observations],
                 }
             )
-            # Per-call rebudget + manifest on the real body after tools.
-            rebudget = self._rebudget_after_body_change(
-                run_id, call_index=tool_round + 1
-            )
-            if rebudget is not None and not rebudget.fits:
-                working["finish_reason"] = "context_overflow"
-                working["completion_outcome"] = CompletionOutcome.REFUSE.value
-                working["refuse_reason"] = "input_exceeds_window_after_tools"
-                self.orchestrator.journal.append(
-                    run_id,
-                    "run.refused",
-                    state=RunState.SYNTHESIZE,
-                    payload={
-                        "reason": "input_exceeds_window_after_tools",
-                        "call_index": tool_round + 1,
-                        "provider_called": False,
-                        "generation": rebudget.as_dict(),
-                    },
-                )
-                break
-            main_max_tokens = int(
-                (working.get("locked_inference") or {}).get(
-                    "main_max_tokens", main_max_tokens
-                )
-            )
 
         self._stream_buffers[run_id] = "".join(parts)
         run = self.orchestrator.get(run_id)
@@ -3329,7 +3356,7 @@ class ConversationService:
         working = self.orchestrator.working_memory(run_id)
         text = self._stream_buffers.get(run_id, "")
         exchange = f"USER: {working.get('raw_user_message') or run.goal}\nASSISTANT: {text}"
-        aux = self.gateway.resolve_aux(self.inference.aux_provider)
+        aux = self._aux_for_run(run_id, self.inference.aux_provider)
         result = dict(self._postprocess.get(run_id) or {})
 
         want_suggestions = bool(

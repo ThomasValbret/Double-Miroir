@@ -178,8 +178,8 @@ def build_execution_tool_stack(
 
     def _code_exec(payload: dict[str, Any]) -> dict[str, Any]:
         gen = generated_code_execution_status(supervisor.capabilities)
-        explicit_demo = bool(payload.get("demo") or payload.get("demo_limited"))
-        if gen["status"] != "available" and not (demo_ok or explicit_demo):
+        # Isolation opt-in belongs to the host, never to an untrusted tool payload.
+        if gen["status"] != "available" and not demo_ok:
             return {
                 "ok": False,
                 "status": "unavailable",
