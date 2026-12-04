@@ -14,6 +14,8 @@ class ResourceLimits(BaseModel):
     max_output_bytes: int = Field(default=64 * 1024, ge=1024)
     max_processes: int = Field(default=32, ge=1)
     max_file_bytes: int = Field(default=2 * 1024 * 1024, ge=1024)
+    max_workspace_bytes: int = Field(default=32 * 1024 * 1024, ge=1024)
+    max_workspace_entries: int = Field(default=512, ge=1)
     network_enabled: bool = False
 
 

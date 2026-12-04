@@ -95,6 +95,8 @@ def observation_for_model(observation: dict[str, Any]) -> dict[str, Any]:
     Preserve stdout/stderr, status, files, download IDs and publish errors.
     Non-execution observations retain their original contract.
     """
+    if observation.get("observation_compacted"):
+        return observation
     if observation.get("tool") not in {"code.exec", "host.command"}:
         return observation
     output = observation.get("output")

@@ -143,6 +143,13 @@ class SandboxExecutor:
             if rel_path.is_absolute() or ".." in rel_path.parts:
                 raise SandboxExecutionError(f"unsafe workdir path refused: {rel}")
             path = root / rel_path
+            for part in (path, *path.parents):
+                if part == root:
+                    break
+                if part.is_symlink():
+                    raise SandboxExecutionError("linked workdir path refused")
+            if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+                raise SandboxExecutionError("non-regular workdir file refused")
             path.parent.mkdir(parents=True, exist_ok=True)
             if len(content) > self.limits.max_file_bytes:
                 raise SandboxExecutionError(
@@ -221,7 +228,8 @@ class SandboxExecutor:
         entry = f"_dm_entry_{uuid4().hex[:8]}.py"
         files[entry] = source.encode("utf-8")
         result = self._run_subprocess_command(
-            [os.environ.get("DM_SANDBOX_PYTHON", "python3"), entry, *argv],
+            ["/usr/bin/python3" if self.capabilities.backend == IsolationBackend.BUBBLEWRAP
+             else os.environ.get("DM_SANDBOX_PYTHON", "python3"), entry, *argv],
             workdir=workdir,
             workdir_files=files,
             env=env,
@@ -248,6 +256,32 @@ class SandboxExecutor:
         run_key: str | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
+        if self.capabilities.backend == IsolationBackend.BUBBLEWRAP:
+            from double_miroir.sandboxd.linux import run_isolated, LinuxSandboxError
+            if not self.capabilities.driver_ready:
+                raise SandboxExecutionError("Bubblewrap namespace probe failed; no fallback")
+            if env:
+                raise SandboxExecutionError("arbitrary guest environment refused")
+            if self.limits.network_enabled:
+                raise SandboxExecutionError("isolated backend never enables network")
+            root, owned = self._prepare_workspace(workdir, workdir_files, cleanup=cleanup)
+            key = str(run_key or uuid4())
+            def started(proc):
+                with self._active_lock:
+                    self._active[key] = proc
+            try:
+                result = run_isolated(self.capabilities.executable, root, command,
+                                      self.limits, cancel_check=cancel_check, on_start=started)
+                return {**result, "workdir": str(root), "isolation": self.capabilities.as_public(),
+                        "limits": self.limits.model_dump()}
+            except (OSError, LinuxSandboxError, subprocess.SubprocessError) as exc:
+                return {"ok": False, "error": str(exc), "stdout": "", "stderr": str(exc),
+                        "isolation": self.capabilities.as_public(), "untrusted": True}
+            finally:
+                with self._active_lock:
+                    self._active.pop(key, None)
+                if owned:
+                    shutil.rmtree(root, ignore_errors=True)
         root, owned = self._prepare_workspace(workdir, workdir_files, cleanup=cleanup)
         # Refuse to expose a Docker socket even if the host has one.
         docker_sock = Path("/var/run/docker.sock")

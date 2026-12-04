@@ -163,6 +163,26 @@ jobs:
             tests/test_phase4_sandbox_git.py \
             tests/test_realign_lot_rail.py
 
+  # Real namespace qualification, separate from legacy demo tests.
+  linux-isolation:
+    name: Linux namespace execution (no paid calls)
+    runs-on: ubuntu-22.04
+    env:
+      DM_EXEC_BACKEND: bubblewrap
+      DM_REQUIRE_BUBBLEWRAP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install trusted runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap python3 util-linux
+          pip install -e ".[dev]"
+      - name: Real isolated execution and publication
+        run: pytest -q tests/test_linux_isolation.py
+
   # --- 13.2 Coût 8 tours + qualité hors facturation ---
   cost:
     name: cost 8-tours + corpus/memory

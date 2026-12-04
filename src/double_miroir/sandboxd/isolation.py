@@ -18,12 +18,15 @@ from pydantic import BaseModel, Field
 
 class IsolationBackend(StrEnum):
     MICROVM = "microvm"
+    BUBBLEWRAP = "bubblewrap"
     REINFORCED_SUBPROCESS = "reinforced_subprocess"
 
 
 class IsolationCapabilities(BaseModel):
     backend: IsolationBackend
     microvm_available: bool = False
+    driver_ready: bool = False
+    executable: str = ""
     network_isolation: str  # "off" | "proxy_allowlist" | "host_shared" | "unproven"
     filesystem: str  # "ephemeral_tmpdir" | "microvm_rootfs" | "path_scoped_userspace"
     notes: list[str] = Field(default_factory=list)
@@ -43,6 +46,16 @@ def microvm_driver_ready() -> bool:
 
 def detect_isolation() -> IsolationCapabilities:
     """Pick the strongest realistic backend for this host."""
+    if os.environ.get("DM_EXEC_BACKEND", "").strip().lower() == "bubblewrap":
+        from double_miroir.sandboxd.linux import probe_bubblewrap
+        binary = shutil.which("bwrap") or ""
+        ready, detail = probe_bubblewrap(binary)
+        return IsolationCapabilities(
+            backend=IsolationBackend.BUBBLEWRAP, executable=binary, driver_ready=ready,
+            network_isolation="off" if ready else "unproven",
+            filesystem="linux_mount_namespace" if ready else "unavailable",
+            notes=[detail, "No automatic fallback; not a microVM or a multi-tenant hard boundary."],
+        )
     # Placeholder probe: a real deploy would look for Firecracker / Cloud
     # Hypervisor / Kata. None of those are assumed present in CI.
     microvm_bin = shutil.which("firecracker") or os.environ.get("DM_MICROVM_BIN")
@@ -90,6 +103,10 @@ def generated_code_execution_status(
     Binary detection without a driver stays ``unavailable``.
     """
     c = caps or detect_isolation()
+    if c.backend == IsolationBackend.BUBBLEWRAP:
+        return {"status": "available" if c.driver_ready else "unavailable",
+                "backend": c.backend.value, "demo_limited": False,
+                "detail": "; ".join(c.notes), "driver_ready": c.driver_ready}
     if (
         c.backend == IsolationBackend.MICROVM
         and c.microvm_available
