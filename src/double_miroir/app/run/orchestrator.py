@@ -308,7 +308,18 @@ class RunOrchestrator:
         if self.chat_store is not None and hasattr(self.chat_store,"save_run_checkpoint"):
             # Temporary turns intentionally do not acquire a resumable private transcript.
             temporary=bool((cp.working_memory.get("memory_policy") or {}).get("temporary"))
-            durable=cp.model_copy(update={"working_memory":{},"goal":""}) if temporary or not cp.working_memory else cp
+            if temporary or not cp.working_memory:
+                durable=cp.model_copy(update={"working_memory":{},"goal":""})
+            else:
+                # The durable snapshot is not a second media/object store.
+                # A staged native image is intentionally non-resumable until
+                # it can be re-admitted from a live source.
+                mem=deepcopy(cp.working_memory)
+                if mem.get("vision_parts") or mem.get("vision_mode")=="native":
+                    mem["vision_parts"]=[{"staged_native_media":True}]
+                    for key in ("provider_messages","modality_plan","provider_prepared"):
+                        mem.pop(key,None)
+                durable=cp.model_copy(update={"working_memory":mem})
             self.chat_store.save_run_checkpoint(durable)
         self.journal.append(
             run.id,

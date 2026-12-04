@@ -158,6 +158,10 @@ class ToolInvoker:
             return invocation
 
         try:
+            # Authorization/schema work may have outlived ownership. Recheck
+            # immediately before dispatch, after durable reservation.
+            if run_id is not None and guard is not None:
+                guard(run_id)
             raw = self.registry.invoke_stub(tool_name, payload)
             assert_untrusted_payload(raw if isinstance(raw, dict) else {"value": raw})
             if isinstance(raw, dict):

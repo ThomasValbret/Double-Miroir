@@ -336,6 +336,7 @@ class ConversationService:
         # Share invoker/policy so receipts cover chat + exec tools.
         self.tools.policy = stack.policy
         self.tools.invoker = stack.invoker
+        self.tools.invoker.execution_guard=self._effect_guard
         self._execution_stack = stack
         return stack
 
@@ -1178,8 +1179,14 @@ class ConversationService:
         )
         if idem_lock is not None:
             idem_lock.acquire()
+        # A local mutex cannot serialize two HTTP processes admitting the same command.
+        from contextlib import nullcontext
+        command_lock=(self.chat_store.command_lock(idempotency_key)
+                      if idempotency_key and self.chat_store is not None and
+                         hasattr(self.chat_store,"command_lock") else nullcontext())
         try:
-            return self._send_message_locked(
+            with command_lock:
+                return self._send_message_locked(
                 conversation_id=conversation_id,
                 actor=actor,
                 content=content,
@@ -1782,7 +1789,7 @@ class ConversationService:
                 return False
             # Recheck the frozen instruction versions and selected source rights.
             # Native multimedia may contain staged bytes; require a fresh turn.
-            if working.get("vision_parts") or working.get("attachment_ids"):
+            if working.get("vision_parts"):
                 return False
             try:
                 profile=self.workspace.get_profile(run.profile_id)
@@ -1790,6 +1797,13 @@ class ConversationService:
                 if run.instruction_versions.get("profile") not in {None,profile.instructions_version}:
                     return False
                 if project is not None and run.instruction_versions.get("project") not in {None,project.instructions_version}:
+                    return False
+                attachment_ids=[UUID(str(a)) for a in working.get("attachment_ids",[])]
+                for aid in attachment_ids:
+                    rec=self.attachments.get(aid,actor=run.profile_id)
+                    if rec.project_id not in {None,run.project_id} or str((rec.rights or {}).get("mode") or "read").lower() in {"deny","none","forbidden","blocked"}:
+                        return False
+                if self._attachment_command_digests(actor=run.profile_id,attachment_ids=attachment_ids)!=list(working.get("attachment_digests") or []):
                     return False
                 ids,tokens=self._resolve_source_revisions(actor=run.profile_id,project_id=run.project_id,
                     source_ids=list(working.get("source_ids") or []))

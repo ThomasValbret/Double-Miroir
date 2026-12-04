@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import hashlib
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -680,6 +681,17 @@ class PostgresChatStore:
 
     def list_events(self, run_id: UUID) -> list[RunEvent]:
         return self.pg.list_events(run_id)
+
+    @contextmanager
+    def command_lock(self,key):
+        """Serialize command admission across independent HTTP processes."""
+        conn=self.pg._psycopg.connect(self.pg.dsn,autocommit=True)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_lock(%s)",(self._lock_key("command:"+key),))
+            yield
+        finally:
+            conn.close()
 
     @staticmethod
     def _lock_key(run_id):

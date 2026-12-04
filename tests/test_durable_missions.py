@@ -137,3 +137,27 @@ def test_postgres_cancel_does_not_overwrite_newer_progress():
     assert actual.state==RunState.CONTEXTUALIZE and actual.cancel_requested
     list(a.stream_run(run.id))
     assert a.get_run(run.id).state==RunState.CANCELLED
+
+
+def test_guard_is_on_final_execution_invoker():
+    from double_miroir.app.conversation.service import ConversationService
+    svc=ConversationService()
+    assert svc.tools.invoker.execution_guard==svc._effect_guard
+    assert svc._execution_stack.invoker is svc.tools.invoker
+
+
+def test_postgres_concurrent_command_admission():
+    from helpers_ci import require_database_url
+    from double_miroir.app.compose import compose_service
+    from concurrent.futures import ThreadPoolExecutor
+    dsn=require_database_url()
+    a=compose_service(database_url=dsn)
+    owner,_=a.bootstrap_profile(email=f"idem-{uuid4()}@localhost",display_name="Idem")
+    conv=a.create_conversation(profile_id=owner.id)
+    b=compose_service(database_url=dsn)
+    args=dict(conversation_id=conv.id,actor=owner.id,content="Bonjour",
+              provider="mock-alpha",start_executor=False,idempotency_key=str(uuid4()))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results=list(pool.map(lambda svc:svc.send_message(**args),[a,b]))
+    assert results[0][0].id==results[1][0].id
+    assert len(a.list_messages(conv.id,actor=owner.id))==1
