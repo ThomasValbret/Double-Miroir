@@ -1,0 +1,9 @@
+# Lot 09 — Durable mission boundaries
+
+PostgreSQL now stores immutable run checkpoints before publishing the run pointer. Admission freezes the prompt package, source selection, provider, budget and working state. Temporary-turn snapshots contain no working payload. Same-run resume accepts only the latest committed checkpoint; it cannot roll back usage, deadline or cancellation. A fresh composition can recover admission and intake. A completed native/preload batch may continue to a final synthesis without further tools, only when retained context is not private or project-scoped; uncertain in-flight provider/effect boundaries close as partial failures. A token_done from an intermediate tool call is not a completed answer. Terminal assistant message insertion is reconciled against the journal and existing message.
+
+Execution ownership uses a dedicated PostgreSQL session advisory lock, not the former fixed 120-second expiry. A lock is held during direct and background execution; the tool invoker checks ownership before invocation. A disconnected database cannot provide a distributed fence for an already in-flight external operation.
+
+PostgreSQL receipts reserve a key atomically before an invocation. They preserve operation identity and request/response hashes, not input documents. Duplicate pending/failed operations do not report success or execute again; pending requires reconciliation. No exactly-once claim is made for external systems without an idempotency API.
+
+Limitations: explicit startup recovery is driven by stream/resume, not a scheduler; private-context re-admission across crashes, portable multi-run missions, fine-grained worker fencing, remote side-effect reconciliation, ambiguous in-flight provider billing and UI recovery remain open. No paid calls in qualification.

@@ -7,6 +7,8 @@ lifetime of one `dm serve`; durable rows survive restart when DATABASE_URL is se
 from __future__ import annotations
 
 import json
+import hashlib
+import threading
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -36,6 +38,8 @@ class PostgresChatStore:
 
     def __init__(self, pg: Postgres) -> None:
         self.pg = pg
+        self._lease_lock=threading.RLock()
+        self._lease_connections={}
 
     # --- accounts / profiles / sessions -------------------------------------
 
@@ -598,6 +602,19 @@ class PostgresChatStore:
             updated_at=r[16],
         )
 
+    def save_run_checkpoint(self, checkpoint) -> None:
+        self.pg.execute(
+            "INSERT INTO run_checkpoints(id,run_id,snapshot) VALUES(%s,%s,%s::jsonb) ON CONFLICT(id) DO NOTHING",
+            (checkpoint.id,str(checkpoint.run_id),checkpoint.model_dump_json()))
+
+    def get_run_checkpoint(self, checkpoint_id: str):
+        from double_miroir.app.run.checkpoint import Checkpoint
+        rows=self.pg.fetchall("SELECT snapshot FROM run_checkpoints WHERE id=%s",(checkpoint_id,))
+        if not rows:
+            return None
+        raw=rows[0][0]
+        return Checkpoint.model_validate(raw if isinstance(raw,dict) else json.loads(raw))
+
     def next_event_seq(self, run_id: UUID) -> int:
         """Peek next seq (tests / diagnostics). Prefer ``append_event`` for writes."""
         with self.pg._lock:
@@ -661,33 +678,52 @@ class PostgresChatStore:
     def list_events(self, run_id: UUID) -> list[RunEvent]:
         return self.pg.list_events(run_id)
 
+    @staticmethod
+    def _lock_key(run_id):
+        return int.from_bytes(hashlib.sha256(str(run_id).encode()).digest()[:8],"big",signed=True)
+
     def try_acquire_lease(self, run_id: UUID, owner: str, *, ttl_seconds: int = 120) -> bool:
-        until = _utcnow().timestamp() + ttl_seconds
-        until_dt = datetime.fromtimestamp(until, tz=timezone.utc)
-        with self.pg._lock:
-            with self.pg._conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO run_leases (run_id, owner, until_ts, updated_at)
-                    VALUES (%s, %s, %s, now())
-                    ON CONFLICT (run_id) DO UPDATE SET
-                      owner = EXCLUDED.owner,
-                      until_ts = EXCLUDED.until_ts,
-                      updated_at = now()
-                    WHERE run_leases.until_ts < now() OR run_leases.owner = EXCLUDED.owner
-                    RETURNING owner
-                    """,
-                    (str(run_id), owner, until_dt),
-                )
-                row = cur.fetchone()
-            self.pg._conn.commit()
-        return bool(row) and str(row[0]) == owner
+        """Session-owned exclusion, not an expiring timer during a long model call.
+
+        Dedicated connection; a process death releases its advisory lock. No
+        reentrant acquisition on the same connection. TTL retained for API compatibility.
+        """
+        with self._lease_lock:
+            if run_id in self._lease_connections:
+                return False
+            conn=self.pg._psycopg.connect(self.pg.dsn,autocommit=True)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_try_advisory_lock(%s)",(self._lock_key(run_id),))
+                    acquired=bool(cur.fetchone()[0])
+                if not acquired:
+                    conn.close()
+                    return False
+                self._lease_connections[run_id]=(owner,conn)
+                return True
+            except Exception:
+                conn.close()
+                raise
+
+    def assert_lease(self,run_id,owner):
+        from double_miroir.domain.errors import PolicyDeniedError
+        with self._lease_lock:
+            entry=self._lease_connections.get(run_id)
+            if not entry or entry[0]!=owner:
+                raise PolicyDeniedError("run execution ownership lost")
+            try:
+                with entry[1].cursor() as cur:
+                    cur.execute("SELECT 1")
+                    cur.fetchone()
+            except Exception as exc:
+                raise PolicyDeniedError("run execution ownership lost") from exc
 
     def release_lease(self, run_id: UUID, owner: str) -> None:
-        self.pg.execute(
-            "DELETE FROM run_leases WHERE run_id = %s AND owner = %s",
-            (str(run_id), owner),
-        )
+        with self._lease_lock:
+            entry=self._lease_connections.get(run_id)
+            if entry is not None and entry[0]==owner:
+                self._lease_connections.pop(run_id,None)
+                entry[1].close()
 
     def get_command(self, idempotency_key: str) -> dict[str, Any] | None:
         rows = self.pg.fetchall(

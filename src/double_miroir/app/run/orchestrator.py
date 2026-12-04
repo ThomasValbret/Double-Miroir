@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime, timezone
+from time import monotonic
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -11,7 +13,7 @@ from double_miroir.app.run.journal import EventJournal
 from double_miroir.app.telemetry.costs import CostTracker
 from double_miroir.domain.entities import Budget, Run
 from double_miroir.domain.errors import BudgetExceededError, DomainError
-from double_miroir.domain.states import RunState, Transition, transition
+from double_miroir.domain.states import RunState, Transition, transition, TERMINAL_STATES
 
 
 class RunOrchestrator:
@@ -29,6 +31,8 @@ class RunOrchestrator:
         self._runs: dict[UUID, Run] = {}
         self._checkpoints: dict[str, Checkpoint] = {}
         self._working: dict[UUID, dict[str, Any]] = {}
+        self._cancel_poll: dict[UUID, float] = {}
+        self._recovered: set[UUID] = set()
 
     def create_run(
         self,
@@ -65,20 +69,52 @@ class RunOrchestrator:
 
     def get(self, run_id: UUID) -> Run:
         if run_id in self._runs:
-            return self._runs[run_id]
+            run=self._runs[run_id]
+            # Poll cancellation across processes without one SQL request per token.
+            if (self.chat_store is not None and run.state not in TERMINAL_STATES
+                    and not run.cancel_requested and monotonic()-self._cancel_poll.get(run_id,0)>0.25):
+                self._cancel_poll[run_id]=monotonic()
+                fresh=self.chat_store.get_run(run_id)
+                if fresh is not None and fresh.cancel_requested:
+                    run=run.model_copy(update={"cancel_requested":True})
+                    self._runs[run_id]=run
+            return run
         if self.chat_store is not None:
             run = self.chat_store.get_run(run_id)
             if run is not None:
                 self._runs[run.id] = run
-                self._working.setdefault(run.id, {})
+                self._restore_working(run)
                 return run
         raise DomainError(f"Unknown run {run_id}")
+
+    def _restore_working(self, run: Run) -> None:
+        self._working[run.id]={}
+        self._recovered.add(run.id)
+        if run.checkpoint_id and hasattr(self.chat_store,"get_run_checkpoint"):
+            cp=self.chat_store.get_run_checkpoint(run.checkpoint_id)
+            if cp is not None and cp.run_id==run.id and cp.state==run.state:
+                self._checkpoints[cp.id]=cp
+                self._working[run.id]=deepcopy(cp.working_memory)
+
+    def refresh_for_executor(self, run_id: UUID) -> Run:
+        """Only under execution ownership; another process may have advanced."""
+        if self.chat_store is not None:
+            fresh=self.chat_store.get_run(run_id)
+            if fresh is not None:
+                old=self._runs.get(run_id)
+                if old is None or old.checkpoint_id!=fresh.checkpoint_id or old.state!=fresh.state:
+                    self._restore_working(fresh)
+                self._runs[run_id]=fresh
+                return fresh
+        return self.get(run_id)
 
     def update_run(self, run: Run) -> Run:
         """Replace stored run metadata (provider lock, message links, etc.)."""
         if run.id not in self._runs and self.chat_store is None:
             raise DomainError(f"Unknown run {run.id}")
-        run = run.model_copy(update={"updated_at": datetime.now(timezone.utc)})
+        current=self._runs.get(run.id)
+        run = run.model_copy(update={"updated_at": datetime.now(timezone.utc),
+                                    "cancel_requested":run.cancel_requested or bool(current and current.cancel_requested)})
         self._runs[run.id] = run
         self._persist_run(run)
         return run
@@ -101,7 +137,8 @@ class RunOrchestrator:
             to_state = RunState.CANCELLED
             reason = reason or "cancel_requested"
 
-        if run.budget.would_exceed() and to_state not in {
+        elapsed=(datetime.now(timezone.utc)-run.budget.started_at).total_seconds() if run.budget.started_at else 0
+        if (run.budget.would_exceed() or elapsed>=run.budget.max_duration_seconds) and to_state not in {
             RunState.BUDGET_EXCEEDED,
             RunState.CANCELLED,
             RunState.FAILED,
@@ -184,6 +221,7 @@ class RunOrchestrator:
             update={"budget": budget, "updated_at": datetime.now(timezone.utc)}
         )
         self._runs[run_id] = run
+        self._persist_run(run)
         self.journal.append(
             run_id,
             "run.cost",
@@ -202,11 +240,16 @@ class RunOrchestrator:
         """Resume from last (or named) checkpoint."""
         run = self.get(run_id)
         cp_id = checkpoint_id or run.checkpoint_id
-        if not cp_id or cp_id not in self._checkpoints:
-            raise DomainError(f"No checkpoint available for run {run_id}")
-        cp = self._checkpoints[cp_id]
-        run = apply_checkpoint(run, cp)
-        self._runs[run_id] = run
+        if run.state in TERMINAL_STATES or run.cancel_requested:
+            raise DomainError("Terminal or cancelled run cannot be reopened; create a new mission")
+        if not cp_id or cp_id!=run.checkpoint_id:
+            raise DomainError("Only the latest committed checkpoint may resume; historical checkpoints are read-only")
+        cp=self.get_checkpoint(cp_id)
+        if cp.run_id!=run_id or cp.state!=run.state:
+            raise DomainError("Checkpoint does not match current run")
+        # Never roll back actual usage, deadline or cancellation with a snapshot.
+        self._working[run_id]=deepcopy(cp.working_memory)
+        self._persist_run(run)
         self.journal.append(
             run_id,
             "run.resumed",
@@ -228,19 +271,23 @@ class RunOrchestrator:
         """Persist a portable checkpoint (public for failover / resume)."""
         run = self.get(run_id)
         if working_memory is not None:
-            self._working[run_id] = dict(working_memory)
+            self._working[run_id] = deepcopy(working_memory)
         cp = self._save_checkpoint(run)
         run = run.model_copy(
             update={"checkpoint_id": cp.id, "updated_at": datetime.now(timezone.utc)}
         )
         self._runs[run_id] = run
+        self._persist_run(run)
         return cp
 
     def get_checkpoint(self, checkpoint_id: str) -> Checkpoint:
-        try:
-            return self._checkpoints[checkpoint_id]
-        except KeyError as exc:
-            raise DomainError(f"Unknown checkpoint {checkpoint_id}") from exc
+        if checkpoint_id in self._checkpoints:
+            return self._checkpoints[checkpoint_id].model_copy(deep=True)
+        if self.chat_store is not None and hasattr(self.chat_store,"get_run_checkpoint"):
+            cp=self.chat_store.get_run_checkpoint(checkpoint_id)
+            if cp is not None:
+                return cp
+        raise DomainError(f"Unknown checkpoint {checkpoint_id}")
 
     def _save_checkpoint(self, run: Run) -> Checkpoint:
         cp = checkpoint_from_run(run, working_memory=self._working.get(run.id, {}))
@@ -249,6 +296,13 @@ class RunOrchestrator:
         if not cp.id:
             cp = cp.model_copy(update={"id": str(uuid4())})
         self._checkpoints[cp.id] = cp
+        # The immutable snapshot is committed before the run points to it.
+        # A crash can leave an orphan snapshot, never a dangling committed pointer.
+        if self.chat_store is not None and hasattr(self.chat_store,"save_run_checkpoint"):
+            # Temporary turns intentionally do not acquire a resumable private transcript.
+            temporary=bool((cp.working_memory.get("memory_policy") or {}).get("temporary"))
+            durable=cp.model_copy(update={"working_memory":{}}) if temporary else cp
+            self.chat_store.save_run_checkpoint(durable)
         self.journal.append(
             run.id,
             "run.checkpoint",

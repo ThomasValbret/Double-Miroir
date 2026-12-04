@@ -124,6 +124,7 @@ class TurnService:
         ]
         working["vision_mode"] = plan.vision_mode
         working["audio_mode"] = plan.audio_mode
+        self.svc.orchestrator.save_checkpoint(run.id)
         self.svc.ensure_executor(run.id)
         return {
             "turn_id": str(run.id),

@@ -71,7 +71,7 @@ class Postgres:
               goal = EXCLUDED.goal,
               budget = EXCLUDED.budget,
               checkpoint_id = EXCLUDED.checkpoint_id,
-              cancel_requested = EXCLUDED.cancel_requested,
+              cancel_requested = runs.cancel_requested OR EXCLUDED.cancel_requested,
               provider = EXCLUDED.provider,
               model = EXCLUDED.model,
               prompt_package_id = EXCLUDED.prompt_package_id,
