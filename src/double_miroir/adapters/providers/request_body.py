@@ -38,6 +38,9 @@ class BodyBreakdown:
     image_chars: int = 0
     tool_result_chars: int = 0
     envelope_chars: int = 0
+    schema_chars: int = 0
+    cache_chars: int = 0
+    effort_chars: int = 0
     message_count: int = 0
     tool_def_count: int = 0
     image_count: int = 0
@@ -48,9 +51,12 @@ class BodyBreakdown:
             "content_chars": self.content_chars,
             "role_chars": self.role_chars,
             "tools_chars": self.tools_chars,
+            "schema_chars": self.schema_chars or self.tools_chars,
             "image_chars": self.image_chars,
             "tool_result_chars": self.tool_result_chars,
             "envelope_chars": self.envelope_chars,
+            "cache_chars": self.cache_chars,
+            "effort_chars": self.effort_chars,
             "message_count": self.message_count,
             "tool_def_count": self.tool_def_count,
             "image_count": self.image_count,
@@ -76,6 +82,7 @@ class PreparedRequestBody:
     messages_wire: list[dict[str, Any]]
     tools_wire: list[dict[str, Any]] | None = None
     envelope: dict[str, Any] = field(default_factory=dict)
+    native_system: Any = None
     body_bytes: bytes = b""
     body_hash: str = ""
     body_chars: int = 0
@@ -97,6 +104,8 @@ class PreparedRequestBody:
             "tool_def_count": len(self.tools_wire or []),
             "message_count": len(self.messages_wire),
             "envelope_keys": sorted(self.envelope.keys()),
+            "kind": self.envelope.get("kind"),
+            "has_system": bool(self.native_system),
         }
 
 
@@ -178,6 +187,73 @@ def flatten_openai_messages(messages: Sequence[dict[str, Any]]) -> list[dict[str
     return out
 
 
+def encode_native_wire(
+    dialect: str,
+    messages: Sequence[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+    *,
+    cache_prefix: bool = False,
+) -> dict[str, Any]:
+    """Dialect-native message/tools envelope used for measure *and* send truth.
+
+    OpenAI-shaped packs keep chat messages. Anthropic / Gemini reuse the same
+    converters as the HTTP adapters so budget never diverges from the wire.
+    """
+    dialect_l = (dialect or "openai-tools").lower()
+    msgs = list(messages)
+    if dialect_l.startswith("anthropic"):
+        from double_miroir.adapters.providers.anthropic import (
+            _normalize_anthropic_tools,
+            _to_anthropic_messages,
+        )
+
+        system, anth_messages = _to_anthropic_messages(msgs, cache_prefix=cache_prefix)
+        return {
+            "kind": "anthropic",
+            "system": system,
+            "messages": anth_messages,
+            "tools": _normalize_anthropic_tools(tools),
+        }
+    if dialect_l.startswith("gemini") or dialect_l.startswith("google"):
+        from double_miroir.adapters.providers.gemini import _to_gemini_contents
+
+        system, contents = _to_gemini_contents(msgs)
+        decls: list[dict[str, Any]] = []
+        for tool in tools or []:
+            if tool.get("type") == "function":
+                fn = tool.get("function") or {}
+                decls.append(
+                    {
+                        "name": fn.get("name"),
+                        "description": fn.get("description") or "",
+                        "parameters": fn.get("parameters")
+                        or {"type": "object", "properties": {}},
+                    }
+                )
+            elif tool.get("name"):
+                decls.append(
+                    {
+                        "name": tool.get("name"),
+                        "description": tool.get("description") or "",
+                        "parameters": tool.get("parameters")
+                        or tool.get("input_schema")
+                        or {"type": "object", "properties": {}},
+                    }
+                )
+        return {
+            "kind": "gemini",
+            "system": system,
+            "messages": contents,
+            "tools": decls,
+        }
+    return {
+        "kind": "openai",
+        "system": None,
+        "messages": flatten_openai_messages(msgs),
+        "tools": list(tools) if tools else [],
+    }
+
+
 def estimate_tokens_conservative(
     *,
     body_chars: int,
@@ -211,10 +287,25 @@ def prepare_request_body(
     options: dict[str, Any] | None = None,
     stream: bool = True,
 ) -> PreparedRequestBody:
-    """Build the measurable dialect body (no API keys / secrets)."""
+    """Build the measurable dialect-native body (no API keys / secrets).
+
+    One assembly: encode → measure → hash. Adapters must send the same octets
+    (or an equivalent body whose hash matches via ``assert_send_matches_prepared``).
+    """
     dialect_l = (dialect or "openai-tools").lower()
-    messages_wire = flatten_openai_messages(list(messages))
-    tools_wire = list(tools) if tools else None
+    clean_opts: dict[str, Any] = {}
+    if options:
+        clean_opts = {
+            k: v
+            for k, v in _strip_secrets(dict(options)).items()
+            if k not in SECRET_KEYS
+        }
+    use_cache = bool(clean_opts.get("cache_prefix"))
+    native = encode_native_wire(
+        dialect_l, messages, tools, cache_prefix=use_cache
+    )
+    messages_wire = list(native["messages"] or [])
+    tools_wire = list(native["tools"] or []) or None
 
     content_chars = 0
     role_chars = 0
@@ -232,7 +323,11 @@ def prepare_request_body(
             blob = _canonical_bytes(msg["tool_calls"])
             tool_result_chars += len(blob)  # assistant tool-call envelope
             tool_result_count += len(msg["tool_calls"] or [])
-        t, imgs, n_img, tr = _content_stats(msg.get("content"))
+        # OpenAI content / Anthropic content blocks / Gemini parts.
+        payload = msg.get("content")
+        if payload is None and msg.get("parts") is not None:
+            payload = msg.get("parts")
+        t, imgs, n_img, tr = _content_stats(payload)
         content_chars += t
         image_chars += imgs
         image_count += n_img
@@ -245,36 +340,49 @@ def prepare_request_body(
             content_chars -= t  # counted under tool_result
 
     tools_chars = len(_canonical_bytes(tools_wire)) if tools_wire else 0
+    schema_chars = tools_chars
+    system_blob = native.get("system")
+    system_chars = len(_canonical_bytes(system_blob)) if system_blob else 0
+    content_chars += system_chars
 
     envelope: dict[str, Any] = {
         "model": model,
         "stream": bool(stream),
+        "kind": native.get("kind") or "openai",
     }
     if max_tokens is not None:
+        # Native field names kept beside generic max_tokens for measurement.
         envelope["max_tokens"] = int(max_tokens)
+        if (native.get("kind") or "") == "gemini":
+            envelope["maxOutputTokens"] = int(max_tokens)
     if temperature is not None:
         envelope["temperature"] = float(temperature)
     if tools_wire:
         envelope["tools"] = True  # flag only in envelope meta; full tools counted apart
         envelope["tool_choice"] = tool_choice or "auto"
-    if options:
-        # Keep non-secret options that affect the wire (effort, etc.).
-        clean_opts = {
-            k: v
-            for k, v in _strip_secrets(dict(options)).items()
-            if k not in SECRET_KEYS
-        }
-        if clean_opts.get("reasoning_effort"):
-            envelope["reasoning_effort"] = clean_opts["reasoning_effort"]
-        for key in ("thinking", "budget_tokens", "reasoning"):
-            if key in clean_opts:
-                envelope[key] = clean_opts[key]
+    if system_blob:
+        envelope["has_system"] = True
+    cache_chars = 0
+    effort_chars = 0
+    if use_cache or (isinstance(system_blob, list) and any(
+        isinstance(b, dict) and b.get("cache_control") for b in system_blob
+    )):
+        envelope["cache_prefix"] = True
+        cache_chars = system_chars
+    if clean_opts.get("reasoning_effort"):
+        envelope["reasoning_effort"] = clean_opts["reasoning_effort"]
+        effort_chars += len(_canonical_bytes(clean_opts["reasoning_effort"]))
+    for key in ("thinking", "budget_tokens", "reasoning", "thinkingConfig"):
+        if key in clean_opts:
+            envelope[key] = clean_opts[key]
+            effort_chars += len(_canonical_bytes(clean_opts[key]))
 
-    # Measurable payload = messages + tools + envelope scalars (no secrets).
+    # Measurable payload = native messages + tools + envelope scalars (no secrets).
     measurable = {
         "dialect": dialect_l,
         "provider": provider,
         "envelope": envelope,
+        "system": system_blob,
         "messages": messages_wire,
         "tools": tools_wire or [],
     }
@@ -285,9 +393,12 @@ def prepare_request_body(
         content_chars=max(0, content_chars),
         role_chars=role_chars,
         tools_chars=tools_chars,
+        schema_chars=schema_chars,
         image_chars=image_chars,
         tool_result_chars=tool_result_chars,
         envelope_chars=envelope_chars,
+        cache_chars=cache_chars,
+        effort_chars=effort_chars,
         message_count=len(messages_wire),
         tool_def_count=len(tools_wire or []),
         image_count=image_count,
@@ -306,6 +417,7 @@ def prepare_request_body(
         messages_wire=messages_wire,
         tools_wire=tools_wire,
         envelope=envelope,
+        native_system=system_blob,
         body_bytes=body_bytes,
         body_hash=body_hash,
         body_chars=body_chars,

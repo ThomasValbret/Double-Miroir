@@ -30,6 +30,8 @@ jobs:
           fi
       - name: Pytest (no DB — PG tests skip, not fail)
         run: pytest -q
+      - name: Sentinelles acquis 129fac8
+        run: pytest -q tests/test_post_129fac8_sentinels.py
       - name: Demo CLI
         run: |
           dm demo-run

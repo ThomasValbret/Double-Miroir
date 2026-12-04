@@ -313,9 +313,9 @@ def test_evidence_and_inferred_memory_are_data_not_system():
         ],
         current_user_text="ping",
     )
-    data_msgs = [m for m in messages if m.get("layer") == "data"]
-    assert data_msgs
-    assert all(m.get("role") != "system" for m in data_msgs)
+    evidence_msgs = [m for m in messages if m.get("layer") == "evidence"]
+    assert evidence_msgs
+    assert all(m.get("role") != "system" for m in evidence_msgs)
     systems = [m for m in messages if m.get("role") == "system"]
     blob = "\n".join(str(m.get("content") or "") for m in systems)
     assert "thème jaune" not in blob

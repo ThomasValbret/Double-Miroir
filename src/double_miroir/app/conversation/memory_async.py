@@ -465,7 +465,12 @@ def build_proposal(
     reason = ""
     accepted = True
 
-    if user_message:
+    # Attributable extraction requires a real message id (not a blank placeholder).
+    if not mid or mid in {"0", "null", "none", "undefined"}:
+        accepted = False
+        reason = "missing_message_id"
+
+    if user_message and accepted:
         if not citation:
             accepted = False
             reason = "missing_citation"
@@ -519,6 +524,13 @@ def build_proposal(
     if ambiguous and not reason:
         reason = "ambiguous"
         accepted = False
+
+    # Accepted proposals must carry concrete offsets for the full citation.
+    if accepted and citation and (start is None or end is None):
+        start, end = _locate_offsets(citation, user_message)
+    if accepted and citation and (start is None or end is None):
+        accepted = False
+        reason = "missing_offsets"
 
     return MemoryProposal(
         message_id=mid,

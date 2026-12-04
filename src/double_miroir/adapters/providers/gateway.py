@@ -112,12 +112,34 @@ class ProviderGateway:
         self._run_lock.pop(run_id, None)
 
     def resolve_aux(self, preferred: str | None = None) -> Provider:
-        """Pick a small/aux provider for intake helpers (same gateway path)."""
+        """Pick an aux provider for extract / intake helpers (same gateway path).
+
+        Prefer a real registered provider when available. Mocks (``mock-gamma``
+        etc.) are last-resort only — never chosen just because they are always
+        registered alongside HTTP adapters.
+        """
         if preferred and self.is_available(preferred):
             return self.get(preferred)
-        # Prefer ollama / openai-compatible / gamma for cheap aux calls.
-        for name in ("ollama", "openai-compatible", "mock-gamma", "mock-alpha"):
+        for name in (
+            "ollama",
+            "openai-compatible",
+            "gemini",
+            "openai",
+            "mistral",
+            "anthropic",
+            "groq",
+            "deepseek",
+            "cohere",
+            "azure-openai",
+        ):
             if self.is_available(name):
                 return self.get(name)
-        # Fall back to any registered provider.
+        for name, provider in self._providers.items():
+            if name.startswith("mock-") or name.startswith("conn:"):
+                continue
+            if self.is_available(name):
+                return provider
+        for name in ("mock-gamma", "mock-alpha", "mock-beta"):
+            if self.is_available(name):
+                return self.get(name)
         return next(iter(self._providers.values()))
