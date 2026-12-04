@@ -277,8 +277,12 @@ class ContextBuilder:
             ):
                 log.append(f"memory: project ACL drop {mem.id}")
                 continue
-            if mem.scope is MemoryScope.THREAD and (conversation_id is None or mem.conversation_id != conversation_id):
+            if mem.scope in {MemoryScope.THREAD, MemoryScope.TEMP} and (conversation_id is None or mem.conversation_id != conversation_id):
                 log.append(f"memory: thread ACL drop {mem.id}")
+                continue
+            if (mem.purged or mem.forgotten_at is not None
+                    or mem.status.value != "active"):
+                log.append(f"memory: inactive drop {mem.id}")
                 continue
             origin = mem.preference_origin.value
             content = (

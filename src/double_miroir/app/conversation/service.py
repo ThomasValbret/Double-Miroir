@@ -164,6 +164,7 @@ class ConversationService:
                     pass
         self.embeddings = embeddings
         self.memory = memory or MemoryService(embeddings=self.embeddings)
+        self.memory.bind_embeddings(self.embeddings)
         self.tools = tools or build_read_tool_stack()
         # Share one ArtifactManager across tools, context, and the code canvas.
         if artifacts is not None:
@@ -377,7 +378,8 @@ class ConversationService:
                 conversation_id=(service.orchestrator.get(UUID(str(run_id_raw))).conversation_id
                                  if run_id_raw else None),
                 query=str(payload.get("query") or ""),
-                limit=int(payload.get("limit") or 8),
+                limit=max(1, min(32, int(payload.get("limit") or 8))),
+                hybrid=True, statuses=["active"],
                 include_profile=policy.include_profile if policy else True,
                 include_project=policy.include_project if policy else True,
             )
@@ -2036,8 +2038,8 @@ class ConversationService:
             temporary=bool(mem_pol_raw.get("temporary", False)),
         )
         if mem_policy.allow_read:
-            # Chat recall stays lexical (no pgvector) until a proven lexical gap.
-            # Short derived queries keep preference hits under compound turns.
+            # Local hybrid recall: lexical clauses, concept expansion and
+            # optional explicitly configured offline neural embeddings.
             memory_rows = self.memory.search(
                 actor=run.profile_id,
                 profile_id=run.profile_id,
@@ -2045,8 +2047,9 @@ class ConversationService:
                 conversation_id=run.conversation_id,
                 query=memory_query,
                 limit=12,
-                hybrid=False,
+                hybrid=True,
                 embedding_provider=None,
+                statuses=["active"],
                 include_profile=mem_policy.include_profile,
                 include_project=mem_policy.include_project,
             )
@@ -3624,7 +3627,8 @@ class ConversationService:
             memory_policy=str(mem_pol_raw.get("mode") or "") or None,
             temporary=bool(mem_pol_raw.get("temporary", False)),
         )
-        if locked.get("enable_async_memory", self.inference.enable_async_memory) and mem_policy.allow_write:
+        if (locked.get("enable_async_memory", self.inference.enable_async_memory)
+                and mem_policy.allow_write and mem_policy.durable_persist):
             user_text = str(working.get("raw_user_message") or run.goal)
             # Étape 8: no extract aux without a durable-memory signal.
             if has_durable_memory_signal(user_text):
@@ -3653,6 +3657,8 @@ class ConversationService:
                     run_id=run_id,
                     user_message=user_text,
                     user_message_id=uid,
+                    conversation_id=run.conversation_id,
+                    source_message_created_at=run.created_at.isoformat(),
                     policy=mem_policy,
                 )
                 result["memory_writes"] = [
