@@ -65,6 +65,12 @@ def test_browser_offline_login_render_and_scope(monkeypatch,tmp_path):
         calls.append(messages)
         yield from stream_text(raw)
     monkeypatch.setattr(MockBetaProvider,"stream",stream)
+    # Widen the real state/commit gap: the browser must not lose its terminal SSE.
+    finalize=app._finalize_assistant_message
+    def delayed_finalize(run_id):
+        time.sleep(0.3)
+        return finalize(run_id)
+    monkeypatch.setattr(app,"_finalize_assistant_message",delayed_finalize)
     sock=socket.socket();sock.bind(("127.0.0.1",0));sock.listen()
     port=sock.getsockname()[1]
     server=uvicorn.Server(uvicorn.Config(create_app(app),log_level="error",lifespan="off"))

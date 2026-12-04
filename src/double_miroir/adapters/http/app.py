@@ -65,6 +65,39 @@ def content_disposition_attachment(filename: str) -> str:
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8}"
 
 
+_TERMINAL_STREAM_EVENTS = frozenset({
+    "run.completed", "run.failed", "run.cancelled", "run.budget_exceeded",
+    "run.output_limited", "run.refused",
+})
+
+
+def _journal_event_stream(svc: ConversationService, run_id: UUID, cursor: int):
+    """Replay journal frames until the durable terminal event, not the state.
+
+    Terminal state can precede assistant commit and terminal publication.
+    Closing on that state races the UI's final message/diagnostic reload.
+    A reconnect at or beyond an already delivered terminal seq must also end.
+    """
+    last = cursor
+    terminal_seen = cursor > 0 and any(
+        event.seq <= cursor and event.event_type in _TERMINAL_STREAM_EVENTS
+        for event in svc.events_since(run_id, 0)
+    )
+    idle_rounds = 0
+    while True:
+        for event in svc.events_since(run_id, last):
+            last = event.seq
+            idle_rounds = 0
+            terminal_seen |= event.event_type in _TERMINAL_STREAM_EVENTS
+            yield format_sse(event)
+        if terminal_seen:
+            return
+        idle_rounds += 1
+        if idle_rounds > 6000:  # bounded idle disconnect, not completion
+            return
+        time.sleep(0.05)
+
+
 def create_app(service: ConversationService | None = None) -> Starlette:
     svc = service or compose_service()
     static_dir = Path(__file__).resolve().parent / "static"
@@ -1031,28 +1064,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         # Ensure an executor owns advancement; SSE only reads the journal.
         svc.ensure_executor(run_id)
 
-        def event_stream() -> Any:
-            last = cursor
-            idle_rounds = 0
-            while True:
-                for event in svc.events_since(run_id, last):
-                    last = event.seq
-                    idle_rounds = 0
-                    yield format_sse(event)
-                run = svc.get_run(run_id)
-                if run.state in TERMINAL_STATES:
-                    # Drain any finalization events written just after COMPLETE.
-                    for event in svc.events_since(run_id, last):
-                        last = event.seq
-                        yield format_sse(event)
-                    break
-                idle_rounds += 1
-                if idle_rounds > 6000:  # ~5 minutes at 50ms
-                    break
-                time.sleep(0.05)
-
         return StreamingResponse(
-            event_stream(),
+            _journal_event_stream(svc, run_id, cursor),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -2554,27 +2567,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             return _json_error(exc, status)
         svc.ensure_executor(turn_id)
 
-        def event_stream() -> Any:
-            last = cursor
-            idle_rounds = 0
-            while True:
-                for event in svc.events_since(turn_id, last):
-                    last = event.seq
-                    idle_rounds = 0
-                    yield format_sse(event)
-                run = svc.get_run(turn_id)
-                if run.state in TERMINAL_STATES:
-                    for event in svc.events_since(turn_id, last):
-                        last = event.seq
-                        yield format_sse(event)
-                    break
-                idle_rounds += 1
-                if idle_rounds > 6000:
-                    break
-                time.sleep(0.05)
-
         return StreamingResponse(
-            event_stream(),
+            _journal_event_stream(svc, turn_id, cursor),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
