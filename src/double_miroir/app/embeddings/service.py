@@ -94,6 +94,8 @@ class EmbeddingService:
         provider: str | None = None,
         model: str | None = None,
         run_id: UUID | None = None,
+        profile_id: UUID | str | None = None,
+        tags: set[str] | None = None,
     ) -> EmbeddingResult:
         from double_miroir.app.cache.local import EMBED_CACHE, content_key
         import time
@@ -141,7 +143,10 @@ class EmbeddingService:
                     dims=len(emb),
                     stub=True,
                 )
-            EMBED_CACHE.set(cache_k, result)
+            cache_tags = set(tags or ())
+            if profile_id is not None:
+                cache_tags.add(f"profile:{profile_id}")
+            EMBED_CACHE.set(cache_k, result, tags=cache_tags or None)
             return result
         except Exception as exc:  # noqa: BLE001
             ok = False
@@ -173,7 +178,12 @@ class EmbeddingService:
         provider: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> EmbeddingResult:
-        result = self.embed(text, provider=provider)
+        result = self.embed(
+            text,
+            provider=provider,
+            profile_id=tenant_id,
+            tags={f"profile:{tenant_id}", f"memory:{memory_id}"},
+        )
         self.vectors.upsert(
             id=str(memory_id),
             embedding=result.embedding,

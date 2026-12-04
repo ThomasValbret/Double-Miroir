@@ -202,6 +202,9 @@ class ConversationService:
 
         self.turns = TurnService(self)
         self.compaction_store = compaction_store or InMemoryCompactionStore()
+        # Forget / correct must drop durable + process compaction (stale facts).
+        if hasattr(self.memory, "add_invalidation_hook"):
+            self.memory.add_invalidation_hook(self.invalidate_compaction_for_profile)
         if corpus is None:
             from double_miroir.app.corpus import CorpusService
 
@@ -264,6 +267,38 @@ class ConversationService:
         # Idempotent background compaction jobs: (conversation_id, fingerprint).
         self._compaction_jobs_done: set[tuple[str, str]] = set()
         self._usage_ledger: list[dict[str, Any]] = []
+
+    def invalidate_compaction_for_profile(self, profile_id: UUID) -> int:
+        """Drop durable + process compaction after memory forget/revocation."""
+        dropped = 0
+        if hasattr(self.compaction_store, "invalidate_profile"):
+            try:
+                dropped = int(self.compaction_store.invalidate_profile(profile_id) or 0)
+            except Exception:
+                dropped = 0
+        # Process mirrors: clear entries for this profile's conversations.
+        try:
+            convs = self.workspace.list_conversations(actor=profile_id)
+            ids = {c.id for c in convs}
+        except Exception:
+            ids = set()
+        if ids:
+            for cid in list(self._compaction_by_conv):
+                if cid in ids:
+                    self._compaction_by_conv.pop(cid, None)
+            kept: set[tuple[str, str]] = set()
+            for key in self._compaction_jobs_done:
+                try:
+                    if UUID(key[0]) not in ids:
+                        kept.add(key)
+                except Exception:
+                    kept.add(key)
+            self._compaction_jobs_done = kept
+        else:
+            # Unknown mapping — prefer stale-free over retaining forgotten facts.
+            self._compaction_by_conv.clear()
+            self._compaction_jobs_done.clear()
+        return dropped
 
     def _wire_execution_tools(self) -> ExecutionToolStack:
         """Register code.exec / workspace.* / host.command on the chat tool stack."""
@@ -1843,6 +1878,7 @@ class ConversationService:
                 aux = self.gateway.resolve_aux(
                     locked.get("aux_provider") or self.inference.aux_provider
                 )
+                compact_meta: dict[str, Any] = {}
                 summary = compact_history(
                     aux,
                     old_messages=old,
@@ -1852,7 +1888,19 @@ class ConversationService:
                     profile_id=run.profile_id,
                     call_port=self.call_port,
                     run_id=run_id,
+                    meta_out=compact_meta,
                 )
+                if compact_meta.get("fallback") == "transcript":
+                    working["compaction_fallback"] = "transcript"
+                    self.orchestrator.journal.append(
+                        run_id,
+                        "run.aux_failed",
+                        state=run.state,
+                        payload={
+                            "phase": "compaction",
+                            "compaction_fallback": "transcript",
+                        },
+                    )
                 working["aux_calls"] = int(working.get("aux_calls") or 0) + 1
                 if summary:
                     try:
@@ -2788,8 +2836,12 @@ class ConversationService:
                     continue
                 peer = self.gateway.get(name)
                 text_parts: list[str] = []
-                for chunk in peer.stream(
+                for chunk, _rec in self.call_port.stream(
+                    peer,
                     messages,
+                    phase="debate.peer",
+                    kind="aux",
+                    run_id=run_id,
                     temperature=main_temperature,
                     max_tokens=main_max_tokens,
                     options=effort_options or None,
@@ -2802,6 +2854,8 @@ class ConversationService:
                 moderated = moderate_debate(
                     self.gateway.resolve_aux(self.inference.aux_provider),
                     turns=turns,
+                    call_port=self.call_port,
+                    run_id=run_id,
                 )
                 working["debate"] = {
                     "turns": [{"provider": t.provider, "chars": len(t.text)} for t in turns],
@@ -3406,6 +3460,7 @@ class ConversationService:
                             ]
                             if not compact_msgs:
                                 compact_msgs = old
+                            compact_meta: dict[str, Any] = {}
                             summary = compact_history(
                                 aux,
                                 old_messages=compact_msgs,
@@ -3416,7 +3471,19 @@ class ConversationService:
                                 profile_id=run.profile_id,
                                 call_port=self.call_port,
                                 run_id=run_id,
+                                meta_out=compact_meta,
                             )
+                            if compact_meta.get("fallback") == "transcript":
+                                result["compaction_fallback"] = "transcript"
+                                self.orchestrator.journal.append(
+                                    run_id,
+                                    "run.aux_failed",
+                                    state=run.state,
+                                    payload={
+                                        "phase": "compaction",
+                                        "compaction_fallback": "transcript",
+                                    },
+                                )
                             if summary:
                                 self._compaction_by_conv[run.conversation_id] = summary
                                 result["compaction_refreshed"] = True

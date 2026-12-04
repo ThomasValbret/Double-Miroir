@@ -6,7 +6,7 @@ runs after commit on a delta for eligible turns.
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Any, Sequence
 from uuid import UUID
 
 from double_miroir.adapters.providers.base import CompletionRequest, Provider
@@ -129,6 +129,7 @@ def compact_history(
     profile_id: UUID | None = None,
     call_port: object | None = None,
     run_id: UUID | None = None,
+    meta_out: dict[str, Any] | None = None,
 ) -> str:
     if not enabled or not old_messages:
         return prior_summary or ""
@@ -137,6 +138,9 @@ def compact_history(
             conversation_id=conversation_id, old_messages=old_messages
         )
         if cached:
+            if meta_out is not None:
+                meta_out["cache_hit"] = True
+                meta_out["fallback"] = None
             return cached
 
     blob = "\n".join(f"{m.role.value}: {m.content}" for m in old_messages)
@@ -146,6 +150,7 @@ def compact_history(
     else:
         tmpl = COMPACTION_V1
         prompt = tmpl.render(conversation=blob)
+    fallback: str | None = None
     try:
         req = CompletionRequest(
             messages=[
@@ -175,6 +180,10 @@ def compact_history(
         text = (prior_summary + "\n" if prior_summary else "") + (
             "FAITS_ETABLIS :\n" + "\n".join(lines)
         )
+        fallback = "transcript"
+    if meta_out is not None:
+        meta_out["cache_hit"] = False
+        meta_out["fallback"] = fallback
     if conversation_id is not None and text:
         store_summary(
             conversation_id=conversation_id,
