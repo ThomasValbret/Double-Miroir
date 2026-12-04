@@ -82,6 +82,7 @@ jobs:
           pytest -q \
             tests/test_realign_sources_durables.py \
             tests/test_chat_reliability.py \
+            tests/test_multi_run_missions.py \
             tests/test_durable_missions.py \
             tests/test_post_129fac8_partie_iv_pg.py \
             tests/test_realign_lot_cout.py

@@ -20,6 +20,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from double_miroir.adapters.http.sse import format_sse
+from double_miroir.adapters.http.missions import mission_routes
 from double_miroir.app.compose import compose_service
 from double_miroir.app.conversation.service import ConversationService
 from double_miroir.domain.errors import (
@@ -2598,6 +2599,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             regenerate_message,
             methods=["POST"],
         ),
+        *mission_routes(svc, _require_session),
         Route("/runs/{run_id}", get_run),
         Route("/runs/{run_id}/events", stream_events),
         Route("/runs/{run_id}/cancel", cancel_run, methods=["POST"]),
