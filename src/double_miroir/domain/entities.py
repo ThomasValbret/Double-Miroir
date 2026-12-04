@@ -53,6 +53,8 @@ class Conversation(BaseModel):
     profile_id: UUID
     title: str = ""
     temporary: bool = False
+    archived: bool = False
+    lifecycle_revision: int = 0
     # Lot 1: thread surcharge for generation ceiling (empty = inherit profile).
     generation_ceiling: str = ""
     created_at: datetime = Field(default_factory=_utcnow)
@@ -261,6 +263,7 @@ class PreferenceOrigin(StrEnum):
 
 class MemoryStatus(StrEnum):
     ACTIVE = "active"
+    ARCHIVED = "archived"
     SUPERSEDED = "superseded"
     CONTRADICTED = "contradicted"
     PENDING_RESOLUTION = "pending_resolution"

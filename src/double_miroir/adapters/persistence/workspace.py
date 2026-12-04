@@ -231,7 +231,7 @@ class WorkspaceStore:
 
     def get_conversation(self, conversation_id: UUID, *, actor: UUID) -> Conversation:
         conv = self._conversations.get(conversation_id)
-        if conv is None and self.chat_store is not None:
+        if self.chat_store is not None:
             conv = self.chat_store.get_conversation(conversation_id)
             if conv is not None:
                 self._conversations[conv.id] = conv
@@ -246,13 +246,15 @@ class WorkspaceStore:
             self._require_project_access(conv.project_id, actor)
         return conv
 
-    def list_conversations(self, *, actor: UUID) -> list[Conversation]:
+    def list_conversations(self, *, actor: UUID, include_archived: bool = False) -> list[Conversation]:
         self.get_profile(actor)
         if self.chat_store is not None:
             for conv in self.chat_store.list_conversations_for(actor):
                 self._conversations[conv.id] = conv
         result: list[Conversation] = []
         for conv in self._conversations.values():
+            if conv.archived and not include_archived:
+                continue
             if conv.profile_id == actor:
                 result.append(conv)
                 continue
@@ -421,6 +423,8 @@ class WorkspaceStore:
             if self.chat_store.is_project_member(project_id, actor):
                 members.add(actor)
                 self._project_members[project_id] = members
+        if self.chat_store is not None and actor != project.owner_profile_id and not self.chat_store.is_project_member(project_id,actor):
+            raise IsolationError("Project access revoked")
         if actor not in members:
             raise IsolationError(
                 f"Profile {actor} is not a member of project {project_id}"

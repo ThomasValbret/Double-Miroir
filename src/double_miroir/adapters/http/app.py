@@ -65,6 +65,39 @@ def content_disposition_attachment(filename: str) -> str:
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8}"
 
 
+_TERMINAL_STREAM_EVENTS = frozenset({
+    "run.completed", "run.failed", "run.cancelled", "run.budget_exceeded",
+    "run.output_limited", "run.refused",
+})
+
+
+def _journal_event_stream(svc: ConversationService, run_id: UUID, cursor: int):
+    """Replay journal frames until the durable terminal event, not the state.
+
+    Terminal state can precede assistant commit and terminal publication.
+    Closing on that state races the UI's final message/diagnostic reload.
+    A reconnect at or beyond an already delivered terminal seq must also end.
+    """
+    last = cursor
+    terminal_seen = cursor > 0 and any(
+        event.seq <= cursor and event.event_type in _TERMINAL_STREAM_EVENTS
+        for event in svc.events_since(run_id, 0)
+    )
+    idle_rounds = 0
+    while True:
+        for event in svc.events_since(run_id, last):
+            last = event.seq
+            idle_rounds = 0
+            terminal_seen |= event.event_type in _TERMINAL_STREAM_EVENTS
+            yield format_sse(event)
+        if terminal_seen:
+            return
+        idle_rounds += 1
+        if idle_rounds > 6000:  # bounded idle disconnect, not completion
+            return
+        time.sleep(0.05)
+
+
 def create_app(service: ConversationService | None = None) -> Starlette:
     svc = service or compose_service()
     static_dir = Path(__file__).resolve().parent / "static"
@@ -682,13 +715,28 @@ def create_app(service: ConversationService | None = None) -> Starlette:
     async def list_conversations(request: Request) -> Response:
         try:
             sess = _require_session(request, svc)
-            rows = svc.workspace.list_conversations(actor=sess.profile_id)
+            archived = request.query_params.get("archived") == "1"
+            rows = svc.workspace.list_conversations(actor=sess.profile_id,include_archived=archived)
+            if archived:
+                rows = [c for c in rows if c.archived and c.profile_id==sess.profile_id]
         except DomainError as exc:
             status = 403 if isinstance(exc, IsolationError) else 401
             return _json_error(exc, status)
         return JSONResponse(
             {"conversations": [c.model_dump(mode="json") for c in rows]}
         )
+
+    async def conversation_lifecycle(request: Request) -> Response:
+        try:
+            actor=_require_session(request,svc).profile_id
+            cid=UUID(request.path_params["conversation_id"])
+            body=await request.json()
+            project=UUID(str(body["project_id"])) if body.get("project_id") else None
+            conv=svc.lifecycle.conversation(actor,cid,body.get("revision"),body.get("action"),project)
+            return JSONResponse(conv.model_dump(mode="json"))
+        except (DomainError,ValueError) as exc:
+            return _json_error(exc,409 if isinstance(exc,VersionConflictError) else
+                403 if isinstance(exc,IsolationError) else 400)
 
     async def patch_conversation(request: Request) -> Response:
         conversation_id = UUID(request.path_params["conversation_id"])
@@ -1016,28 +1064,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         # Ensure an executor owns advancement; SSE only reads the journal.
         svc.ensure_executor(run_id)
 
-        def event_stream() -> Any:
-            last = cursor
-            idle_rounds = 0
-            while True:
-                for event in svc.events_since(run_id, last):
-                    last = event.seq
-                    idle_rounds = 0
-                    yield format_sse(event)
-                run = svc.get_run(run_id)
-                if run.state in TERMINAL_STATES:
-                    # Drain any finalization events written just after COMPLETE.
-                    for event in svc.events_since(run_id, last):
-                        last = event.seq
-                        yield format_sse(event)
-                    break
-                idle_rounds += 1
-                if idle_rounds > 6000:  # ~5 minutes at 50ms
-                    break
-                time.sleep(0.05)
-
         return StreamingResponse(
-            event_stream(),
+            _journal_event_stream(svc, run_id, cursor),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -1829,21 +1857,49 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 if request.query_params.get("project_id")
                 else None
             )
+            svc.lifecycle.project_access(sess.profile_id,project_id)
             q = request.query_params.get("q") or ""
+            scope = request.query_params.get("scope") or ""
+            conversation_id = UUID(request.query_params["conversation_id"]) if request.query_params.get("conversation_id") else None
+            if conversation_id:
+                conv=svc.lifecycle.thread(sess.profile_id,conversation_id)
+                project_id=conv.project_id
+            statuses = request.query_params.get("status")
+            if request.query_params.get("manage") == "1":
+                rows = svc.memory.manage(actor=sess.profile_id, project_id=project_id,
+                    conversation_id=conversation_id, scope=scope, status=statuses or "",
+                    query=q, offset=int(request.query_params.get("offset") or 0),
+                    limit=int(request.query_params.get("limit") or 50))
+                return JSONResponse({"memories":[m.model_dump(mode="json") for m in rows]})
             rows = svc.memory.search(
                 actor=sess.profile_id,
                 profile_id=sess.profile_id,
                 project_id=project_id,
+                conversation_id=conversation_id,
                 query=q,
                 hybrid=False,
-                limit=int(request.query_params.get("limit") or 50),
+                include_profile=scope!="project",
+                include_project=scope!="profile",
+                statuses=[statuses] if statuses else None,
+                limit=min(500,max(1,int(request.query_params.get("limit") or 50))),
             )
         except (ValueError, DomainError) as exc:
             status = 403 if isinstance(exc, IsolationError) else 400
             return _json_error(exc, status)
+        if scope:
+            rows=[m for m in rows if m.scope.value==scope]
         return JSONResponse(
             {"memories": [m.model_dump(mode="json") for m in rows]}
         )
+
+    async def memory_lifecycle(request: Request) -> Response:
+        try:
+            actor=_require_session(request,svc).profile_id
+            item=svc.lifecycle.memory(actor,UUID(request.path_params["memory_id"]),await request.json())
+            return JSONResponse({"item":item.model_dump(mode="json")})
+        except (DomainError,ValueError) as exc:
+            return _json_error(exc,409 if isinstance(exc,VersionConflictError) else
+                403 if isinstance(exc,IsolationError) else 400)
 
     async def write_memory(request: Request) -> Response:
         from double_miroir.domain.entities import MemoryKind, PreferenceOrigin
@@ -2511,27 +2567,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             return _json_error(exc, status)
         svc.ensure_executor(turn_id)
 
-        def event_stream() -> Any:
-            last = cursor
-            idle_rounds = 0
-            while True:
-                for event in svc.events_since(turn_id, last):
-                    last = event.seq
-                    idle_rounds = 0
-                    yield format_sse(event)
-                run = svc.get_run(turn_id)
-                if run.state in TERMINAL_STATES:
-                    for event in svc.events_since(turn_id, last):
-                        last = event.seq
-                        yield format_sse(event)
-                    break
-                idle_rounds += 1
-                if idle_rounds > 6000:
-                    break
-                time.sleep(0.05)
-
         return StreamingResponse(
-            event_stream(),
+            _journal_event_stream(svc, turn_id, cursor),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -2664,6 +2701,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/project-sources/{source_id}", patch_project_source, methods=["PATCH"]),
         Route("/conversations", create_conversation, methods=["POST"]),
         Route("/conversations", list_conversations, methods=["GET"]),
+        Route("/conversations/{conversation_id}/lifecycle", conversation_lifecycle, methods=["POST"]),
         Route("/conversations/search", search_conversations, methods=["GET"]),
         Route(
             "/conversations/{conversation_id}",
@@ -2771,6 +2809,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/memories", write_memory, methods=["POST"]),
         Route("/memories/correct", correct_memory, methods=["POST"]),
         Route("/memories/export", export_memories, methods=["GET"]),
+        Route("/memories/{memory_id}/lifecycle", memory_lifecycle, methods=["POST"]),
         Route("/memories/{memory_id}/forget", forget_memory, methods=["POST"]),
         Route("/artifacts", list_artifacts, methods=["GET"]),
         Route("/artifacts", create_artifact, methods=["POST"]),

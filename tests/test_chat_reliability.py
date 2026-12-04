@@ -183,21 +183,6 @@ def test_seed_admin_shared_store_login_and_chat_persist():
     run_id = created["run"]["id"]
     with client.stream("GET", f"/runs/{run_id}/events?cursor=0", headers=headers) as resp:
         body = b"".join(resp.iter_bytes()).decode()
-    # TestClient SSE can race the final journal write on slow PG runners —
-    # wait for the durable terminal event then re-read if needed.
-    if "run.completed" not in body:
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
-            events = svc_http.events_since(UUID(run_id), 0)
-            if any(e.event_type == "run.completed" for e in events):
-                break
-            time.sleep(0.05)
-        else:
-            pytest.fail(f"run.completed absent du journal PG; sse={body[:800]!r}")
-        with client.stream(
-            "GET", f"/runs/{run_id}/events?cursor=0", headers=headers
-        ) as resp:
-            body = b"".join(resp.iter_bytes()).decode()
     assert "run.completed" in body
     assert "message.token" in body
 
@@ -213,3 +198,29 @@ def test_seed_admin_shared_store_login_and_chat_persist():
     roles = [m["role"] for m in msgs.json()["messages"]]
     assert roles.count("user") == 1
     assert roles.count("assistant") == 1
+
+
+def test_sse_waits_for_durable_terminal_after_state_transition(monkeypatch):
+    from double_miroir.adapters.http.app import _journal_event_stream
+    from types import SimpleNamespace
+
+    run_id = uuid4()
+    journal = [RunEvent(run_id=run_id, seq=1, event_type="run.transition",
+                        state=RunState.COMPLETE)]
+    committed = RunEvent(run_id=run_id, seq=2, event_type="message.assistant_committed")
+    terminal = RunEvent(run_id=run_id, seq=3, event_type="run.completed")
+    svc = SimpleNamespace(events_since=lambda rid, cursor: [e for e in journal if e.seq > cursor],
+                          get_run=lambda rid: SimpleNamespace(state=RunState.COMPLETE))
+    sleeps = []
+    def publish_after_poll(seconds):
+        sleeps.append(seconds)
+        assert len(sleeps) == 1, "terminal event was not recognized"
+        journal.extend([committed, terminal])
+    monkeypatch.setattr("double_miroir.adapters.http.app.time.sleep", publish_after_poll)
+    frames = list(_journal_event_stream(svc, run_id, 0))
+    assert len(frames) == 3
+    assert "message.assistant_committed" in frames[1]
+    assert "run.completed" in frames[2]
+    assert list(_journal_event_stream(svc, run_id, 2)) == [frames[2]]
+    assert list(_journal_event_stream(svc, run_id, 3)) == []
+    assert len(sleeps) == 1

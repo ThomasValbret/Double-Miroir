@@ -159,6 +159,8 @@ class ConversationService:
         self.chat_preferences = ChatPreferences(self)
         from double_miroir.app.conversation.multi_chat import MultiChatConfiguration
         self.multi_chat = MultiChatConfiguration(self)
+        from double_miroir.app.conversation.lifecycle import WorkspaceLifecycle
+        self.lifecycle = WorkspaceLifecycle(self)
         self.call_port.record_sink = self._persist_call_record
         self.compiler = compiler or PromptCompiler()
         if connections is None:
@@ -310,7 +312,7 @@ class ConversationService:
                 dropped = 0
         # Process mirrors: clear entries for this profile's conversations.
         try:
-            convs = self.workspace.list_conversations(actor=profile_id)
+            convs = self.workspace.list_conversations(actor=profile_id, include_archived=True)
             ids = {c.id for c in convs}
         except Exception:
             ids = set()
@@ -496,6 +498,8 @@ class ConversationService:
     def _recall_history(self, run: Run, policy: ResolvedMemoryPolicy, query: str,
                         *, limit: int = 4) -> list[dict[str, Any]]:
         # Archive excerpts are evidence, not durable memories or new instructions.
+        if not self.memory.historical_recall_allowed(run.profile_id):
+            return []
         candidates = []
         conversations = self.workspace.list_conversations(actor=run.profile_id)
         conversations.sort(key=lambda c: c.updated_at if hasattr(c, "updated_at") else c.created_at,
@@ -1084,6 +1088,8 @@ class ConversationService:
         User text stays verbatim; pièces / liens are typed separately.
         """
         conv = self.workspace.get_conversation(conversation_id, actor=actor)
+        if conv.archived:
+            raise DomainError("Restore the archived conversation before sending")
         if not content or not str(content).strip():
             raise DomainError("content required")
         # Verbatim user text — never concatenate composer/attachment notes here.
@@ -1218,7 +1224,7 @@ class ConversationService:
                       if idempotency_key and self.chat_store is not None and
                          hasattr(self.chat_store,"command_lock") else nullcontext())
         try:
-            with command_lock:
+            with command_lock, self.lifecycle.thread_lock(conversation_id):
                 return self._send_message_locked(
                 conversation_id=conversation_id,
                 actor=actor,
@@ -4441,19 +4447,25 @@ class ConversationService:
                         uid = UUID(str(working["transcript_snapshot"]["user_message_id"]))
                 except ValueError:
                     uid = None
-                writes = commit_extracted(
-                    self.memory,
-                    actor=run.profile_id,
-                    profile_id=run.profile_id,
-                    project_id=run.project_id,
-                    items=items,
-                    run_id=run_id,
-                    user_message=user_text,
-                    user_message_id=uid,
-                    conversation_id=run.conversation_id,
-                    source_message_created_at=run.created_at.isoformat(),
-                    policy=mem_policy,
-                )
+                # Archive and extraction share the durable thread lock.
+                # A delayed extraction cannot repopulate an archived thread.
+                with self.lifecycle.thread_lock(run.conversation_id):
+                    if self.workspace.get_conversation(run.conversation_id,actor=run.profile_id).archived:
+                        writes = []
+                    else:
+                        writes = commit_extracted(
+                            self.memory,
+                            actor=run.profile_id,
+                            profile_id=run.profile_id,
+                            project_id=run.project_id,
+                            items=items,
+                            run_id=run_id,
+                            user_message=user_text,
+                            user_message_id=uid,
+                            conversation_id=run.conversation_id,
+                            source_message_created_at=run.created_at.isoformat(),
+                            policy=mem_policy,
+                        )
                 result["memory_writes"] = [
                     {
                         "id": str(w.item.id),

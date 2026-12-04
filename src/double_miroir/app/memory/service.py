@@ -32,7 +32,7 @@ from double_miroir.domain.entities import (
     MemoryStatus,
     PreferenceOrigin,
 )
-from double_miroir.domain.errors import IsolationError, NotFoundError, PolicyDeniedError
+from double_miroir.domain.errors import IsolationError, NotFoundError, PolicyDeniedError, VersionConflictError
 from double_miroir.app.memory.retrieval import expand_terms, concept_score
 from double_miroir.app.embeddings.service import memory_embedding_provider, cosine
 
@@ -353,8 +353,19 @@ class MemoryOpResult:
 def _serialized(method):
     @wraps(method)
     def wrapped(self, *args, **kwargs):
+        from contextlib import nullcontext
+        import inspect
+        actor = inspect.signature(method).bind(self, *args, **kwargs).arguments.get("actor")
         with self._lock:
-            return method(self, *args, **kwargs)
+            outer = not getattr(self._mutation_local, "active", False)
+            lock = (self._store.mutation_lock(actor) if outer and actor and self._store is not None
+                    and hasattr(self._store,"mutation_lock") else nullcontext())
+            with lock:
+                self._mutation_local.active = True
+                try:
+                    return method(self, *args, **kwargs)
+                finally:
+                    self._mutation_local.active = not outer
     return wrapped
 
 
@@ -373,6 +384,7 @@ class MemoryService:
         relevance_min_overlap: float = 0.34,
     ) -> None:
         self._lock = threading.RLock()
+        self._mutation_local = threading.local()
         self._items: dict[UUID, MemoryItem] = {}
         self._blocks: set[tuple[str, str, str]] = set()  # profile, project|-, subject
         self._alias_map: dict[str, set[str]] = {}  # identity → subject keys
@@ -403,7 +415,8 @@ class MemoryService:
                 except Exception:
                     return False
             return not any(m.profile_id == profile_id and
-                           (m.purged or m.forgotten_at is not None)
+                           (m.purged or m.forgotten_at is not None or m.status is MemoryStatus.ARCHIVED
+                            or bool(m.provenance.get("previous_locations")))
                            for m in self._items.values())
 
     def bind_embeddings(self, embeddings: Any) -> None:
@@ -508,11 +521,14 @@ class MemoryService:
             self._unblock(profile_id, project_id, subject)
 
         active = self._active_for_subject(
-            profile_id=profile_id,
-            project_id=project_id,
-            subject_key=subject,
+            profile_id=profile_id, project_id=project_id, subject_key=subject,
             scope=scope_enum, conversation_id=conversation_id,
         )
+        suppressed = self._lifecycle_suppressed(profile_id,project_id,scope_enum,conversation_id,subject)
+        if suppressed is not None and not explicit:
+            return MemoryWriteResult(item=suppressed,blocked=True)
+        if suppressed is not None and suppressed.status == MemoryStatus.ARCHIVED:
+            raise PolicyDeniedError("Restore the archived memory explicitly before rewriting it")
 
         prov = dict(provenance or {})
         prov.setdefault("scope", scope_enum.value)
@@ -730,6 +746,9 @@ class MemoryService:
         scope_enum = self._coerce_scope(scope, project_id=project_id, conversation_id=None)
         if scope_enum in {MemoryScope.THREAD, MemoryScope.TEMP}:
             raise PolicyDeniedError("Use scoped write with conversation_id for thread corrections")
+        suppressed=self._lifecycle_suppressed(profile_id,project_id,scope_enum,None,subject)
+        if suppressed is not None and suppressed.status==MemoryStatus.ARCHIVED:
+            raise PolicyDeniedError("Restore the archived memory explicitly before correcting it")
         prior = self._active_for_subject(
             profile_id=profile_id,
             project_id=project_id,
@@ -1149,14 +1168,118 @@ class MemoryService:
             rows = [r for r in rows if r.subject_key == subject_key]
         return rows
 
+    @_serialized
+    def manage(self, *, actor: UUID, project_id=None, conversation_id=None,
+               scope="", status="", query="", offset=0, limit=50):
+        """Management-only rows. Never expose forgotten or temporary content."""
+        self._hydrate(actor)
+        wanted = MemoryStatus(status) if status else None
+        kind = MemoryScope(scope) if scope else None
+        q = query.strip().casefold()
+        rows = [m for m in self._iter_items(actor)
+                if not m.purged and not m.forgotten_at and m.status is not MemoryStatus.FORGOTTEN
+                and m.scope is not MemoryScope.TEMP and m.project_id == project_id
+                and (conversation_id is None or m.conversation_id == conversation_id)
+                and (kind is None or m.scope is kind)
+                and (wanted is None or m.status is wanted)
+                and (not q or q in (m.content + " " + m.subject_key + " " + m.origin).casefold())]
+        rows.sort(key=lambda m:(m.created_at,str(m.id)),reverse=True)
+        return rows[max(0,offset):max(0,offset)+min(500,max(1,limit))]
+
     # --- lifecycle -----------------------------------------------------------
+
+    @staticmethod
+    def _location(project_id,scope,conversation_id):
+        return {"project_id":str(project_id) if project_id else None,
+                "scope":scope.value,"conversation_id":str(conversation_id) if
+                conversation_id and scope == MemoryScope.THREAD else None}
+
+    @staticmethod
+    def _same_lifecycle_subject(a, b):
+        # Extraction can change namespace or canonical scope of a subject.
+        a, b = subject_identity_key(a), subject_identity_key(b)
+        aa, bb = a.split(":"), b.split(":")
+        return a == b or (len(aa) == len(bb) == 3 and aa[-2:] == bb[-2:])
+
+    def _lifecycle_suppressed(self, profile_id, project_id, scope, conversation_id, subject):
+        self._hydrate(profile_id)
+        location = self._location(project_id,scope,conversation_id)
+        for item in self._iter_items(profile_id):
+            if not self._same_lifecycle_subject(item.subject_key, subject):
+                continue
+            here = self._location(item.project_id,item.scope,item.conversation_id)
+            if item.status == MemoryStatus.ARCHIVED and (here == location or
+                    (here["scope"] == "profile" and here["project_id"] is None)) :
+                return item
+            if here != location and location in (item.provenance or {}).get("previous_locations",[]):
+                return item
+        return None
+
+    @_serialized
+    def lifecycle(self, memory_id, *, actor, version, action, scope=None,
+                  project_id=None, conversation_id=None):
+        """Explicit owner operation; preserve identity and source provenance."""
+        item = self._require(memory_id,actor=actor)
+        if type(version) is not int or item.version != version:
+            raise VersionConflictError("Memory changed; reload")
+        if item.scope == MemoryScope.TEMP or item.forgotten_at or item.purged:
+            raise PolicyDeniedError("Temporary or forgotten memory cannot be restored or moved")
+        if item.expires_at and item.expires_at <= _utcnow():
+            raise PolicyDeniedError("Expired memory cannot be restored or moved")
+        if action == "archive" and item.status == MemoryStatus.ACTIVE:
+            updated = item.model_copy(update={"status":MemoryStatus.ARCHIVED})
+        elif action == "restore" and item.status == MemoryStatus.ARCHIVED:
+            if self._is_blocked(actor,item.project_id,item.subject_key):
+                raise PolicyDeniedError("Forgotten subject cannot be restored")
+            updated = item.model_copy(update={"status":MemoryStatus.ACTIVE})
+        elif action == "move" and item.status in {MemoryStatus.ACTIVE,MemoryStatus.ARCHIVED}:
+            target = MemoryScope(scope)
+            if target == MemoryScope.TEMP:
+                raise PolicyDeniedError("Cannot move durable memory to temporary scope")
+            if target == MemoryScope.PROJECT and (project_id is None or conversation_id):
+                raise PolicyDeniedError("Project required; no thread")
+            if target == MemoryScope.THREAD and conversation_id is None:
+                raise PolicyDeniedError("Thread required")
+            if target == MemoryScope.PROFILE and (project_id or conversation_id):
+                raise PolicyDeniedError("Profile scope has no project or thread")
+            if self._is_blocked(actor,project_id,item.subject_key):
+                raise PolicyDeniedError("Destination subject was forgotten")
+            previous = self._location(item.project_id,item.scope,item.conversation_id)
+            provenance = dict(item.provenance or {})
+            provenance.setdefault("original_location",previous)
+            provenance["previous_locations"] = list(provenance.get("previous_locations",[]))+[previous]
+            updated = item.model_copy(update={"scope":target,"project_id":project_id,
+                "conversation_id":conversation_id,"provenance":provenance})
+        else:
+            raise PolicyDeniedError("Invalid memory lifecycle transition")
+        self._hydrate(actor)
+        for other in self._iter_items(actor):
+            if other.id!=item.id and other.status in {MemoryStatus.ACTIVE,MemoryStatus.ARCHIVED,MemoryStatus.PENDING_RESOLUTION} and (
+                    other.project_id==updated.project_id and other.scope==updated.scope and
+                    (updated.scope!=MemoryScope.THREAD or other.conversation_id==updated.conversation_id) and
+                    self._same_lifecycle_subject(other.subject_key,updated.subject_key)):
+                raise VersionConflictError("Destination already contains this subject")
+        updated.version = item.version+1
+        updated.provenance = {**updated.provenance,"lifecycle":list(updated.provenance.get("lifecycle",[]))+[
+            {"action":action,"at":_utcnow().isoformat(),"version":updated.version}]}
+        if self._store is not None and hasattr(self._store,"update_lifecycle"):
+            self._store.update_lifecycle(updated,version)
+            self._items[updated.id]=updated
+        else:
+            self._put(updated)
+        self._deindex_item(updated.id,tenant_id=str(actor))
+        if updated.status == MemoryStatus.ACTIVE:
+            self._index_item(updated)
+        self._invalidate_caches(actor)
+        return updated
+
 
     @_serialized
     def expire_due(self, *, now: datetime | None = None) -> list[MemoryItem]:
         stamp = now or _utcnow()
         expired: list[MemoryItem] = []
         for item in self._items.values():
-            if item.purged or item.status == MemoryStatus.FORGOTTEN:
+            if item.purged or item.status in {MemoryStatus.FORGOTTEN, MemoryStatus.ARCHIVED}:
                 continue
             if item.expires_at is not None and item.expires_at <= stamp:
                 if item.status != MemoryStatus.EXPIRED:
@@ -1445,7 +1568,9 @@ class MemoryService:
                 continue
             if item.project_id != project_id:
                 continue
-            if item.subject_key != subject_key or item.scope != scope:
+            if item.scope != scope or (item.subject_key != subject_key and not
+                    (item.provenance.get("previous_locations") and
+                     self._same_lifecycle_subject(item.subject_key, subject_key))):
                 continue
             if scope in {MemoryScope.THREAD, MemoryScope.TEMP} and item.conversation_id != conversation_id:
                 continue
