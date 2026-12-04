@@ -29,6 +29,7 @@
         <nav>
           <button data-tab="overview" class="active">Overview</button>
           <button data-tab="canvas">Canvas</button>
+          <button data-tab="missions">Missions</button>
           <button data-tab="capabilities">Capacités</button>
           <button data-tab="library">Bibliothèque</button>
         </nav>
@@ -43,6 +44,7 @@
           <div class="row" style="justify-content:space-between;align-items:center">
             <h1>Chat</h1>
             <div class="row">
+              <button type="button" id="btn-mission-from-chat" class="ghost">Créer une mission</button>
               <button type="button" id="btn-new-chat" class="ghost">Nouveau chat</button>
               <button type="button" id="btn-cancel-run" class="ghost" hidden>Arrêter</button>
             </div>
@@ -163,6 +165,66 @@
               <pre id="rail-snippet" class="code-view"></pre>
               <button type="button" id="rail-open-full">Ouvrir dans Canvas</button>
             </aside>
+          </div>
+        </section>
+
+        <section data-panel="missions" class="panel" hidden>
+          <div class="row mission-heading">
+            <div><h1>Missions agentiques</h1><p id="mission-scope" class="hint"></p></div>
+            <div class="row">
+              <button type="button" id="mission-chat" class="ghost">Retour au chat</button>
+              <button type="button" id="mission-refresh" class="ghost">Actualiser</button>
+              <button type="button" id="mission-new">Nouvelle mission</button>
+            </div>
+          </div>
+          <p id="mission-status" class="hint" role="status" aria-live="polite"></p>
+          <p id="mission-error" class="error" role="alert" hidden></p>
+          <div class="mission-layout">
+            <aside class="mission-list-pane">
+              <label class="row"><input type="checkbox" id="mission-all"/> Tous mes fils</label>
+              <ul id="mission-list" class="list"></ul>
+            </aside>
+            <div class="mission-main">
+              <form id="mission-create" class="mission-form" hidden>
+                <h2>Mandat et autorisations</h2>
+                <p class="hint">Créer ne lance aucun appel. Vérifiez le plan et les coûts avant d'avancer.</p>
+                <label>Mandat<textarea id="mission-goal" rows="3" maxlength="8000" required></textarea></label>
+                <div class="mission-fields">
+                  <label>Modèle principal<select id="mission-model" required></select></label>
+                  <label>Modèle des workers<select id="mission-worker-model"></select></label>
+                  <label>Budget maximal ($)<input id="mission-budget" type="number" min=".01" max="100" step=".01" required placeholder="À définir"/></label>
+                  <label>Budget cognitif ($)<input id="mission-cognition" type="number" min="0" max="50" step=".01" value="0"/></label>
+                  <label>Budget réparations ($)<input id="mission-repair-budget" type="number" min="0" max="50" step=".01" value="0"/></label>
+                  <label>Nombre de réparations<input id="mission-repairs" type="number" min="0" max="8" value="0"/></label>
+                  <label>Organisation<select id="mission-mode"><option value="manual">Plan explicite</option><option value="proposal">Proposition du modèle (séquentiel)</option></select></label>
+                  <label>Parallélisme<select id="mission-parallel"><option value="0">Séquentiel</option><option value="1">Graphe · 1 agent</option><option value="2">Graphe · 2 agents</option><option value="3">Graphe · 3 agents</option><option value="4">Graphe · 4 agents</option></select></label>
+                </div>
+                <label id="mission-slots-wrap" hidden>Nombre d'objectifs à proposer<input id="mission-slots" type="number" min="1" max="16" value="3"/></label>
+                <div id="mission-objectives-wrap">
+                  <div class="row"><h3>Objectifs</h3><button type="button" id="mission-add-objective" class="ghost">Ajouter</button></div>
+                  <p class="hint">Les dépendances sont les numéros des objectifs précédents. Les workers n'héritent pas des fichiers ou de la mémoire du chat.</p>
+                  <div id="mission-objectives"></div>
+                </div>
+                <details>
+                  <summary>Réglages avancés</summary>
+                  <div class="mission-fields">
+                    <label>Étapes par run<input id="mission-steps" type="number" min="4" max="128" value="32"/></label>
+                    <label>Secondes par run<input id="mission-seconds" type="number" min="10" max="3600" value="600"/></label>
+                    <label>Appels cognitifs max.<input id="mission-aux" type="number" min="1" max="32" value="8"/></label>
+                    <label>Poids des branches (facultatif)<input id="mission-weights" placeholder="1, 2, 1"/></label>
+                  </div>
+                  <label class="row"><input id="mission-auto-review" type="checkbox"/> Autoriser la réception sémantique des objectifs textuels explicitement marqués</label>
+                </details>
+                <p class="hint">La recherche publique transmet des requêtes à un service externe. Les contrats de production ne prouvent que les critères déclarés.</p>
+                <div class="row"><button type="submit">Créer sans lancer</button><button type="button" id="mission-create-close" class="ghost">Fermer</button></div>
+              </form>
+              <div id="mission-detail"></div>
+              <section id="mission-inspector" class="card" hidden>
+                <div class="row mission-heading"><h3 id="mission-inspector-title">Inspection</h3><button type="button" id="mission-inspector-close" class="ghost">Fermer</button></div>
+                <pre id="mission-inspector-content" class="code-view"></pre>
+                <button type="button" id="mission-download" hidden>Télécharger cette version</button>
+              </section>
+            </div>
           </div>
         </section>
 
@@ -363,6 +425,7 @@
       </main>
     </section>
   </div>
+  <script src="/assets/missions.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>

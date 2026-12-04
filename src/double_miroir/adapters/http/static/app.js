@@ -196,6 +196,8 @@
     $("#view-app").hidden = false;
   }
   function showLogin() {
+    window.DMMissions?.reset();
+    activateTab("overview");
     $("#view-login").hidden = false;
     $("#view-app").hidden = true;
   }
@@ -979,6 +981,7 @@
   }
 
   function openArtifactTab(id) {
+    window.DMMissions?.close();
     $$("nav [data-tab]").forEach((b) => b.classList.remove("active"));
     const tab = document.querySelector('nav [data-tab="canvas"]');
     if (tab) tab.classList.add("active");
@@ -1338,6 +1341,37 @@
     }
   }
 
+  async function openMissionChat(conversationId = state.conversationId, projectId = state.projectId) {
+    if (!conversationId) return;
+    if (state.activeRunId) {
+      if (conversationId !== state.conversationId) throw new Error("Un chat est en cours ; terminez-le avant de changer de fil.");
+      activateTab("overview");
+      return;
+    }
+    const token = state.token, priorConversation = state.conversationId;
+    const msgs = await api(`/conversations/${conversationId}/messages`);
+    if (token !== state.token || priorConversation !== state.conversationId || state.activeRunId) return;
+    if (conversationId !== priorConversation) {
+      saveComposerDraft();
+      state.conversationId = conversationId;
+      state.projectId = projectId || null;
+      clearPendingAttachments();
+      persistWorkspace();
+      restoreComposerDraft();
+      updateComposerProjectLabel();
+    }
+    renderThread(msgs.messages || []);
+    setChatStatus(`Fil ${String(conversationId).slice(0, 8)} · mission actualisée`);
+    activateTab("overview");
+    refreshArtifacts().catch(() => {});
+  }
+
+  window.DMMissions?.init({ api, state, composerSelection, activateTab, openMissionChat });
+  $("#btn-mission-from-chat")?.addEventListener("click", () => {
+    activateTab("missions");
+    window.DMMissions?.newMission($("#chat-input").value);
+  });
+
   // Tabs (+ gear → Réglages)
   function activateTab(name) {
     $$("nav [data-tab], #btn-settings").forEach((b) => b.classList.remove("active"));
@@ -1346,6 +1380,8 @@
     $$("[data-panel]").forEach((p) => {
       p.hidden = p.getAttribute("data-panel") !== name;
     });
+    if (name === "missions") window.DMMissions?.open();
+    else window.DMMissions?.close();
     if (name === "capabilities") refreshCapabilities();
     if (name === "settings") {
       refreshProviders();

@@ -499,6 +499,27 @@ class MissionService(MissionCognitionMixin, MissionAutonomyMixin, MissionDagMixi
             raise DomainError("Reconcile pending external effects before acceptance")
         return self._accept(mission, run, message, by="operator", note=note)
 
+    def reject(self, actor: UUID, mission_id: UUID, revision: int, note: str, *, objective_index=None) -> Mission:
+        """Explicit operator rejection; preserve the candidate, do not auto-retry."""
+        mission = self.get(actor, mission_id)
+        if self._is_dag_root(mission):
+            return self._dag_operator(actor, mission_id, revision, objective_index, "reject", note)
+        if objective_index is not None:
+            raise DomainError("objective_index is only valid for a DAG")
+        if mission.revision != revision or mission.status != "review":
+            raise VersionConflictError("Mission is not at the requested review")
+        if not note.strip() or len(note) > 4000:
+            raise DomainError("Rejection requires a bounded operator justification")
+        run = self._run(mission, mission.active_run_id)
+        if self._message(mission, run) is None:
+            raise DomainError("No current successful message to reject")
+        if (self._aux_blocked(mission)
+                or any(e.get("status") == "pending" for e in self._effects(run.id))
+                or any(p.run_id == run.id and p.status in {"pending", "uncertain"}
+                       for p in mission.production_receipts)):
+            raise DomainError("Reconcile pending or uncertain work before rejection")
+        return self._save(mission, status="blocked", detail="operator_rejected: " + note.strip())
+
     def revise(self, actor: UUID, mission_id: UUID, revision: int, objectives: list[Objective]) -> Mission:
         mission = self.get(actor, mission_id)
         if mission.spec.dag_parallelism:
