@@ -106,6 +106,7 @@ class CallPort:
 
     _records: list[CallRecord] = field(default_factory=list)
     _cost_usd_total: float = 0.0
+    record_sink: Callable[[CallRecord], None] | None = None
 
     def records(self) -> list[CallRecord]:
         return list(self._records)
@@ -120,6 +121,8 @@ class CallPort:
 
     def _accumulate(self, rec: CallRecord) -> None:
         self._records.append(rec)
+        if self.record_sink is not None and rec.run_id:
+            self.record_sink(rec)
         if rec.cost_usd is not None:
             self._cost_usd_total += float(rec.cost_usd)
 
