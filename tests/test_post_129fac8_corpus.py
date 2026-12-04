@@ -296,10 +296,37 @@ def test_localized_passages_and_real_pdf(tmp_path: Path):
     assert "page=1" in str(pdf_rows[0].get("locator") or "")
 
 
+def _assert_coverage_ledger(report) -> None:
+    """Local copy of realign ledger asserts (CI has no ``tests`` package)."""
+    from double_miroir.app.corpus.service import (
+        DOC_PENDING,
+        DOC_REVOKED,
+        DOC_TREATED_NO_HIT,
+        DOC_TREATED_WITH_PROOF,
+        DOC_UNREADABLE,
+    )
+
+    allowed = {
+        DOC_TREATED_WITH_PROOF,
+        DOC_TREATED_NO_HIT,
+        DOC_UNREADABLE,
+        DOC_PENDING,
+        DOC_REVOKED,
+    }
+    assert report.documents_total == len(report.document_statuses)
+    assert report.documents_total >= 1
+    assert report.documents_processed + report.documents_pending == report.documents_total
+    for row in report.document_statuses:
+        assert row.status in allowed, row.status
+        if row.status == DOC_PENDING:
+            assert row.note
+    if report.documents_pending > 0:
+        assert report.document_coverage_ratio < 1.0
+        assert report.partial is True
+
+
 def test_coverage_48_of_60_honest_and_secret_last(tmp_path: Path):
     """Re-proof: sous-lot 48/60 never fake 100%; SECRET_LAST reachable on resume."""
-    from tests.test_realign_lot_corpus import _assert_ledger
-
     attachments = AttachmentService(
         store=InMemoryAttachmentStore(), root=tmp_path / "att"
     )
@@ -333,7 +360,7 @@ def test_coverage_48_of_60_honest_and_secret_last(tmp_path: Path):
         budget_chars=200_000,
         batch_size=EXHAUSTIVE_BATCH_SIZE,
     )
-    _assert_ledger(first)
+    _assert_coverage_ledger(first)
     assert first.documents_total == 60
     assert first.documents_processed == EXHAUSTIVE_BATCH_SIZE
     assert first.documents_pending == 60 - EXHAUSTIVE_BATCH_SIZE
@@ -353,6 +380,6 @@ def test_coverage_48_of_60_honest_and_secret_last(tmp_path: Path):
         resume_cursor=first.resume_cursor,
         prior_statuses=first.document_statuses,
     )
-    _assert_ledger(second)
+    _assert_coverage_ledger(second)
     assert second.documents_pending == 0
     assert any("SECRET_LAST" in h.text for h in second.hits)
