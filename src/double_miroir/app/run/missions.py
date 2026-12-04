@@ -6,6 +6,7 @@ dispatch reservation. A run's successful transport is not mission success.
 from __future__ import annotations
 
 from hashlib import sha256
+from math import isfinite
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -42,6 +43,8 @@ class MissionSpec(BaseModel):
     worker_transport: WorkerTransport | None = None
     max_repairs: int = Field(default=0, ge=0, le=8)
     dag_parallelism: int = Field(default=0, ge=0, le=4)
+    dag_cost_weights: list[float] = Field(default_factory=list, max_length=16)
+    dag_fallback_transports: list[WorkerTransport] = Field(default_factory=list, max_length=3)
     auto_schedule: bool = False
     repair_budget_usd: float = Field(default=0, ge=0, le=50)
     provider: str = Field(min_length=1, max_length=200)
@@ -70,8 +73,11 @@ class MissionSpec(BaseModel):
         validate_dependencies(self.objectives)
         if self.dag_parallelism and (self.planning_slots or any(not o.worker_mode for o in self.objectives)):
             raise ValueError("DAG requires an explicit approved plan of restricted workers")
-        if self.auto_schedule and not self.dag_parallelism:
-            raise ValueError("Automatic scheduling requires DAG mode")
+        if (self.auto_schedule or self.dag_cost_weights or self.dag_fallback_transports) and not self.dag_parallelism:
+            raise ValueError("Scheduling, branch weights and fallbacks require DAG mode")
+        if self.dag_cost_weights and (len(self.dag_cost_weights) != len(self.objectives)
+                or any(not isfinite(w) or not 0.01 <= w <= 100 for w in self.dag_cost_weights)):
+            raise ValueError("DAG cost weights must match objectives and lie in [0.01,100]")
         return self
 
 
@@ -111,6 +117,7 @@ class Mission(BaseModel):
     worker_binding: BoundWorker | None = None
     repairs: list[RepairReceipt] = Field(default_factory=list)
     dag_slots: list[DagSlot] = Field(default_factory=list)
+    dag_fallback_bindings: list[BoundWorker] = Field(default_factory=list)
     dag_cancel_requested: bool = False
     schedule_enabled: bool = False
 
@@ -154,7 +161,11 @@ class MissionService(MissionCognitionMixin, MissionAutonomyMixin, MissionDagMixi
             worker_binding = BoundWorker.from_admission(self.service._admit_transport(
                 actor=actor, provider=worker.provider, model=worker.model,
                 connection_id=worker.connection_id, effort=spec.effort))
+        fallback_bindings = [BoundWorker.from_admission(self.service._admit_transport(
+            actor=actor, provider=w.provider, model=w.model, connection_id=w.connection_id,
+            effort=spec.effort)) for w in spec.dag_fallback_transports]
         mission = Mission(worker_binding=worker_binding, profile_id=actor, project_id=conv.project_id, spec=spec,
+                          dag_fallback_bindings=fallback_bindings,
                           dag_slots=[DagSlot(index=i) for i in range(len(spec.objectives))] if spec.dag_parallelism else [],
                           schedule_enabled=spec.auto_schedule,
                           status="ready" if spec.objectives else "planning",
@@ -264,7 +275,7 @@ class MissionService(MissionCognitionMixin, MissionAutonomyMixin, MissionDagMixi
         binding = self._binding(mission)
         if BoundWorker.from_admission(admitted) != binding:
             return self._save(mission, status="blocked", detail="provider_or_connection_changed")
-        worker = spec.worker_transport if self._worker_mode(mission) else None
+        worker = self._worker_transport(mission)
         allocation = self._allocation(mission)
         # Re-read acquired and rejected witnesses before consuming another slot.
         advice = self._execution_advice(mission)

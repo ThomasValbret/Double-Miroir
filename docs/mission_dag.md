@@ -25,9 +25,14 @@ Other independent branches can progress if there is capacity. Uncertain aux
 calls pause admission. No automatic replay of interrupted or effectful runs.
 
 The existing budget envelopes are shared across branches: each initial node
-gets its fixed share; each repair and auxiliary call consumes a separate
-reserved share. No dynamic transfer of unused balances. A rejected candidate
-does not satisfy an edge. Repairs and reviews are scoped by node and attempt.
+gets its fixed share (equal by default, or proportional to owner-supplied
+positive dag_cost_weights); each repair and auxiliary call consumes a separate
+reserved share. No dynamic transfer of unused balances. Up to three owner-approved dag_fallback_transports are bound at creation.
+Before reserving a new run, an unavailable or identity-changed transport may
+be replaced by the next eligible frozen fallback. Each slot persists its
+selected transport and switching receipts. Never switch a reserved or running
+command; never silently upgrade credentials. If no approved transport is
+available, block the node. A rejected candidate does not satisfy an edge. Repairs and reviews are scoped by node and attempt.
 Negative semantic reviews may detect the same underlying defect despite changed
 wording: require exact quotations from both candidates, then stop in review.
 This is advisory model judgment, not a proof of semantic equivalence.

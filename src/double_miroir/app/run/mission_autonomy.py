@@ -51,9 +51,12 @@ class MissionAutonomyMixin:
                            connection_id=mission.bound_connection_id,
                            connection_revision=mission.connection_revision)
 
+    def _worker_transport(self, mission):
+        return mission.spec.worker_transport if self._worker_mode(mission) else None
+
     def _execution_transport(self, mission):
-        if self._worker_mode(mission) and mission.spec.worker_transport is not None:
-            worker = mission.spec.worker_transport
+        worker = self._worker_transport(mission)
+        if worker is not None:
             return self.service._admit_transport(actor=mission.profile_id, provider=worker.provider,
                 model=worker.model, connection_id=worker.connection_id, effort=mission.spec.effort)
         return self._transport(mission.spec, mission.profile_id)
@@ -73,7 +76,10 @@ class MissionAutonomyMixin:
         spec = mission.spec
         if self._objective_attempt(mission):
             return spec.repair_budget_usd / spec.max_repairs
-        return (spec.max_cost_usd - spec.cognition_budget_usd - spec.repair_budget_usd) / len(spec.objectives)
+        execution = spec.max_cost_usd - spec.cognition_budget_usd - spec.repair_budget_usd
+        if spec.dag_cost_weights:
+            return execution * spec.dag_cost_weights[mission.cursor] / sum(spec.dag_cost_weights)
+        return execution / len(spec.objectives)
 
     def _execution_advice(self, mission):
         advice = self._specialist_advice(mission)

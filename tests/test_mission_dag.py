@@ -220,3 +220,50 @@ def test_postgres_dag_forbids_replanning_and_stale_scheduler_toggle():
     with pytest.raises(VersionConflictError):
         svc.set_schedule(owner.id, m.id, m.revision, False)
     assert armed.schedule_enabled
+
+
+def test_postgres_dag_weighted_reservations_and_preapproved_transport_fallback(monkeypatch):
+    from double_miroir.app.run.mission_autonomy import WorkerTransport
+    from double_miroir.adapters.providers.mock_beta import MockBetaProvider
+    dsn, app, owner, svc, m = setup([obj("a", "ok"), obj("b", "ok")],
+        dag_cost_weights=[1, 3], dag_fallback_transports=[WorkerTransport(provider="mock-beta")])
+    original = app._admit_transport
+    def admit(**kwargs):
+        if kwargs["provider"] == "mock-alpha":
+            raise DomainError("primary unavailable")
+        return original(**kwargs)
+    monkeypatch.setattr(app, "_admit_transport", admit)
+    def worker(self, messages, **kwargs):
+        yield from stream_text("ok")
+    monkeypatch.setattr(MockBetaProvider, "stream", worker)
+    result = svc.drive(owner.id, m.id, max_runs=2)
+    assert result.status == "complete" and len(result.run_ids) == 2
+    assert [s.transport_index for s in result.dag_slots] == [1, 1]
+    assert all(len(s.transport_switches) == 1 for s in result.dag_slots)
+    runs = [app.get_run(rid) for rid in result.run_ids]
+    assert all(run.provider == "mock-beta" for run in runs)
+    assert [run.budget.max_cost_usd for run in runs] == pytest.approx([.3, .9])
+    assert result.reserved_cost_usd == pytest.approx(1.2)
+
+
+def test_postgres_dag_never_switches_after_uncertain_command(monkeypatch):
+    from double_miroir.app.run.mission_autonomy import WorkerTransport
+    dsn, app, owner, svc, m = setup([obj("a")],
+        dag_fallback_transports=[WorkerTransport(provider="mock-beta")])
+    def fail(**kwargs):
+        raise RuntimeError("uncertain command")
+    monkeypatch.setattr(app, "send_message", fail)
+    reserved = svc.tick(owner.id, m.id, launch=False)
+    assert reserved.dag_slots[0].status == "dispatching"
+    assert svc.tick(owner.id, m.id, launch=False) == reserved
+    assert reserved.dag_slots[0].transport_index == 0
+    assert not reserved.dag_slots[0].transport_switches
+
+
+def test_dag_cost_weights_are_finite_and_match_nodes():
+    from pydantic import ValidationError
+    base = dict(conversation_id=uuid4(), goal="test", provider="mock-alpha",
+        max_cost_usd=1, dag_parallelism=2, objectives=[obj("a"), obj("b")])
+    for weights in ([1], [1, 0], [1, float("inf")], [1, float("nan")]):
+        with pytest.raises(ValidationError):
+            MissionSpec(**base, dag_cost_weights=weights)

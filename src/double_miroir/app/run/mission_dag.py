@@ -10,10 +10,16 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from double_miroir.domain.errors import DomainError, VersionConflictError
 from double_miroir.domain.states import RunState, TERMINAL_STATES
+
+
+class TransportSwitch(BaseModel):
+    previous: int
+    selected: int
+    reason: str
 
 
 class DagSlot(BaseModel):
@@ -23,6 +29,8 @@ class DagSlot(BaseModel):
     active_run_id: UUID | None = None
     dispatch_key: str | None = None
     detail: str = ""
+    transport_index: int = 0
+    transport_switches: list[TransportSwitch] = Field(default_factory=list)
 
 
 ACTIVE = {"dispatching", "running", "cancelling"}
@@ -67,6 +75,9 @@ class MissionDagMixin:
     def _dag_check_slots(self, mission):
         if [s.index for s in mission.dag_slots] != list(range(len(mission.spec.objectives))):
             raise DomainError("Invalid persisted DAG slot layout")
+        if (len(mission.dag_fallback_bindings) != len(mission.spec.dag_fallback_transports)
+                or any(not 0 <= s.transport_index <= len(mission.dag_fallback_bindings) for s in mission.dag_slots)):
+            raise DomainError("Invalid persisted DAG transport bindings")
         accepted = {s.index for s in mission.dag_slots if s.status == "accepted"}
         witnesses = [a.objective_index for a in mission.acquired]
         if len(witnesses) != len(set(witnesses)) or set(witnesses) != accepted:
@@ -111,7 +122,9 @@ class MissionDagMixin:
                 # The synchronous driver's budget includes already linked runs.
                 capacity = min(capacity, max(0, new_limit - active))
             for index in runnable_indices(mission.spec.objectives, mission.dag_slots)[:capacity]:
-                self._branch(index).tick(actor, mid, launch=False)
+                branch = self._branch(index)
+                if branch.select_transport(actor, mid):
+                    branch.tick(actor, mid, launch=False)
                 mission = self.get(actor, mid)
                 if self._aux_blocked(mission):
                     break
