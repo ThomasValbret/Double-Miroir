@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any, Sequence
 from uuid import UUID
 
@@ -96,6 +97,8 @@ class ContextBuilder:
         attachment_refs: Sequence[dict] = (),
         include_identity_instructions: bool = True,
         token_budget: TokenBudget | None = None,
+        elastic: bool = False,
+        conversation_id: UUID | None = None,
     ) -> ContextAssembly:
         """Assemble context. Frontier §3.3 order is applied by ConversationService
         when building provider messages; this method selects/budget-cuts blocks.
@@ -110,6 +113,9 @@ class ContextBuilder:
         log: list[str] = []
         blocks: list[ContextBlock] = []
         used: dict[str, int] = {b.value: 0 for b in ContextBucket}
+
+        # Collect candidates before distributing elastic data capacity.
+        fit = (lambda bucket, candidates, *_args, **_kwargs: list(candidates)) if elastic else self._fit_bucket
 
         # 1) Instructions (trusted — not untrusted). Identity layers optional.
         instr_parts: list[str] = []
@@ -136,7 +142,7 @@ class ContextBuilder:
         if instr_parts:
             instr_text = "\n".join(instr_parts)
             blocks.extend(
-                self._fit_bucket(
+                fit(
                     ContextBucket.INSTRUCTIONS,
                     [
                         ContextBlock(
@@ -159,7 +165,7 @@ class ContextBuilder:
         if tool_schemas:
             tools_text = "\n".join(tool_schemas)
             blocks.extend(
-                self._fit_bucket(
+                fit(
                     ContextBucket.TOOLS,
                     [
                         ContextBlock(
@@ -189,9 +195,8 @@ class ContextBuilder:
                 log.append(f"evidence: ACL drop source {source.id}")
                 continue
             if (
-                project is not None
-                and source.project_id is not None
-                and source.project_id != project.id
+                source.project_id is not None
+                and source.project_id != (project.id if project else None)
             ):
                 log.append(f"evidence: project ACL drop source {source.id}")
                 continue
@@ -243,7 +248,7 @@ class ContextBuilder:
                 )
             )
         blocks.extend(
-            self._fit_bucket(
+            fit(
                 ContextBucket.EVIDENCE, evidence_blocks, used, log, budget=budget
             )
         )
@@ -266,10 +271,12 @@ class ContextBuilder:
                 continue
             if (
                 mem.project_id is not None
-                and project is not None
-                and mem.project_id != project.id
+                and mem.project_id != (project.id if project else None)
             ):
                 log.append(f"memory: project ACL drop {mem.id}")
+                continue
+            if mem.conversation_id is not None and mem.conversation_id != conversation_id:
+                log.append(f"memory: thread ACL drop {mem.id}")
                 continue
             origin = mem.preference_origin.value
             content = (
@@ -295,7 +302,7 @@ class ContextBuilder:
                 )
             )
         blocks.extend(
-            self._fit_bucket(
+            fit(
                 ContextBucket.MEMORY, memory_blocks, used, log, budget=budget
             )
         )
@@ -323,7 +330,7 @@ class ContextBuilder:
             )
         # Prefer most recent history within budget
         history_blocks = list(reversed(history_blocks))
-        fitted_hist = self._fit_bucket(
+        fitted_hist = fit(
             ContextBucket.HISTORY, history_blocks, used, log, budget=budget
         )
         blocks.extend(reversed(fitted_hist))
@@ -350,6 +357,9 @@ class ContextBuilder:
             seen_artifacts.add(artifact_id)
             try:
                 art = self.artifacts.get(artifact_id, actor=profile.id)
+                if art.project_id is not None and art.project_id != (project.id if project else None):
+                    log.append(f"artifacts: project ACL drop {artifact_id}")
+                    continue
                 pin = pinned.get(artifact_id) or {}
                 version = pin.get("version")
                 if version is None:
@@ -412,10 +422,15 @@ class ContextBuilder:
             except Exception as exc:  # isolation / not found
                 log.append(f"artifacts: skip {artifact_id}: {exc}")
         blocks.extend(
-            self._fit_bucket(
+            fit(
                 ContextBucket.ARTIFACTS, artifact_blocks, used, log, budget=budget
             )
         )
+
+        if elastic:
+            blocks, budget = self._elastic_admission(
+                blocks, used, log, budget=budget, query=memory_query
+            )
 
         # 7) Output reserve — placeholder accounting only
         reserve = budget.output_reserve
@@ -435,6 +450,57 @@ class ContextBuilder:
             assembly_hash=assembly_hash,
             decision_log=log,
         )
+
+    def _elastic_admission(
+        self, candidates: Sequence[ContextBlock], used: dict[str, int],
+        log: list[str], *, budget: TokenBudget, query: str,
+    ) -> tuple[list[ContextBlock], TokenBudget]:
+        """Guarantee each data bucket its initial share, lend unused capacity.
+
+        Instruction/tool/output allocations are never borrowed. No block is
+        silently truncated; original chronological order and provenance survive.
+        """
+        data = (ContextBucket.EVIDENCE, ContextBucket.MEMORY,
+                ContextBucket.HISTORY, ContextBucket.ARTIFACTS)
+        by_bucket = {bucket: [x for x in candidates if x.bucket is bucket]
+                     for bucket in ContextBucket}
+        words = set(re.findall(r"[^\W_]{3,}", query.casefold()))
+
+        def relevance(block: ContextBlock) -> int:
+            return len(words & set(re.findall(r"[^\W_]{3,}", block.content.casefold())))
+
+        by_bucket[ContextBucket.EVIDENCE].sort(key=relevance, reverse=True)
+        by_bucket[ContextBucket.HISTORY].reverse()
+        selected: set[UUID] = set()
+        for bucket in ContextBucket:
+            if bucket is ContextBucket.OUTPUT_RESERVE:
+                continue
+            accepted = self._fit_bucket(bucket, by_bucket[bucket], used, log, budget=budget)
+            selected.update(x.id for x in accepted)
+
+        remaining = sum(budget.for_bucket(x) - used[x.value] for x in data)
+        queues = {bucket: [x for x in by_bucket[bucket] if x.id not in selected]
+                  for bucket in data}
+        while remaining > 0 and any(queues.values()):
+            for bucket in data:
+                if not queues[bucket]:
+                    continue
+                block = queues[bucket].pop(0)
+                if block.token_estimate > remaining:
+                    continue
+                selected.add(block.id)
+                remaining -= block.token_estimate
+                used[bucket.value] += block.token_estimate
+                log.append(f"elastic: lend {block.token_estimate} tokens to {bucket.value}")
+        allocations = {bucket.value: used[bucket.value] for bucket in data}
+        for bucket in data:
+            capacity = max(0, budget.for_bucket(bucket) - allocations[bucket.value])
+            grant = min(remaining, capacity)
+            allocations[bucket.value] += grant
+            remaining -= grant
+        effective = budget.model_copy(update=allocations)
+        log.append(f"elastic: admitted {len(selected)}/{len(candidates)} whole blocks")
+        return [x for x in candidates if x.id in selected], effective
 
     def _fit_bucket(
         self,
