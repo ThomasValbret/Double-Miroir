@@ -86,6 +86,7 @@ class IntentRoute:
                 "research.deep",
                 "research.status",
                 "research.evidence",
+                "research.cancel",
                 "search.cited",
             ):
                 if extra not in names:
@@ -223,6 +224,23 @@ def _heuristic_intent(message: str) -> IntentRoute:
         code = False
         tools = web or code or mem or files
         effect = "negated" if ("sans" in lower or "without" in lower or "ne lance" in lower) else "absent"
+    deep_markers = (
+        "recherche approfondie",
+        "deep research",
+        "enquête",
+        "documentaire",
+        "web_public",
+        "crawl",
+    )
+    deep_hit = next((k for k in deep_markers if k in lower), "")
+    corpus_mode = "none"
+    if "tout le corpus" in lower:
+        corpus_mode = "exhaustive"
+    elif files:
+        corpus_mode = "targeted"
+    elif deep_hit:
+        # Natural / button deep: autorun research.deep via reason + exhaustive.
+        corpus_mode = "exhaustive"
     return IntentRoute(
         recherche_web=web,
         code=code,
@@ -232,8 +250,9 @@ def _heuristic_intent(message: str) -> IntentRoute:
         urgence_outils="haute" if tools else "aucune",
         goal=goal,
         freshness_needed=web,
-        corpus_mode="targeted" if files else ("exhaustive" if "tout le corpus" in lower else "none"),
+        corpus_mode=corpus_mode,
         effect=effect,
+        reason=deep_hit or ("exhaustive" if corpus_mode == "exhaustive" else ""),
     )
 
 

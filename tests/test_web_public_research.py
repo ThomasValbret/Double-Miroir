@@ -85,13 +85,15 @@ def test_deep_research_web_public_sources_and_citations():
         assert src["retrieved_at"]
         assert src["span_id"]
         assert src.get("stub") is False
-        # Span-linked citations exist on evidence entries.
-        cited = [e for e in evidence.list_entries() if e.citation_id]
-        assert cited
-        for entry in cited:
-            cite = evidence.get_citation(entry.citation_id)
-            span = evidence.get_span(cite.span_id)
-            assert span.id == cite.span_id
+        # Retrieval is consulted-only; citations require an explicit claim.
+        consulted = [e for e in evidence.list_entries() if e.tool_name == "research.deep"]
+        assert consulted
+        assert all(e.citation_id is None for e in consulted)
+        span_id = consulted[0].span_id
+        cite = evidence.cite(span_id=span_id, claim="orchestrator advances checkpoints")
+        span = evidence.get_span(cite.span_id)
+        assert span.id == cite.span_id
+        assert cite.claim
     finally:
         set_public_backend(None)
 

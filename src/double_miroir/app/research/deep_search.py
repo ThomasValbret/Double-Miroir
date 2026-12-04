@@ -9,6 +9,7 @@ from uuid import UUID
 from double_miroir.app.research.contradictions import find_contradictions
 from double_miroir.app.research.cost_controls import QUERY_COST_USD, ResearchCostController
 from double_miroir.app.research.coverage import empty_matrix, mark_covered, match_aspects
+from double_miroir.app.research.outcomes import ResearchOutcome, classify_research_outcome
 from double_miroir.app.research.recovery import RecoveryBundle, recover_from_sources
 from double_miroir.app.research.sources import (
     DEFAULT_FAMILIES,
@@ -46,6 +47,8 @@ class DeepResearchResult:
     checkpoints: int = 0
     untrusted: bool = True
     backend: str = "web_public"
+    outcome: ResearchOutcome = ResearchOutcome.TERMINE
+    project_id: UUID | None = None
     recovery: RecoveryBundle | None = None
 
     def build_recovery(self) -> RecoveryBundle:
@@ -112,6 +115,9 @@ class DeepResearchResult:
                 },
                 "checkpoints": self.checkpoints,
                 "evidence_ids": [str(i) for i in self.evidence_ids[:32]],
+                "outcome": self.outcome.value,
+                "project_scoped": self.project_id is not None,
+                "claims": [],  # affirmations only via evidence.cite
             }
 
         recovery = bundle.as_dict()
@@ -124,6 +130,8 @@ class DeepResearchResult:
             "job_id": str(self.job_id),
             "question": self.question,
             "stop_reason": self.stop_reason.value,
+            "outcome": self.outcome.value,
+            "project_scoped": self.project_id is not None,
             "coverage_ratio": self.coverage.coverage_ratio(),
             "aspects": [
                 {"key": a.key, "label": a.label, "required": a.required}
@@ -141,6 +149,7 @@ class DeepResearchResult:
             "backend": self.backend,
             "cost": self.cost,
             "checkpoints": self.checkpoints,
+            "claims": [],
         }
 
 
@@ -161,6 +170,56 @@ class DeepResearchService:
         self.default_budget = budget or ResearchBudget()
         self._results: dict[UUID, DeepResearchResult] = {}
         self._contradictions: list[ResearchContradiction] = []
+        self._cancelled: set[UUID] = set()
+
+    def cancel(self, job_id: UUID) -> dict[str, Any]:
+        """Mark a research job cancelled; durable trails stay readable."""
+        self._cancelled.add(job_id)
+        try:
+            job = self.workers.get(job_id)
+        except Exception:
+            return {
+                "ok": False,
+                "untrusted": True,
+                "tool": "research.cancel",
+                "error": "unknown job",
+                "outcome": ResearchOutcome.ANNULATION.value,
+            }
+        mem = dict(job.working_memory or {})
+        mem["stop_reason"] = StopReason.CANCELLED.value
+        mem["outcome"] = ResearchOutcome.ANNULATION.value
+        terminal = job.status in {WorkerStatus.COMPLETED, WorkerStatus.CANCELLED}
+        if not terminal:
+            try:
+                self.workers.cancel(job_id)
+            except Exception:
+                # Fall back to a non-terminal checkpoint stamp when cancel path rejects.
+                if job.status not in {WorkerStatus.COMPLETED, WorkerStatus.CANCELLED}:
+                    self.workers.checkpoint(
+                        job_id,
+                        working_memory=mem,
+                        cost_usd_used=job.cost_usd_used,
+                        steps_used=job.steps_used,
+                        status=WorkerStatus.CHECKPOINTED,
+                    )
+            else:
+                # Re-stamp working memory on the cancelled job via store update.
+                job = self.workers.get(job_id)
+                self._results.pop(job_id, None)
+        cached = self._results.get(job_id)
+        if cached is not None:
+            cached.stop_reason = StopReason.CANCELLED
+            cached.outcome = ResearchOutcome.ANNULATION
+        return {
+            "ok": True,
+            "untrusted": True,
+            "tool": "research.cancel",
+            "job_id": str(job_id),
+            "stop_reason": StopReason.CANCELLED.value,
+            "outcome": ResearchOutcome.ANNULATION.value,
+            "already_terminal": terminal,
+            "checkpoint_count": len(self.workers.list_checkpoints(job_id)),
+        }
 
     def run(
         self,
@@ -172,6 +231,7 @@ class DeepResearchService:
         budget: ResearchBudget | None = None,
         families: list[str] | None = None,
         job_id: UUID | None = None,
+        cancel_check: Any | None = None,
     ) -> DeepResearchResult:
         assert_untrusted_payload({"query": question}, source="research.deep")
         budget = (budget or self.default_budget).model_copy(deep=True)
@@ -214,19 +274,27 @@ class DeepResearchService:
         source_rows: list[dict[str, Any]] = list(job.working_memory.get("source_rows") or [])
 
         while plan_offset < len(plan):
+            cancelled_now = job.id in self._cancelled or (
+                callable(cancel_check) and bool(cancel_check())
+            )
             stop_reason = evaluate_stop(
                 controller.budget,
                 matrix,
+                cancelled=cancelled_now,
                 new_evidence_count=1,  # evaluated after each step via streak
             )
-            # Only honor coverage/cost stops here; NO_PROGRESS checked after step.
+            # Only honor coverage/cost/cancel stops here; NO_PROGRESS checked after step.
             if stop_reason in {
                 StopReason.COVERAGE_MET,
                 StopReason.MAX_COST,
                 StopReason.MAX_QUERIES,
                 StopReason.MAX_STEPS,
+                StopReason.CANCELLED,
             }:
-                resumable = stop_reason != StopReason.COVERAGE_MET
+                resumable = stop_reason not in {
+                    StopReason.COVERAGE_MET,
+                    StopReason.CANCELLED,
+                }
                 break
 
             step = plan[plan_offset]
@@ -250,17 +318,22 @@ class DeepResearchService:
                 profile_id=profile_id,
                 project_id=project_id,
             ):
-                if source.uri in seen_uris:
+                # Repeated page: same URI consulted once per job.
+                uri_key = (source.uri or "").rstrip("/")
+                if uri_key in seen_uris or source.uri in seen_uris:
                     continue
+                # Consulted only — no automatic citation / claim.
                 entry = self.evidence.record(
                     source=source,
                     span=span,
                     run_id=run_id,
                     tool_name="research.deep",
-                    claim=f"Deep research hit for '{query}' via {family}",
+                    claim="",
                 )
                 evidence_ids.append(entry.id)
                 seen_uris.add(source.uri)
+                if uri_key:
+                    seen_uris.add(uri_key)
                 job.working_memory["seen_uris"] = list(seen_uris)
                 if family not in families_used:
                     families_used.append(family)
@@ -275,16 +348,16 @@ class DeepResearchService:
                         "locator": span.locator,
                         "source_id": str(source.id),
                         "span_id": str(span.id),
-                        "citation_id": (
-                            str(entry.citation_id) if entry.citation_id else None
-                        ),
+                        "citation_id": None,
                         "evidence_id": str(entry.id),
                         "family": meta.get("family") or family,
                         "provider": meta.get("provider"),
                         "stub": bool(meta.get("stub")),
                         "depth": meta.get("depth"),
                         "from_uri": meta.get("from_uri"),
+                        "project_id": str(project_id) if project_id else None,
                         "untrusted": True,
+                        "role": "consulted",
                     }
                 )
 
@@ -308,7 +381,7 @@ class DeepResearchService:
             controller.record_query(cost_usd=QUERY_COST_USD)
             controller.record_progress(new_evidence=new_hits)
 
-            # Detect contradictions among collected claims.
+            # Detect contradictions among collected consulted texts.
             span_triples = []
             for row in claim_rows:
                 try:
@@ -349,6 +422,7 @@ class DeepResearchService:
                 "queries_used": controller.budget.queries_used,
                 "no_progress_streak": controller.budget.no_progress_streak,
                 "seen_uris": list(job.working_memory.get("seen_uris", [])),
+                "project_id": str(project_id) if project_id else None,
             }
             cp = self.workers.checkpoint(
                 job.id,
@@ -360,15 +434,20 @@ class DeepResearchService:
             checkpoints = cp.seq
             job = self.workers.resume(job.id)
 
+            cancelled_now = job.id in self._cancelled or (
+                callable(cancel_check) and bool(cancel_check())
+            )
             stop_reason = evaluate_stop(
                 controller.budget,
                 matrix,
+                cancelled=cancelled_now,
                 new_evidence_count=new_hits,
             )
             if stop_reason is not None:
                 resumable = stop_reason not in {
                     StopReason.COVERAGE_MET,
                     StopReason.COMPLETE,
+                    StopReason.CANCELLED,
                 }
                 break
 
@@ -381,6 +460,18 @@ class DeepResearchService:
         used_stub_only = bool(families_used) and not used_public and any(
             r.get("stub") for r in source_rows
         )
+        outcome = classify_research_outcome(
+            stop_reason,
+            source_count=len(source_rows),
+        )
+        # Partial: budget/no-progress with some sources, or coverage incomplete stop.
+        if (
+            outcome is ResearchOutcome.BUDGET
+            and source_rows
+            and stop_reason is StopReason.NO_PROGRESS
+        ):
+            # Keep budget for hard ceilings; soft no-progress with hits = partielle.
+            outcome = ResearchOutcome.PARTIELLE
         result = DeepResearchResult(
             job_id=job.id,
             question=question,
@@ -393,6 +484,8 @@ class DeepResearchService:
             cost=controller.snapshot(),
             checkpoints=checkpoints,
             backend="web_public" if used_public else ("stub" if used_stub_only else "mixed"),
+            outcome=outcome,
+            project_id=project_id,
         )
         result.build_recovery()
         final_mem = {
@@ -406,9 +499,19 @@ class DeepResearchService:
             "no_progress_streak": controller.budget.no_progress_streak,
             "seen_uris": list(job.working_memory.get("seen_uris", [])),
             "stop_reason": stop_reason.value,
+            "outcome": outcome.value,
             "backend": result.backend,
+            "project_id": str(project_id) if project_id else None,
         }
-        if resumable:
+        if stop_reason is StopReason.CANCELLED:
+            self.workers.checkpoint(
+                job.id,
+                working_memory=final_mem,
+                cost_usd_used=controller.budget.cost_usd_used,
+                steps_used=controller.budget.steps_used,
+                status=WorkerStatus.CHECKPOINTED,
+            )
+        elif resumable:
             self.workers.checkpoint(
                 job.id,
                 working_memory=final_mem,

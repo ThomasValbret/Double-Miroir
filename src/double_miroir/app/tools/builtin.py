@@ -47,14 +47,22 @@ def build_read_tool_stack(*, allow_sensitive: bool = False) -> ReadToolStack:
     registry.register(
         ToolDefinition(
             name="search.cited",
-            version="0.3.0",
-            description="Cited search over the local corpus; returns Source/SourceSpan hits.",
+            version="0.5.0",
+            description=(
+                "Cited search via limited public web (DuckDuckGo/Wikipedia), "
+                "corpus fallback when the engine is down. Hits are consulted only; "
+                "affirmations require evidence.cite."
+            ),
             input_schema={
                 "type": "object",
                 "required": ["query"],
                 "properties": {
                     "query": {"type": "string"},
                     "limit": {"type": "integer", "minimum": 1},
+                    "source": {
+                        "type": "string",
+                        "description": "web_public | corpus (optional force)",
+                    },
                     "run_id": {"type": "string"},
                     "profile_id": {"type": "string"},
                     "project_id": {"type": "string"},
@@ -151,14 +159,21 @@ def build_read_tool_stack(*, allow_sensitive: bool = False) -> ReadToolStack:
             max_chars=int(payload.get("max_chars") or 2000),
         )
 
+    def _research_cancel(payload: dict[str, Any]) -> dict[str, Any]:
+        job_id = _uuid(payload.get("job_id"))
+        if job_id is None:
+            return {"ok": False, "untrusted": True, "error": "job_id required"}
+        return research.cancel(job_id)
+
     registry.register(
         ToolDefinition(
             name="research.deep",
-            version="0.9.1",
+            version="0.9.2",
             description=(
                 "Deep research compact: crawl/search hors prompt, pertinence auto, "
-                "retour = coverage + fact_ledger (clips) + for_llm (résidu). "
-                "Pour le texte d’un span : research.evidence."
+                "retour = coverage + fact_ledger (clips) + for_llm (résidu) + outcome. "
+                "Pour le texte d’un span : research.evidence. "
+                "Citations = evidence.cite seulement."
             ),
             input_schema={
                 "type": "object",
@@ -179,6 +194,21 @@ def build_read_tool_stack(*, allow_sensitive: bool = False) -> ReadToolStack:
             estimated_cost_usd=0.0,
         ),
         handler=_research_deep,
+    )
+    registry.register(
+        ToolDefinition(
+            name="research.cancel",
+            version="0.9.2",
+            description="Cancel a deep-research job; trails stay checkpointed.",
+            input_schema={
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {"job_id": {"type": "string"}},
+            },
+            effect_class=EffectClass.READ,
+            idempotent=True,
+        ),
+        handler=_research_cancel,
     )
     registry.register(
         ToolDefinition(

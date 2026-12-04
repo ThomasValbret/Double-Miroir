@@ -97,6 +97,12 @@ def build_phase6_tool_stack(
             max_chars=int(payload.get("max_chars") or 2000),
         )
 
+    def _research_cancel(payload: dict[str, Any]) -> dict[str, Any]:
+        job_id = _uuid(payload.get("job_id"))
+        if job_id is None:
+            return {"ok": False, "untrusted": True, "error": "job_id required"}
+        return research.cancel(job_id)
+
     def _image_generate(payload: dict[str, Any]) -> dict[str, Any]:
         actor = _uuid(payload.get("profile_id"))
         if actor is None:
@@ -246,6 +252,21 @@ def build_phase6_tool_stack(
             idempotent=True,
         ),
         handler=_research_evidence,
+    )
+    registry.register(
+        ToolDefinition(
+            name="research.cancel",
+            version="0.6.2",
+            description="Cancel a deep-research job; trails stay checkpointed.",
+            input_schema={
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {"job_id": {"type": "string"}},
+            },
+            effect_class=EffectClass.READ,
+            idempotent=True,
+        ),
+        handler=_research_cancel,
     )
     registry.register(
         ToolDefinition(
