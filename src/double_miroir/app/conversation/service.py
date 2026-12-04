@@ -1157,6 +1157,12 @@ class ConversationService:
             project=project,
             history=compile_history,
             current_message=content,
+            adaptation_version=getattr(pack, "adaptation_version", "1") or "1",
+            adaptation_fingerprint=(
+                pack.adaptation_fingerprint()
+                if hasattr(pack, "adaptation_fingerprint")
+                else None
+            ),
         )
         self._packages[package.id] = package
 

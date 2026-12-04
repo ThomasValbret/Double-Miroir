@@ -68,15 +68,33 @@ DEFAULT_FAMILIES: list[str] = ["web_public", "corpus"]
 
 
 def diversify_query_plan(question: str, *, families: list[str] | None = None) -> list[dict[str, Any]]:
-    """Build a round-robin query plan across source families."""
+    """Build a round-robin query plan across source families (host-deterministic).
+
+    Catalog ``research.plan@10.1.0`` documents the LLM schema; the default path
+    stays host-side so simple research never pays for a plan aux. Each step
+    carries prompt meta for tracing without inventing sources.
+    """
+    from double_miroir.app.prompt.catalog import RESEARCH_PLAN_V1
+
     chosen = families or list(DEFAULT_FAMILIES)
     plan: list[dict[str, Any]] = []
     for fam in chosen:
-        plan.append({"family": fam, "query": question})
+        plan.append({"family": fam, "query": question, "gap": "full_question", "stop": "family_round"})
     tokens = [t for t in question.lower().split() if len(t) >= 4][:4]
     for tok in tokens:
         for fam in chosen:
-            plan.append({"family": fam, "query": tok})
+            plan.append(
+                {
+                    "family": fam,
+                    "query": tok,
+                    "gap": f"token:{tok}",
+                    "stop": "token_round",
+                }
+            )
+    meta = RESEARCH_PLAN_V1.meta()
+    meta["mode"] = "host_deterministic"
+    for step in plan:
+        step["prompt_meta"] = dict(meta)
     return plan
 
 
