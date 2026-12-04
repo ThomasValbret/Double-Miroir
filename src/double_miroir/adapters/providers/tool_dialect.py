@@ -10,6 +10,12 @@ import json
 from typing import Any
 
 from double_miroir.adapters.providers.base import CompatibilityPack, ToolCallDelta
+from double_miroir.app.tools.wire import (
+    assert_wire_roundtrip,
+    correlation_report,
+    from_wire_name,
+    to_wire_name,
+)
 
 
 def openai_function_tool(name: str, description: str, parameters: dict[str, Any]) -> dict[str, Any]:
@@ -49,19 +55,23 @@ def prepare_tools_for_pack(
     for name, description, parameters in tools:
         if allowed is not None and name not in allowed:
             continue
+        try:
+            wire = assert_wire_roundtrip(name)
+        except ValueError:
+            continue  # illegal wire name — never offer to the model
         if dialect == "anthropic-tools":
-            out.append(anthropic_tool(name, description, parameters))
+            out.append(anthropic_tool(wire, description, parameters))
         elif dialect in {"gemini-tools", "google-tools"}:
             out.append(
                 {
-                    "name": name,
+                    "name": wire,
                     "description": description,
                     "parameters": parameters or {"type": "object", "properties": {}},
                 }
             )
         else:
             # openai-tools, mistral-tools, ollama-tools, generic → OpenAI wire
-            out.append(openai_function_tool(name, description, parameters))
+            out.append(openai_function_tool(wire, description, parameters))
     return out
 
 
@@ -119,8 +129,38 @@ def continuation_after_tools(
     by call id so two invocations of the same tool stay distinct.
     """
     dialect = pack.tool_dialect
+    report = correlation_report(tool_calls, observations)
     by_id, by_name_queues = _index_observations(tool_calls, observations)
+    # Duplicate call ids must not silently share one observation.
+    if report["duplicate_call_ids"]:
+        for dup in report["duplicate_call_ids"]:
+            by_id[dup] = {
+                "ok": False,
+                "refused": True,
+                "error": f"duplicate tool_call_id '{dup}'",
+                "reason": "duplicate_tool_call_id",
+                "tool": "?",
+                "call_id": dup,
+            }
     messages: list[dict[str, Any]] = []
+
+    def _canonical_name(tc: ToolCallDelta) -> str:
+        try:
+            return from_wire_name(tc.name)
+        except ValueError:
+            return tc.name
+
+    def _wire_name(tc: ToolCallDelta) -> str:
+        try:
+            return to_wire_name(_canonical_name(tc))
+        except ValueError:
+            return tc.name
+
+    def _require_call_id(tc: ToolCallDelta) -> str:
+        cid = (tc.id or "").strip()
+        if not cid:
+            return ""
+        return cid
 
     if dialect == "anthropic-tools":
         content: list[dict[str, Any]] = []
@@ -129,17 +169,28 @@ def continuation_after_tools(
                 args = json.loads(tc.arguments or "{}")
             except json.JSONDecodeError:
                 args = {"raw": tc.arguments}
+            cid = _require_call_id(tc)
             content.append(
                 {
                     "type": "tool_use",
-                    "id": tc.id or tc.name,
-                    "name": tc.name,
+                    "id": cid or f"missing:{_wire_name(tc)}",
+                    "name": _wire_name(tc),
                     "input": args if isinstance(args, dict) else {"value": args},
                 }
             )
         messages.append({"role": "assistant", "content": content, "layer": "assistant_tools"})
         for tc in tool_calls:
-            obs = _observation_for_call(tc, by_id=by_id, by_name_queues=by_name_queues)
+            cid = _require_call_id(tc)
+            if not cid:
+                obs = {
+                    "ok": False,
+                    "refused": True,
+                    "error": "missing tool_call_id",
+                    "reason": "missing_tool_call_id",
+                    "tool": _canonical_name(tc),
+                }
+            else:
+                obs = _observation_for_call(tc, by_id=by_id, by_name_queues=by_name_queues)
             messages.append(
                 {
                     "role": "user",
@@ -147,7 +198,7 @@ def continuation_after_tools(
                     "content": [
                         {
                             "type": "tool_result",
-                            "tool_use_id": tc.id or tc.name,
+                            "tool_use_id": cid or f"missing:{_wire_name(tc)}",
                             "content": json.dumps(obs, ensure_ascii=False, default=str)[:4000],
                         }
                     ],
@@ -164,7 +215,7 @@ def continuation_after_tools(
                 args = {"raw": tc.arguments}
             part: dict[str, Any] = {
                 "functionCall": {
-                    "name": tc.name,
+                    "name": _wire_name(tc),
                     "args": args if isinstance(args, dict) else {"value": args},
                 }
             }
@@ -179,14 +230,24 @@ def continuation_after_tools(
         )
         fn_parts: list[dict[str, Any]] = []
         for tc in tool_calls:
-            obs = _observation_for_call(tc, by_id=by_id, by_name_queues=by_name_queues)
+            cid = _require_call_id(tc)
+            if not cid:
+                obs = {
+                    "ok": False,
+                    "refused": True,
+                    "error": "missing tool_call_id",
+                    "reason": "missing_tool_call_id",
+                    "tool": _canonical_name(tc),
+                }
+            else:
+                obs = _observation_for_call(tc, by_id=by_id, by_name_queues=by_name_queues)
             fn_parts.append(
                 {
                     "functionResponse": {
-                        "name": tc.name,
+                        "name": _wire_name(tc),
                         "response": obs,
                         # Echo call id for local correlation (ignored by Gemini wire).
-                        "id": tc.id or tc.name,
+                        "id": cid or f"missing:{_wire_name(tc)}",
                     }
                 }
             )
@@ -201,10 +262,10 @@ def continuation_after_tools(
             "layer": "assistant_tools",
             "tool_calls": [
                 {
-                    "id": tc.id or f"call_{tc.name}",
+                    "id": _require_call_id(tc) or f"missing:{_wire_name(tc)}",
                     "type": "function",
                     "function": {
-                        "name": tc.name,
+                        "name": _wire_name(tc),
                         "arguments": tc.arguments or "{}",
                     },
                 }
@@ -213,12 +274,22 @@ def continuation_after_tools(
         }
     )
     for tc in tool_calls:
-        obs = _observation_for_call(tc, by_id=by_id, by_name_queues=by_name_queues)
+        cid = _require_call_id(tc)
+        if not cid:
+            obs = {
+                "ok": False,
+                "refused": True,
+                "error": "missing tool_call_id",
+                "reason": "missing_tool_call_id",
+                "tool": _canonical_name(tc),
+            }
+        else:
+            obs = _observation_for_call(tc, by_id=by_id, by_name_queues=by_name_queues)
         messages.append(
             {
                 "role": "tool",
-                "name": tc.name,
-                "tool_call_id": tc.id or f"call_{tc.name}",
+                "name": _wire_name(tc),
+                "tool_call_id": cid or f"missing:{_wire_name(tc)}",
                 "layer": "tool_result",
                 "content": json.dumps(obs, ensure_ascii=False, default=str)[:4000],
             }

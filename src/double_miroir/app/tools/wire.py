@@ -1,0 +1,139 @@
+"""Wire-name + host-identity helpers for the single tool harness.
+
+Canonical tool ids stay dotted (``search.cited``, ``research.deep``). Wire
+translation is identity and reversible. Host identity (run/profile/project)
+is always injected by the host — model-supplied values are overwritten.
+Absent optional fields stay absent (never ``null`` placeholders).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+from uuid import UUID
+
+from double_miroir.adapters.providers.base import ToolCallDelta
+
+# Host-owned keys — never trusted from the model payload.
+HOST_IDENTITY_KEYS = frozenset({"run_id", "profile_id", "project_id"})
+
+# Canonical wire names are dotted (search.cited, code.exec, host.command).
+_WIRE_NAME = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+
+
+def is_legal_wire_name(name: str) -> bool:
+    text = (name or "").strip()
+    return bool(text) and _WIRE_NAME.fullmatch(text) is not None
+
+
+def to_wire_name(canonical: str) -> str:
+    """Map canonical → provider wire (identity; dialects accept dotted names)."""
+    name = (canonical or "").strip()
+    if not is_legal_wire_name(name):
+        raise ValueError(f"illegal wire name: {canonical!r}")
+    return name
+
+
+def from_wire_name(wire: str) -> str:
+    """Map provider wire → canonical (identity, reversible with ``to_wire_name``)."""
+    name = (wire or "").strip()
+    if not is_legal_wire_name(name):
+        raise ValueError(f"illegal wire name: {wire!r}")
+    return name
+
+
+def assert_wire_roundtrip(name: str) -> str:
+    wire = to_wire_name(name)
+    back = from_wire_name(wire)
+    if back != name.strip():
+        raise ValueError(f"non-reversible wire translation for {name!r}")
+    return wire
+
+
+def omit_absent(payload: dict[str, Any]) -> dict[str, Any]:
+    """Drop ``None`` values so absents remain absents (strict schemas stay green)."""
+    return {k: v for k, v in payload.items() if v is not None}
+
+
+def inject_host_identity(
+    payload: dict[str, Any] | None,
+    *,
+    run_id: UUID,
+    profile_id: UUID,
+    project_id: UUID | None,
+) -> dict[str, Any]:
+    """Overwrite host identity; omit ``project_id`` when the thread has none."""
+    out = dict(payload or {})
+    # Strip any model-forged host keys first, then stamp authoritative values.
+    for key in HOST_IDENTITY_KEYS:
+        out.pop(key, None)
+    out["run_id"] = str(run_id)
+    out["profile_id"] = str(profile_id)
+    if project_id is not None:
+        out["project_id"] = str(project_id)
+    return omit_absent(out)
+
+
+def normalize_tool_arguments(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Provider-facing arg aliases → schema fields (``query`` → ``question``)."""
+    out = dict(args)
+    if tool_name == "research.deep":
+        question = str(out.get("question") or "").strip()
+        query = str(out.get("query") or "").strip()
+        if not question and query:
+            out["question"] = query
+    return out
+
+
+def sourced_preload_message(observation: dict[str, Any]) -> dict[str, Any]:
+    """Auto-run / preload results as sourced data — never native tool roles."""
+    blob = json.dumps(observation.get("output") or observation, ensure_ascii=False, default=str)[
+        :4000
+    ]
+    tool = str(observation.get("tool") or "tool")
+    return {
+        "role": "user",
+        "layer": "data",
+        "content": (
+            f"[SOURCED TOOL DATA — {tool} — not a native tool message]\n{blob}"
+        ),
+    }
+
+
+def correlation_report(
+    tool_calls: list[ToolCallDelta],
+    observations: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Detect missing ids, duplicate ids, and orphan observations/calls."""
+    call_ids = [(tc.id or "").strip() for tc in tool_calls]
+    missing_call_ids = [i for i, cid in enumerate(call_ids) if not cid]
+    seen: dict[str, int] = {}
+    duplicate_call_ids: list[str] = []
+    for cid in call_ids:
+        if not cid:
+            continue
+        if cid in seen:
+            if cid not in duplicate_call_ids:
+                duplicate_call_ids.append(cid)
+        else:
+            seen[cid] = 1
+
+    obs_ids = [
+        str(o.get("call_id") or o.get("tool_call_id") or "").strip() for o in observations
+    ]
+    call_id_set = {c for c in call_ids if c}
+    orphan_observations = [oid for oid in obs_ids if oid and oid not in call_id_set]
+    unmatched_calls = [cid for cid in call_id_set if cid not in {o for o in obs_ids if o}]
+    return {
+        "missing_call_ids": missing_call_ids,
+        "duplicate_call_ids": duplicate_call_ids,
+        "orphan_observations": orphan_observations,
+        "unmatched_calls": unmatched_calls,
+        "ok": not (missing_call_ids or duplicate_call_ids or orphan_observations),
+    }
+
+
+def placeholder_differs_from_result(placeholder: str, result: str) -> bool:
+    """Sentinel helper: a tool placeholder must not equal the real result body."""
+    return (placeholder or "").strip() != (result or "").strip()
