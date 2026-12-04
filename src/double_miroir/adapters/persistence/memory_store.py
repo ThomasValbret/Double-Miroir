@@ -35,6 +35,31 @@ class PostgresMemoryStore:
     def __init__(self, pg: Postgres) -> None:
         self.pg = pg
 
+    from contextlib import contextmanager
+
+    @contextmanager
+    def mutation_lock(self, actor):
+        import hashlib
+        key=int.from_bytes(hashlib.sha256(("memory-mutation:"+str(actor)).encode()).digest()[:8],"big",signed=True)
+        conn=self.pg._psycopg.connect(self.pg.dsn,autocommit=True)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_lock(%s)",(key,))
+            yield
+        finally:
+            conn.close()
+
+    def update_lifecycle(self,item,expected):
+        from double_miroir.domain.errors import VersionConflictError
+        rows=self.pg.fetchall("""UPDATE memory_items SET project_id=%s,conversation_id=%s,scope=%s,
+            status=%s,version=%s,provenance=%s::jsonb WHERE id=%s AND profile_id=%s
+            AND version=%s AND purged=false AND forgotten_at IS NULL RETURNING id""",
+            (str(item.project_id) if item.project_id else None,
+             str(item.conversation_id) if item.conversation_id else None,item.scope.value,
+             item.status.value,item.version,json.dumps(item.provenance),str(item.id),str(item.profile_id),expected))
+        if not rows:
+            raise VersionConflictError("Memory changed; reload")
+
     def upsert_item(self, item: MemoryItem) -> None:
         self.pg.execute(
             """
@@ -68,6 +93,7 @@ class PostgresMemoryStore:
               origin = EXCLUDED.origin,
               passage = EXCLUDED.passage,
               conversation_id = EXCLUDED.conversation_id
+            WHERE memory_items.version <= EXCLUDED.version
             """,
             (
                 str(item.id),
