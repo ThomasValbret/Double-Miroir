@@ -57,7 +57,7 @@ from double_miroir.app.usage import apply_usage_to_budget, normalize_usage
 from double_miroir.app.effort import resolve_effort
 from double_miroir.app.conversation.debate import DebateTurn, moderate_debate
 from double_miroir.app.conversation.inference import ChatInferenceConfig, config_from_env
-from double_miroir.app.conversation.context_authority import ContextAuthority
+from double_miroir.app.conversation.context_authority import ContextAuthority, message_digest
 from double_miroir.app.conversation.intake import IntentRoute, run_intake
 from double_miroir.app.conversation import agentic
 from double_miroir.app.conversation.cognition import (
@@ -1604,6 +1604,8 @@ class ConversationService:
                     [str(m.id) for m in history]) + [str(user_msg.id)]
         working["transcript_snapshot"] = {
             "message_ids": snap_ids,
+            **({"message_digests":{str(m.id):message_digest(m) for m in [*history,user_msg]}}
+               if multi_turn is None else {}),
             "user_message_id": str(user_msg.id),
             "content": content,
             "history_count": len(history),
@@ -1822,7 +1824,7 @@ class ConversationService:
                     raise IsolationError("Provider connection scope changed")
                 prov = materialize_provider(self.connections, conn, model=model)
                 if (prov.pack.provider!=run.provider or prov.pack.model!=run.model
-                        or (working.get("endpoint") and conn.base_url!=working["endpoint"])
+                        or conn.base_url!=(working.get("connection_identity") or {}).get("endpoint",conn.base_url)
                         or (working.get("active_pack") or {}).get("tool_dialect") not in {None,prov.pack.tool_dialect}):
                     raise DomainError("Frozen provider identity changed")
                 self._run_bound_providers[run_id] = prov
@@ -1952,7 +1954,10 @@ class ConversationService:
                 return False
             try:
                 self.context_authority.check(run,working,"recovery")
-                profile=self.workspace.get_profile(run.profile_id)
+                profile=(self.chat_store.get_profile(run.profile_id) if self.chat_store is not None
+                         else self.workspace.get_profile(run.profile_id))
+                if profile is None:
+                    return False
                 project=self.workspace.get_project(run.project_id,actor=run.profile_id) if run.project_id else None
                 if working.get("multi_turn"):
                     self.multi_memory.before_dispatch(run,working)
@@ -1993,6 +1998,14 @@ class ConversationService:
                             for o in working.get("tool_observations",[]))
                      or any(m.get("layer") in {"artifacts","artifact","memory"} for m in working.get("provider_messages",[])))
         if not private and run.state in {RunState.PLAN,RunState.VERIFY,RunState.SYNTHESIZE}:
+            # An old checkpoint without transcript digests cannot prove that
+            # its retained prompt is still the visible conversation branch.
+            if (working.get("transcript_snapshot") or {}).get("message_digests") is None:
+                return False
+            try:
+                self.context_authority.check(run,working,"recovery_retained_context")
+            except DomainError:
+                return False
             if boundary=="context_ready" and not self._stream_buffers.get(run_id):
                 return True
             if boundary in {"preloads_complete","native_batch_complete"} and working.get("provider_messages"):
@@ -5153,6 +5166,10 @@ class ConversationService:
         snap["message_ids"] = list(dict.fromkeys(str(user_msg.id) if x==str(_dup_user.id) else x
                                                 for x in snap.get("message_ids", [])))
         snap["user_message_id"] = str(user_msg.id)
+        digests = snap.get("message_digests")
+        if digests is not None:
+            digests.pop(str(_dup_user.id),None)
+            digests[str(user_msg.id)] = message_digest(user_msg)
         self.orchestrator.save_checkpoint(run.id)
         self.orchestrator.journal.append(
             run.id,

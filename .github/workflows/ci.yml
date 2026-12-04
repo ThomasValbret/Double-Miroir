@@ -86,6 +86,7 @@ jobs:
             tests/test_multi_chat_runtime.py \
             tests/test_multi_chat_memory.py \
             tests/test_multi_chat_ui.py \
+            tests/test_live_context_authority.py \
             tests/test_native_model_controls.py \
             tests/test_memory_project_lifecycle.py \
             tests/test_product_audit_ui.py \

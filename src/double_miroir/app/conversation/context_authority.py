@@ -6,12 +6,21 @@ An already transmitted request cannot be recalled.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime, timezone
 from uuid import UUID
 
 from double_miroir.app.memory.policy import resolve_memory_policy, filter_memories_for_policy
 from double_miroir.domain.entities import MemoryScope, MemoryStatus
 from double_miroir.domain.errors import DomainError
+
+
+def message_digest(message):
+    # The role and exact content matter; attaching a run ID or citation metadata
+    # to the same visible message does not change the authorized transcript.
+    return hashlib.sha256(json.dumps([message.role.value,message.content],
+        ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
 
 
 class ContextAuthority:
@@ -26,11 +35,11 @@ class ContextAuthority:
     def policy(self, run, working, phase):
         try:
             conv = self.svc.workspace.get_conversation(run.conversation_id, actor=run.profile_id)
-            if conv.archived or conv.profile_id != run.profile_id or conv.project_id != run.project_id:
-                self._deny(run, phase, "thread_scope_changed")
             project = self.svc.workspace.get_project(run.project_id, actor=run.profile_id) if run.project_id else None
         except DomainError:
             self._deny(run, phase, "thread_or_project_unavailable")
+        if conv.archived or conv.profile_id != run.profile_id or conv.project_id != run.project_id:
+            self._deny(run, phase, "thread_scope_changed")
         if working.get("multi_turn"):
             return self.svc.multi_memory.live_policy(run, working)
         frozen = (working.get("locked_inference") or {}).get("memory_policy") or working.get("memory_policy")
@@ -88,7 +97,7 @@ class ContextAuthority:
             self._deny(run, phase, "connection_unavailable")
         if (not conn.enabled or conn.profile_id not in {None,run.profile_id}
                 or conn.revision != working.get("connection_revision")
-                or (working.get("endpoint") and conn.base_url != working["endpoint"])):
+                or conn.base_url != (working.get("connection_identity") or {}).get("endpoint",conn.base_url)):
             self._deny(run, phase, "connection_changed_or_disabled")
 
     def check(self, run, working, phase):
@@ -98,6 +107,13 @@ class ContextAuthority:
             self.svc.multi_memory.before_dispatch(run, working)
             self.svc.multi_runtime.assert_sources(run.profile_id, run.conversation_id, working["multi_turn"])
             return policy
+        digests = (working.get("transcript_snapshot") or {}).get("message_digests")
+        if digests is not None:
+            current = {str(m.id):message_digest(m) for m in
+                       self.svc.workspace.list_messages(run.conversation_id,actor=run.profile_id)
+                       if str(m.id) in digests}
+            if current != digests:
+                self._deny(run, phase, "transcript_changed_or_hidden")
         bio = (working.get("chat_preferences") or {}).get("biography")
         if bio and (not policy.include_profile or self.svc.chat_preferences.get(run.profile_id)["biography"] != bio):
             self._deny(run, phase, "biography_changed_or_revoked")
@@ -110,10 +126,10 @@ class ContextAuthority:
             try:
                 ids, revisions = self.svc._resolve_source_revisions(actor=run.profile_id,
                     project_id=run.project_id, source_ids=working.get("source_selection", working["source_ids"]))
-                if set(ids) != set(working["source_ids"]) or set(revisions) != set(working.get("source_revisions") or []):
-                    self._deny(run, phase, "source_selection_changed")
             except DomainError:
                 self._deny(run, phase, "source_authority_unavailable")
+            if set(ids) != set(working["source_ids"]) or set(revisions) != set(working.get("source_revisions") or []):
+                self._deny(run, phase, "source_selection_changed")
         # Attachment metadata must come from the authoritative store (including
         # a legacy attachment reference resolved as a corpus source).
         direct = list(working.get("attachment_ids") or [])
