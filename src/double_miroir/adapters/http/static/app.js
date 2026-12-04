@@ -196,6 +196,7 @@
     $("#view-app").hidden = false;
   }
   function showLogin() {
+    window.DMMissions?.reset();
     $("#view-login").hidden = false;
     $("#view-app").hidden = true;
   }
@@ -979,6 +980,7 @@
   }
 
   function openArtifactTab(id) {
+    window.DMMissions?.close();
     $$("nav [data-tab]").forEach((b) => b.classList.remove("active"));
     const tab = document.querySelector('nav [data-tab="canvas"]');
     if (tab) tab.classList.add("active");
@@ -1338,6 +1340,12 @@
     }
   }
 
+  window.DMMissions?.init({ api, state, composerSelection, activateTab });
+  $("#btn-mission-from-chat")?.addEventListener("click", () => {
+    activateTab("missions");
+    window.DMMissions?.newMission($("#chat-input").value);
+  });
+
   // Tabs (+ gear → Réglages)
   function activateTab(name) {
     $$("nav [data-tab], #btn-settings").forEach((b) => b.classList.remove("active"));
@@ -1346,6 +1354,8 @@
     $$("[data-panel]").forEach((p) => {
       p.hidden = p.getAttribute("data-panel") !== name;
     });
+    if (name === "missions") window.DMMissions?.open();
+    else window.DMMissions?.close();
     if (name === "capabilities") refreshCapabilities();
     if (name === "settings") {
       refreshProviders();

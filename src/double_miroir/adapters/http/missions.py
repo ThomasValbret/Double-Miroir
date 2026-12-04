@@ -23,6 +23,9 @@ def mission_routes(service, require_session):
                 if mid is None:
                     result = await run_in_threadpool(svc.list, actor)
                     return JSONResponse([m.model_dump(mode="json") for m in result])
+                if "run_id" in request.path_params:
+                    result = await run_in_threadpool(inspect_run, svc, actor, mid, UUID(request.path_params["run_id"]))
+                    return JSONResponse(result)
                 if request.url.path.endswith("/results"):
                     result = await run_in_threadpool(svc.result_manifest, actor, mid)
                     return JSONResponse(result)
@@ -75,5 +78,32 @@ def mission_routes(service, require_session):
         Route("/missions", endpoint, methods=["GET", "POST"]),
         Route("/missions/{mission_id}", endpoint, methods=["GET"]),
         Route("/missions/{mission_id}/results", endpoint, methods=["GET"], name="mission_results"),
+        Route("/missions/{mission_id}/runs/{run_id}", endpoint, methods=["GET"]),
         Route("/missions/{mission_id}/{action}", endpoint, methods=["POST"]),
     ]
+
+
+def inspect_run(svc, actor, mid, rid):
+    """Read-only supervisor trace. Unlike SSE, never ensure an executor."""
+    mission = svc.get(actor, mid)
+    if rid not in mission.run_ids:
+        raise NotFoundError("Run not linked to this mission")
+    run = svc._run(mission, rid)
+    # No opaque provider messages, prompt internals or raw tool inputs.
+    events = svc.service.events_since(rid)
+    trace = []
+    for e in events:
+        if e.event_type in {"message.token", "message.token_done"}:
+            continue
+        row = {"seq": e.seq, "type": e.event_type,
+               "state": e.state.value if e.state else None}
+        if e.event_type == "tool.observation":
+            row.update(tool=str(e.payload.get("tool") or "")[:120],
+                       ok=bool(e.payload.get("ok")), refused=bool(e.payload.get("refused")))
+        trace.append(row)
+    message = svc._message(mission, run)
+    return {"run_id": str(rid), "state": run.state.value, "provider": run.provider,
+            "model": run.model, "budget": run.budget.model_dump(mode="json"),
+            "events": trace[-100:], "event_count": len(trace),
+            "candidate": ({"message_id": str(message.id), "excerpt": message.content[:12000],
+                           "truncated": len(message.content) > 12000} if message else None)}
