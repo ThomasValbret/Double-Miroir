@@ -577,6 +577,7 @@
     save.addEventListener("click", async () => {
       const content = ta.value.trim();
       if (!content || state.sending || state.activeRunId || state.switching) return;
+      state.sending=true; save.disabled=true;
       setChatError("");
       try {
         const sel = composerSelection();
@@ -605,7 +606,7 @@
         await followRunStream(posted, { skipOptimisticUser: false, edited: true });
       } catch (ex) {
         setChatError(String(ex.message || ex));
-      }
+      } finally {state.sending=false;save.disabled=false;}
     });
     row.appendChild(save);
     row.appendChild(cancel);
@@ -1412,14 +1413,14 @@
 
   async function openMissionChat(conversationId = state.conversationId, projectId = state.projectId) {
     if (!conversationId) return;
-    if (state.sending || state.activeRunId) {
+    if (state.sending || state.activeRunId || state.switching) {
       if (conversationId !== state.conversationId) throw new Error("Un chat est en cours ; terminez-le avant de changer de fil.");
       activateTab("overview");
       return;
     }
     const token = state.token, priorConversation = state.conversationId;
     const msgs = await api(`/conversations/${conversationId}/messages`);
-    if (token !== state.token || priorConversation !== state.conversationId || state.activeRunId) return;
+    if (token !== state.token || priorConversation !== state.conversationId || state.activeRunId || state.sending || state.switching) return;
     if (conversationId !== priorConversation) {
       saveComposerDraft();
       state.conversationId = conversationId;
@@ -1517,7 +1518,7 @@
   });
 
   $("#btn-new-chat")?.addEventListener("click", async () => {
-    if (state.sending || state.activeRunId) { setChatError("Attendez la fin du run ou arrêtez-le avant de changer de fil."); return; }
+    if (state.sending || state.activeRunId || state.switching) { setChatError("Attendez la fin du run ou arrêtez-le avant de changer de fil."); return; }
     saveComposerDraft(); clearPendingAttachments(); hideRail(); clearAgenticStatus();
     if (state.activeEs) {
       try { state.activeEs.close(); } catch {}
@@ -2084,7 +2085,7 @@
   });
 
   $("#project-select")?.addEventListener("change", async (e) => {
-    if (state.sending || state.activeRunId) { e.target.value = state.projectId || ""; setChatError("Attendez la fin du run ou arrêtez-le avant de changer de projet."); return; }
+    if (state.sending || state.activeRunId || state.switching) { e.target.value = state.projectId || ""; setChatError("Attendez la fin du run ou arrêtez-le avant de changer de projet."); return; }
     saveComposerDraft(); hideRail(); clearAgenticStatus();
     state.projectId = e.target.value;
     state.conversationId = null;
@@ -2104,7 +2105,7 @@
 
   $("#project-create-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (state.sending || state.activeRunId) { setChatError("Terminez le run avant de changer de projet."); return; }
+    if (state.sending || state.activeRunId || state.switching) { setChatError("Terminez le run avant de changer de projet."); return; }
     saveComposerDraft();
     const fd = new FormData(e.target);
     const project = await api("/projects", {
