@@ -76,7 +76,8 @@ class MultiChatConfiguration:
         rows=self.pg.fetchall("SELECT revision,config FROM multi_chat_configurations WHERE conversation_id=%s",(str(thread),))
         rev,data=rows[0] if rows else (0,None)
         return {"revision":int(rev),"config":json.loads(data) if isinstance(data,str) else data,
-                "execution_available":False}
+                "execution_available":bool(data and (json.loads(data) if isinstance(data,str) else data).get("memory")=="fresh"),
+                "execution_modes":["fresh"], "requires_transcript_consent":True}
 
     def save(self,actor,thread,revision,config):
         self._owner(actor,thread)

@@ -865,6 +865,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             return _json_error(exc, status)
         # Enrich with effective provider/model from the producing run (not composer state).
         rows: list[dict[str, Any]] = []
+        attribution = (svc.multi_runtime.attribution(sess.profile_id, conversation_id)
+                       if svc.multi_runtime.is_multi(conversation_id) else {})
         for m in messages:
             row = m.model_dump(mode="json")
             if m.run_id is not None:
@@ -878,6 +880,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     } and bool(m.content)
                 except DomainError:
                     pass
+            if m.role.value == "assistant" and str(m.run_id) in attribution:
+                row["speaker"] = attribution[str(m.run_id)]
             rows.append(row)
         return JSONResponse({"messages": rows})
 
@@ -2057,6 +2061,29 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             return _json_error(exc,409 if isinstance(exc,VersionConflictError) else
                 403 if isinstance(exc,IsolationError) else 400)
 
+    async def multi_chat_cycles(request: Request) -> Response:
+        try:
+            actor=_require_session(request,svc).profile_id
+            thread=UUID(request.path_params["conversation_id"])
+            if request.method=="POST":
+                body=await request.json()
+                return JSONResponse(await asyncio.to_thread(svc.multi_runtime.start,actor,thread,body),status_code=201)
+            return JSONResponse({"cycles":await asyncio.to_thread(svc.multi_runtime.list,actor,thread)})
+        except (DomainError,ValueError) as exc:
+            return _json_error(exc,409 if isinstance(exc,VersionConflictError) else 403 if isinstance(exc,IsolationError) else 400)
+
+    async def multi_chat_cycle(request: Request) -> Response:
+        try:
+            actor=_require_session(request,svc).profile_id
+            thread=UUID(request.path_params["conversation_id"])
+            cycle=UUID(request.path_params["cycle_id"])
+            if request.method=="POST":
+                body=await request.json()
+                return JSONResponse(await asyncio.to_thread(svc.multi_runtime.action,actor,thread,cycle,body))
+            return JSONResponse(await asyncio.to_thread(svc.multi_runtime.view,actor,thread,cycle))
+        except (DomainError,ValueError) as exc:
+            return _json_error(exc,409 if isinstance(exc,VersionConflictError) else 403 if isinstance(exc,IsolationError) else 400)
+
     async def chat_usage(request: Request) -> Response:
         try:
             actor = _require_session(request,svc).profile_id
@@ -2683,6 +2710,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/conversations/{conversation_id}/preferences", chat_preferences, methods=["GET","PATCH"]),
         Route("/conversations/{conversation_id}/usage", chat_usage, methods=["GET"]),
         Route("/conversations/{conversation_id}/multi-chat", multi_chat_configuration, methods=["GET","PATCH"]),
+        Route("/conversations/{conversation_id}/multi-chat/cycles", multi_chat_cycles, methods=["GET","POST"]),
+        Route("/conversations/{conversation_id}/multi-chat/cycles/{cycle_id}", multi_chat_cycle, methods=["GET","POST"]),
         Route("/settings/prompts", settings_prompts, methods=["GET", "POST"]),
         Route("/profiles", create_profile, methods=["POST"]),
         Route("/projects", create_project, methods=["POST"]),
