@@ -73,6 +73,38 @@ class PostgresChatStore:
         )
         return account
 
+    def ensure_account_row(self, account: Account) -> Account:
+        """Insert account by email if absent — never overwrite an existing password.
+
+        Used by workspace ``bootstrap_profile`` so conversations/projects can
+        FK to a durable profile under PostgreSQL without going through auth
+        register (which requires a password).
+        """
+        email = account.email.strip().lower()
+        rows = self.pg.fetchall(
+            "SELECT id, email, created_at FROM accounts WHERE email = %s",
+            (email,),
+        )
+        if rows:
+            row = rows[0]
+            return Account(id=UUID(str(row[0])), email=str(row[1]), created_at=row[2])
+        self.pg.execute(
+            """
+            INSERT INTO accounts (id, email)
+            VALUES (%s, %s)
+            ON CONFLICT (email) DO NOTHING
+            """,
+            (str(account.id), email),
+        )
+        again = self.pg.fetchall(
+            "SELECT id, email, created_at FROM accounts WHERE email = %s",
+            (email,),
+        )
+        if again:
+            row = again[0]
+            return Account(id=UUID(str(row[0])), email=str(row[1]), created_at=row[2])
+        return account
+
     def get_account_by_email(self, email: str) -> tuple[Account, str, bool] | None:
         rows = self.pg.fetchall(
             """

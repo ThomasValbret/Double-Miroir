@@ -77,11 +77,13 @@ jobs:
           test -n "${DATABASE_URL}" || { echo "DATABASE_URL required" >&2; exit 1; }
       - name: Migrate empty DB
         run: dm migrate --database-url "$DATABASE_URL"
-      - name: PG durable recipes (compose restart + shared volume)
+      - name: PG durable recipes (compose restart + shared volume + cout fkey)
         run: |
           pytest -q \
             tests/test_realign_sources_durables.py \
-            tests/test_chat_reliability.py
+            tests/test_chat_reliability.py \
+            tests/test_post_129fac8_partie_iv_pg.py \
+            tests/test_realign_lot_cout.py
 
   # --- 13.2 Transport providers A/B locaux + NO_PROXY ---
   transport:

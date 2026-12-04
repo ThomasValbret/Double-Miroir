@@ -108,6 +108,77 @@ ACQUIS: list[tuple[str, str, str]] = [
         "test_adapter_matrix_local_endpoints_capture_bodies",
         "capture-adapter-http",
     ),
+    # --- §12 sentinelles mandat ---
+    (
+        "test_post_129fac8_outils.py",
+        "test_sentinel_orphan_tool_missing_call_id",
+        "tool-orphelin",
+    ),
+    (
+        "test_post_129fac8_outils.py",
+        "test_illegal_wire_name_dropped_from_pack_and_sentinel",
+        "wire-illegal",
+    ),
+    (
+        "test_post_129fac8_outils.py",
+        "test_dialects_openai_anthropic_gemini_correlate_by_call_id",
+        "mauvaise-correlation",
+    ),
+    (
+        "test_post_129fac8_outils.py",
+        "test_sentinel_placeholder_differs_from_result",
+        "placeholder-neq-resultat",
+    ),
+    (
+        "test_realign_lot_memoire.py",
+        "test_alias_oubli_bloque_reintroduction",
+        "oubli-reintroduit",
+    ),
+    (
+        "test_contre_audit_lot4_memoire.py",
+        "test_memory_policy_three_modes_two_projects",
+        "memoire-mal-ciblee",
+    ),
+    (
+        "test_realign_lot_corpus.py",
+        "test_witness_48_of_60_never_fake_100",
+        "couverture-fausse",
+    ),
+    (
+        "test_realign_lot_corpus.py",
+        "test_citations_claim_to_revision_not_auto_consulted",
+        "preuve-non-consultee",
+    ),
+    (
+        "test_realign_lot_budget.py",
+        "test_explicit_32768_capped_to_model_512",
+        "sortie-trop-longue",
+    ),
+    (
+        "test_post_129fac8_outils.py",
+        "test_sentinel_duplicate_tool_call_id",
+        "effet-duplique",
+    ),
+    (
+        "test_chat_reliability.py",
+        "test_unknown_provider_does_not_orphan_user_message",
+        "selection-vide-orphan",
+    ),
+    (
+        "test_post_129fac8_canvas_exec.py",
+        "test_cancel_run_single_assistant_message",
+        "partiel-neq-complet-cancel",
+    ),
+    (
+        "test_lot4_code_executable_assets.py",
+        "test_csv_calc_archive_download_receipt_restart",
+        "artefact-avec-fichier",
+    ),
+    (
+        "test_post_129fac8_partie_iv_pg.py",
+        "test_bootstrap_profile_persists_under_postgres",
+        "bootstrap-pg-durable",
+    ),
 ]
 
 
@@ -145,6 +216,11 @@ _DIRECT = [
         "statuts-terminaux",
         "identite-connexions-a-ne-b",
         "boucle-2-lectures-sse",
+        "couverture-fausse",  # tmp_path
+        "artefact-avec-fichier",  # tmp_path
+        "bootstrap-pg-durable",  # DATABASE_URL
+        "rappel-project-inherit-off",  # déjà rejoué via suite native / fixtures
+        "memoire-mal-ciblee",  # alias du précédent
     }
 ]
 
