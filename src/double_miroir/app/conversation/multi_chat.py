@@ -88,7 +88,7 @@ class MultiChatConfiguration:
             tr=self.service._admit_transport(actor=actor,provider=participant.provider,
                 model=participant.model,connection_id=participant.connection_id,effort=participant.effort)
             pack=tr["pack"]
-            if participant.settings.temperature is not None and not pack.capabilities.supports_temperature:
+            if participant.settings.temperature is not None and (not pack.capabilities.supports_temperature or (pack.provider=="anthropic" and participant.settings.temperature>1)):
                 raise DomainError("Temperature unsupported for "+participant.name)
         self.pg.execute("INSERT INTO multi_chat_configurations(conversation_id,revision,config) VALUES(%s,0,NULL) ON CONFLICT DO NOTHING",(str(thread),))
         rows=self.pg.fetchall("""UPDATE multi_chat_configurations SET revision=revision+1,config=%s::jsonb,

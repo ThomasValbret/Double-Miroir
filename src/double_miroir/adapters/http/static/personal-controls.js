@@ -129,7 +129,7 @@
       $("#chat-usage-out").textContent=fmt("output_tokens");
       $("#chat-usage-cache").textContent=fmt("cache_read_tokens");
       $("#chat-usage-write").textContent=fmt("cache_write_tokens");
-      $("#chat-usage-price").textContent=row.cost_eur==null?"— €":
+      $("#chat-usage-price").textContent=row.cost_eur==null?(row.cost_usd==null?"— €":Number(row.cost_usd).toFixed(4)+" $ · — €"):
         Number(row.cost_eur).toLocaleString("fr-FR",{minimumFractionDigits:4,maximumFractionDigits:4})+" €"+(row.cost_usd_unknown_calls?"*":"");
       $("#chat-usage-note").textContent=(row.legacy_runs?"Historique partiel. ":"")+
         (row.cost_eur==null?"Taux EUR ou coût indisponible. ":"Estimé · taux "+row.fx_date+". ")+

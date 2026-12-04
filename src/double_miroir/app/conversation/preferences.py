@@ -108,7 +108,7 @@ class ChatPreferences:
             return {}
         thread = self.get(actor,conv.id)
         profile = self.get(actor)
-        if thread["temperature"] is not None and not pack.capabilities.supports_temperature:
+        if thread["temperature"] is not None and (not pack.capabilities.supports_temperature or (pack.provider=="anthropic" and thread["temperature"]>1)):
             raise DomainError("Temperature unsupported by selected model; reset the override")
         return {"thread_revision":thread["revision"],"profile_revision":profile["revision"],
                 **{k:thread[k] for k in ThreadPreferences.model_fields},
