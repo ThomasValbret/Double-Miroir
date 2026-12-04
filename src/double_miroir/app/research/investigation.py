@@ -3,8 +3,22 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
+from contextvars import ContextVar
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from double_miroir.domain.entities import CoverageAspect
+
+ENGINE_TRACE: ContextVar[list | None] = ContextVar("research_engine_trace",default=None)
+CANCEL_CHECK: ContextVar[object] = ContextVar("research_cancel_check",default=None)
+
+def trace_engine(engine,status):
+    trace=ENGINE_TRACE.get()
+    if trace is not None:
+        trace.append({"engine":engine,"status":status})
+
+def check_cancel():
+    check=CANCEL_CHECK.get()
+    if callable(check) and check():
+        raise InterruptedError("research cancelled")
 
 STOP = set(("avec sans pour dans chez depuis entre quels quelles quel quelle comment pourquoi "
             "faire faites recherche approfondie cherche chercher enquete etude etudes sur les des "
@@ -40,7 +54,7 @@ def aspects_for(question, max_aspects=6):
 def matched_aspects(text, aspects):
     words=tokens(text)
     return [a for a in aspects if tokens(a.label) and
-            len(words & tokens(a.label)) >= max(1,(len(tokens(a.label))+1)//2)]
+            len(words & tokens(a.label)) >= max(min(2,len(tokens(a.label))),(len(tokens(a.label))+1)//2)]
 
 def canonical_url(uri):
     try:
@@ -77,7 +91,11 @@ def duplicate_text(text, previous):
         if digest==content_digest(other):
             return True
         old=tokens(other)
-        if len(words)>=12 and len(old)>=12 and len(words & old)/len(words | old)>=.9:
+        # Differences in numeric values and negation may be the very conflict
+        # we seek. Never collapse such passages as near-duplicates.
+        sensitive = lambda value: re.findall(r"\b(?:\d+(?:[.,]\d+)?|not|never|no|pas|jamais|sans|aucun|aucune)\b",value.casefold())
+        if (len(words)>=12 and len(old)>=12 and len(words & old)/len(words | old)>=.9
+                and sensitive(text)==sensitive(other)):
             return True
     return False
 

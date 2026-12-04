@@ -58,3 +58,40 @@ def test_cancel_before_query(monkeypatch):
     res=svc.run("Atlas",families=["web_public"],cancel_check=lambda:True)
     assert res.outcome.value=="annulation" and not res.query_log
     assert svc.workers.get(res.job_id).status.value=="cancelled"
+
+
+def test_public_engine_status_distinguishes_empty_from_failure(monkeypatch):
+    from double_miroir.app.research.web_public import PublicWebBackend, set_public_backend
+    from double_miroir.app.research.investigation import ENGINE_TRACE
+    for status,expected in [(503,"unavailable"),(200,"empty")]:
+        def fetch(url):
+            if "duckduckgo" in url:
+                return status,"text/html","No results" if status==200 else "error"
+            return status,"application/json",'["q",[],[],[]]' if status==200 else "error"
+        backend=PublicWebBackend(fetch_fn=fetch,allow_network=False,stub_fallback=False)
+        set_public_backend(backend)
+        try:
+            res=DeepResearchService().run("Atlas latency",families=["web_public"],
+                budget=ResearchBudget(max_queries=2))
+            assert res.query_log[0]["status"]==expected
+            assert res.investigation["detail"]==("engine_unavailable" if status==503 else "no_sources")
+        finally:
+            set_public_backend(None)
+
+def test_citation_requires_exact_read_and_scope():
+    from uuid import uuid4
+    from double_miroir.app.tools.builtin import build_read_tool_stack
+    stack=build_read_tool_stack()
+    owner,run=uuid4(),uuid4()
+    source,span=page("https://example.org/a","Atlas latency measured 45 milliseconds.",profile_id=owner)
+    stack.evidence.record(source=source,span=span,run_id=run,tool_name="research.deep")
+    identity={"run_id":str(run),"profile_id":str(owner)}
+    payload={**identity,"span_id":str(span.id),"claim":"Atlas latency was 45 ms.",
+             "quote":"45 milliseconds"}
+    assert not stack.invoker.invoke("evidence.cite",payload,run_id=run).output["ok"]
+    exposed=stack.invoker.invoke("research.evidence",{**identity,"span_id":str(span.id)},run_id=run).output
+    assert exposed["ok"]
+    assert not stack.invoker.invoke("evidence.cite",{**payload,"quote":"99 milliseconds"},run_id=run).output["ok"]
+    citation=stack.invoker.invoke("evidence.cite",payload,run_id=run).output
+    assert citation["ok"] and citation["verification"]=="exact_quote_only"
+    assert not stack.invoker.invoke("evidence.cite",{**payload,"run_id":str(uuid4())},run_id=uuid4()).output["ok"]

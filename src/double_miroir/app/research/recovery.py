@@ -216,6 +216,7 @@ class RecoveryBundle:
                     "span_id": fact.span_id,
                     "citation_id": fact.citation_id,
                     "clip": clip,
+                    "verification": "candidate_only",
                     "stub": fact.stub,
                 }
             )
@@ -243,7 +244,7 @@ class RecoveryBundle:
             "mode": "relevant_residual_only",
             "instruction": (
                 "Budget contexte serré : trancher uniquement ce résidu pertinent. "
-                "Les faits auto-scorés sont dans fact_ledger (clips). "
+                "Les passages candidats auto-scorés sont dans fact_ledger (clips), non vérifiés. "
                 "Pour plus de texte : research.evidence(span_id=…). "
                 "Ne pas redemander le crawl brut."
             ),

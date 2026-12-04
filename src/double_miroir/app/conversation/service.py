@@ -175,6 +175,7 @@ class ConversationService:
         if hasattr(self.memory, "bind_embeddings"):
             self.memory.bind_embeddings(self.embeddings)
         self.tools = tools or build_read_tool_stack()
+        self.tools.research.cancel_run_check = lambda rid: self.orchestrator.get(rid).cancel_requested
         # Share one ArtifactManager across tools, context, and the code canvas.
         if artifacts is not None:
             self.artifacts = artifacts
@@ -4598,6 +4599,12 @@ class ConversationService:
                 payload={"chars": len(rewritten), "reason": run.state.value},
             )
         citation_refs = self._collect_citation_refs(run_id)
+        # Convert only accepted citation markers, not model-invented IDs.
+        for ref in citation_refs:
+            marker = "[cite:" + str(ref["citation_id"]) + "]"
+            rewritten = rewritten.replace(marker, "[^" + str(ref["index"]) + "]")
+        import re as _citation_re
+        rewritten = _citation_re.sub(r"\[cite:[0-9a-fA-F-]{36}\]", "[citation non vérifiée]", rewritten)
         working = self.orchestrator.working_memory(run_id)
         lineage_kind = str(working.get("lineage_kind") or "")
         parent_message_id = None
@@ -4846,6 +4853,7 @@ class ConversationService:
             return []
         refs: list[dict[str, Any]] = []
         seen_spans: set[UUID] = set()
+        text = self._stream_buffers.get(run_id, "")
         for entry in evidence.list_entries(run_id=run_id):
             # Footnotes require a claim-bearing citation (not mere consultation).
             if entry.citation_id is None:
@@ -4861,6 +4869,12 @@ class ConversationService:
             claim = (citation.claim or "").strip()
             if not claim:
                 continue
+            if entry.tool_name == "evidence.cite":
+                marker = "[cite:" + str(citation.id) + "]"
+                # A proposed citation is not a final claim. Both the exact
+                # assertion and adjacent marker must occur in the answer.
+                if claim + " " + marker not in text and claim + marker not in text:
+                    continue
             seen_spans.add(entry.span_id)
             refs.append(
                 {
@@ -4876,6 +4890,7 @@ class ConversationService:
                     "revision": (source.metadata or {}).get("revision")
                     or (source.metadata or {}).get("digest"),
                     "tool_name": entry.tool_name,
+                    "verification": "exact_quote_only" if entry.tool_name == "evidence.cite" else "legacy_claim",
                     "untrusted": True,
                 }
             )

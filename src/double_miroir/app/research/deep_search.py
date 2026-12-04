@@ -11,7 +11,7 @@ from double_miroir.app.research.cost_controls import QUERY_COST_USD, ResearchCos
 from double_miroir.app.research.coverage import empty_matrix, mark_covered
 from double_miroir.app.research.investigation import (
     aspects_for, matched_aspects, canonical_url, content_digest, duplicate_text,
-    assessment, coverage_ready, next_step, source_quality,
+    assessment, coverage_ready, next_step, source_quality, ENGINE_TRACE, CANCEL_CHECK,
 )
 from double_miroir.app.research.outcomes import ResearchOutcome, classify_research_outcome
 from double_miroir.app.research.recovery import RecoveryBundle, recover_from_sources
@@ -184,8 +184,8 @@ class DeepResearchService:
         self.costs = cost_tracker or CostTracker()
         self.default_budget = budget or ResearchBudget()
         self._results: dict[UUID, DeepResearchResult] = {}
-        self._contradictions: list[ResearchContradiction] = []
         self._cancelled: set[UUID] = set()
+        self.cancel_run_check = None
 
     def cancel(self, job_id: UUID) -> dict[str, Any]:
         """Mark a research job cancelled; durable trails stay readable."""
@@ -262,7 +262,7 @@ class DeepResearchService:
                 raise PolicyDeniedError("Research job is outside the authorized scope")
             if job.goal != question:
                 raise PolicyDeniedError("Resume must use the original research question")
-            if job.status is WorkerStatus.COMPLETED:
+            if job.status in {WorkerStatus.COMPLETED, WorkerStatus.CANCELLED}:
                 cached = self.get_result(job_id)
                 if cached is not None:
                     return cached
@@ -311,7 +311,9 @@ class DeepResearchService:
         def cancelled():
             return (job.id in self._cancelled or
                     self.workers.get(job.id).status is WorkerStatus.CANCELLED or
-                    (callable(cancel_check) and bool(cancel_check())))
+                    (callable(cancel_check) and bool(cancel_check())) or
+                    (run_id is not None and callable(self.cancel_run_check)
+                     and bool(self.cancel_run_check(run_id))))
 
         while plan_offset < len(plan):
             stop_reason = StopReason.CANCELLED if cancelled() else controller.budget.would_exceed()
@@ -349,11 +351,17 @@ class DeepResearchService:
             relevant_hits = 0
             duplicate_hits = 0
             failed = False
+            trace = []
+            token = ENGINE_TRACE.set(trace)
+            cancel_token = CANCEL_CHECK.set(cancelled)
             try:
                 rows = search_family(family, query, profile_id=profile_id, project_id=project_id)
             except Exception:
                 rows = []
                 failed = True
+            finally:
+                ENGINE_TRACE.reset(token)
+                CANCEL_CHECK.reset(cancel_token)
             controller.record_query(cost_usd=QUERY_COST_USD)
             for source, span in rows:
                 if cancelled():
@@ -428,8 +436,11 @@ class DeepResearchService:
                 )
 
             plan_offset += 1
+            statuses = [item["status"] for item in trace]
+            query_status = ("unavailable" if failed or (statuses and all(x=="unavailable" for x in statuses))
+                            else "hits" if rows else "empty")
             query_log.append({"family": family, "query": query, "gap": step.get("gap", ""),
-                              "status": "unavailable" if failed else "hits" if rows else "empty",
+                              "status": query_status, "engine_trace": trace,
                               "new_sources": new_hits, "new_relevant": relevant_hits,
                               "duplicates": duplicate_hits})
             controller.record_progress(new_evidence=relevant_hits if family == "web_public" else new_hits)
@@ -699,14 +710,14 @@ class DeepResearchService:
             }
 
     def get_result(self, job_id: UUID) -> DeepResearchResult | None:
-        cached = self._results.get(job_id)
-        if cached is not None:
-            return cached
         job = self.workers.get(job_id)
+        cached = self._results.get(job_id)
+        if cached is not None and job.status is not WorkerStatus.CANCELLED:
+            return cached
         mem = job.working_memory or {}
-        if not mem.get("stop_reason") or not mem.get("matrix"):
-            return None
         cancelled = job.status is WorkerStatus.CANCELLED
+        if not mem.get("matrix") or (not mem.get("stop_reason") and not cancelled):
+            return cached if cancelled else None
         return DeepResearchResult(
             job_id=job.id, question=job.goal,
             stop_reason=StopReason.CANCELLED if cancelled else StopReason(mem["stop_reason"]),
