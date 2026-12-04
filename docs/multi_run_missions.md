@@ -36,3 +36,10 @@ semantic acceptance, model-authored plan proposals, delegation, UI, and recovery
 of orphan admission without a committed command remain future work.
 
 Tests use mock-alpha and PostgreSQL; no paid calls.
+
+Additional guards: accepted witnesses retain a content hash; an unfinished terminal
+message is finalized by the run engine before acceptance. The connection identity
+and revision plus the admitted provider/model are checked at dispatch and linkage.
+Pending non-read receipts block progression; any observed non-read receipt requires
+operator review instead of exact-output auto-acceptance. This covers receipts linked
+to a run, not arbitrary external effects or a provider-side reconciliation oracle.

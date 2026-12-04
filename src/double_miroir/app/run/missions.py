@@ -5,6 +5,7 @@ dispatch reservation. A run's successful transport is not mission success.
 """
 from __future__ import annotations
 
+from hashlib import sha256
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -41,6 +42,7 @@ class Acquired(BaseModel):
     objective_index: int
     run_id: UUID
     message_id: UUID
+    content_hash: str
     accepted_by: Literal["operator", "exact_output"]
     note: str = ""
 
@@ -65,6 +67,7 @@ class Mission(BaseModel):
     detail: str = ""
     bound_provider: str
     bound_model: str
+    bound_connection_id: UUID | None = None
     connection_revision: int | None = None
 
 
@@ -103,6 +106,7 @@ class MissionService:
         pack, conn = admitted["pack"], admitted["conn"]
         mission = Mission(profile_id=actor, project_id=conv.project_id, spec=spec,
                           bound_provider=pack.provider, bound_model=pack.model,
+                          bound_connection_id=conn.id if conn is not None else None,
                           connection_revision=int(conn.revision) if conn is not None else None)
         self.pg.execute(
             "INSERT INTO missions (id, profile_id, conversation_id, revision, snapshot) "
@@ -168,13 +172,24 @@ class MissionService:
         for witness in mission.acquired:
             run = self._run(mission, witness.run_id)
             message = self._message(mission, run)
-            if message is None or message.id != witness.message_id:
+            if (message is None or message.id != witness.message_id
+                    or sha256(message.content.encode()).hexdigest() != witness.content_hash):
                 raise DomainError("An accepted witness was removed or superseded; mission cannot advance")
 
     def _link(self, mission: Mission, run_id: UUID) -> Mission:
         run = self._run(mission, run_id)
         if run.goal != self._prompt(mission):
             raise IsolationError("Mission command does not match reserved objective")
+        cp = self.store.get_run_checkpoint(run.checkpoint_id) if run.checkpoint_id else None
+        work = cp.working_memory if cp is not None else {}
+        expected_conn = str(mission.bound_connection_id) if mission.bound_connection_id else None
+        if ((run.provider, run.model) != (mission.bound_provider, mission.bound_model)
+                or work.get("connection_id") != expected_conn
+                or work.get("connection_revision") != mission.connection_revision
+                or cp is None or cp.run_id != run.id):
+            return self._save(mission, status="blocked", active_run_id=run.id,
+                              run_ids=[*mission.run_ids, run.id],
+                              detail="admitted_transport_mismatch")
         return self._save(mission, status="running", active_run_id=run.id,
                           run_ids=[*mission.run_ids, run.id], detail="")
 
@@ -184,8 +199,8 @@ class MissionService:
         admitted = self._transport(spec, mission.profile_id)
         pack, conn = admitted["pack"], admitted["conn"]
         revision = int(conn.revision) if conn is not None else None
-        if (pack.provider, pack.model, revision) != (
-                mission.bound_provider, mission.bound_model, mission.connection_revision):
+        if (pack.provider, pack.model, conn.id if conn is not None else None, revision) != (
+                mission.bound_provider, mission.bound_model, mission.bound_connection_id, mission.connection_revision):
             return self._save(mission, status="blocked", detail="provider_or_connection_changed")
         allocation = spec.max_cost_usd / len(spec.objectives)
         if mission.reserved_cost_usd + allocation > spec.max_cost_usd + 1e-9:
@@ -209,17 +224,37 @@ class MissionService:
             # A committed command can still be reconciled by the next tick.
             return self.get(mission.profile_id, mission.id)
         linked = self._link(reserved, run.id)
-        if launch:
+        if launch and linked.status == "running":
             self.service.ensure_executor(run.id)
         return linked
 
     def _accept(self, mission, run, message, *, by, note=""):
         witness = Acquired(objective_index=mission.cursor, run_id=run.id, message_id=message.id,
+                           content_hash=sha256(message.content.encode()).hexdigest(),
                            accepted_by=by, note=note)
         next_cursor = mission.cursor + 1
         return self._save(mission, acquired=[*mission.acquired, witness], cursor=next_cursor,
                           active_run_id=None, dispatch_key=None, detail="",
                           status="complete" if next_cursor == len(mission.spec.objectives) else "ready")
+
+    def _effects(self, run_id):
+        rows = self.pg.fetchall(
+            "SELECT receipt FROM durable_tool_receipts WHERE run_id=%s "
+            "AND receipt->>'effect_class' <> 'read'", (str(run_id),))
+        return [row[0] for row in rows]
+
+    def _review_exact(self, mission):
+        run = self._run(mission, mission.active_run_id)
+        effects = self._effects(run.id)
+        if any(e.get("status") == "pending" for e in effects):
+            return self._save(mission, status="blocked", detail="effect_reconciliation_required")
+        message = self._message(mission, run)
+        obj = mission.spec.objectives[mission.cursor]
+        # An output equality oracle does not validate effects on the outside world.
+        if not effects and message is not None and obj.exact_output is not None and message.content == obj.exact_output:
+            self._check_acquired(mission)
+            return self._accept(mission, run, message, by="exact_output")
+        return mission
 
     def tick(self, actor: UUID, mission_id: UUID, *, launch: bool = True) -> Mission:
         mission = self.get(actor, mission_id)
@@ -233,7 +268,7 @@ class MissionService:
                     or command["conversation_id"] != mission.spec.conversation_id):
                 raise IsolationError("Mission command scope mismatch")
             linked = self._link(mission, command["run_id"])
-            if launch:
+            if launch and linked.status == "running":
                 self.service.ensure_executor(linked.active_run_id)
             return linked
         if mission.status == "cancelling":
@@ -245,6 +280,8 @@ class MissionService:
             if launch:
                 self.service.ensure_executor(run.id)
             return mission
+        if mission.status == "review":
+            return self._review_exact(mission)
         if mission.status != "running":
             return mission
         run = self._run(mission, mission.active_run_id)
@@ -252,17 +289,23 @@ class MissionService:
             if launch and run.state not in {RunState.WAITING_FOR_INPUT, RunState.APPROVAL_REQUIRED}:
                 self.service.ensure_executor(run.id)
             return mission
+        # COMPLETE may be persisted immediately before the assistant message.
+        # Recover finalization through the run's existing exclusive executor.
+        if run.state == RunState.COMPLETE and not run.assistant_message_id:
+            if launch:
+                self.service.ensure_executor(run.id)
+            return mission
         actual = mission.settled_cost_usd + run.budget.cost_usd_used
+        if any(e.get("status") == "pending" for e in self._effects(run.id)):
+            return self._save(mission, status="blocked", detail="effect_reconciliation_required",
+                              settled_cost_usd=actual)
         message = self._message(mission, run)
         if message is None or run.budget.cost_usd_used > run.budget.max_cost_usd + 1e-9:
             return self._save(mission, status="blocked", detail=f"run_{run.state.value.lower()}_not_accepted",
                               settled_cost_usd=actual)
         review = self._save(mission, status="review", settled_cost_usd=actual,
                             detail="awaiting_criterion_validation")
-        obj = review.spec.objectives[review.cursor]
-        if obj.exact_output is not None and message.content == obj.exact_output:
-            return self._accept(review, run, message, by="exact_output")
-        return review
+        return self._review_exact(review)
 
     def drive(self, actor: UUID, mission_id: UUID, *, max_runs: int = 1) -> Mission:
         """Bounded synchronous driver. No detached scheduler, no implicit retries."""
@@ -275,7 +318,7 @@ class MissionService:
             run = self._run(mission, mission.active_run_id)
             if run.state in {RunState.WAITING_FOR_INPUT, RunState.APPROVAL_REQUIRED}:
                 return mission
-            if run.state not in TERMINAL_STATES:
+            if run.state not in TERMINAL_STATES or (run.state == RunState.COMPLETE and not run.assistant_message_id):
                 for _event in self.service.stream_run(run.id):
                     pass
             mission = self.tick(actor, mission_id, launch=False)
@@ -294,6 +337,8 @@ class MissionService:
         message = self._message(mission, run)
         if message is None:
             raise DomainError("No current successful message to accept")
+        if any(e.get("status") == "pending" for e in self._effects(run.id)):
+            raise DomainError("Reconcile pending external effects before acceptance")
         return self._accept(mission, run, message, by="operator", note=note)
 
     def revise(self, actor: UUID, mission_id: UUID, revision: int, objectives: list[Objective]) -> Mission:

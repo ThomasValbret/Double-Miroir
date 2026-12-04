@@ -108,3 +108,52 @@ def test_postgres_mission_never_accepts_failed_run(monkeypatch):
     assert blocked.status == "blocked" and blocked.cursor == 0
     assert not blocked.acquired
     assert svc.tick(owner.id, m.id) == blocked
+
+
+def test_postgres_mission_waits_for_finalization_and_never_replays(monkeypatch):
+    from double_miroir.domain.states import RunState
+    dsn, a, owner, conv, spec = _setup()
+    svc = MissionService(a)
+    m = svc.create(owner.id, spec)
+    started = svc.tick(owner.id, m.id, launch=False)
+    list(a.stream_run(started.active_run_id))
+    run = a.get_run(started.active_run_id)
+    assert run.state == RunState.COMPLETE and run.assistant_message_id is not None
+    a.chat_store.upsert_run(run.model_copy(update={"assistant_message_id": None}))
+    assert svc.tick(owner.id, m.id, launch=False).status == "running"
+    a.chat_store.upsert_run(run)
+    assert svc.tick(owner.id, m.id, launch=False).status == "review"
+
+
+def test_postgres_mission_pending_effect_blocks_acceptance():
+    from double_miroir.domain.receipts import EffectClass
+    dsn, a, owner, conv, spec = _setup()
+    svc = MissionService(a)
+    m = svc.create(owner.id, spec)
+    started = svc.tick(owner.id, m.id, launch=False)
+    list(a.stream_run(started.active_run_id))
+    a.tools.ledger.begin(idempotency_key=f"{started.active_run_id}:uncertain",
+        tool_name="external-witness", effect_class=EffectClass.WRITE_EXTERNAL, payload={})
+    result = svc.tick(owner.id, m.id, launch=False)
+    assert result.status == "blocked" and result.detail == "effect_reconciliation_required"
+    assert result.cursor == 0 and not result.acquired
+
+
+def test_postgres_mission_exact_output_review_is_recoverable():
+    dsn, a, owner, conv, spec = _setup()
+    svc = MissionService(a)
+    m = svc.create(owner.id, spec)
+    started = svc.tick(owner.id, m.id, launch=False)
+    list(a.stream_run(started.active_run_id))
+    # Derive the deterministic mock witness, then construct the state of a
+    # crash between publishing REVIEW and committing the exact acceptance.
+    run = a.get_run(started.active_run_id)
+    message = svc._message(started, run)
+    assert message is not None
+    plan = started.spec.model_copy(deep=True)
+    plan.objectives[0].exact_output = message.content
+    review = svc._save(started, status="review", spec=plan)
+    recovered = svc.tick(owner.id, m.id, launch=False)
+    assert recovered.cursor == 1 and recovered.status == "ready"
+    assert recovered.acquired[0].accepted_by == "exact_output"
+    assert recovered.acquired[0].content_hash
