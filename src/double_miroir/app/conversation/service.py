@@ -58,6 +58,7 @@ from double_miroir.app.effort import resolve_effort
 from double_miroir.app.conversation.debate import DebateTurn, moderate_debate
 from double_miroir.app.conversation.inference import ChatInferenceConfig, config_from_env
 from double_miroir.app.conversation.intake import IntentRoute, run_intake
+from double_miroir.app.conversation import agentic
 from double_miroir.app.conversation.cognition import (
     choose_method, method_card, observe as cognitive_observe,
     PLAN_PROMPT, CRITIC_PROMPT, parse_advice, advice_message,
@@ -266,6 +267,7 @@ class ConversationService:
         self._commands = chat_store if chat_store is not None else InMemoryCommandStore()
         self._ensure_memory_recall_tool()
         self._ensure_observation_read_tool()
+        self.tools.registry.register(agentic.definition(), lambda payload: agentic.handle(self, payload))
         # Lot 4: merge sandbox/workspace tools onto the same chat registry + receipts.
         self.execution = execution or self._wire_execution_tools()
         self._execution_stack = self.execution
@@ -1603,6 +1605,7 @@ class ConversationService:
             "enable_rewrite": self.inference.enable_rewrite,
             "enable_intake_aux": self.inference.enable_intake_aux,
             "enable_cognitive_aux": self.inference.enable_cognitive_aux,
+            "enable_native_delegation": self.inference.enable_native_delegation,
             "enable_research_planner": self.inference.enable_research_planner,
             "enable_compaction": self.inference.enable_compaction,
             "enable_async_memory": self.inference.enable_async_memory
@@ -1806,6 +1809,8 @@ class ConversationService:
         run = self.orchestrator.get(run_id)
         working = self.orchestrator.working_memory(run_id)
         authorize_worker_tool(working, run, definition, payload, self.tools.evidence)
+        if definition.name == agentic.TOOL:
+            agentic.authorize(working, run, payload)
         if mode_from_route(str(working.get("command_route") or "")) in PRODUCTION_MODES:
             from double_miroir.sandboxd.isolation import generated_code_execution_status
             from double_miroir.domain.errors import PolicyDeniedError
@@ -2156,6 +2161,18 @@ class ConversationService:
         working["cognitive"] = choose_method(
             message, intent, str(locked.get("effort") or working.get("effort") or "auto"),
             enabled=bool(locked.get("enable_cognitive_aux", self.inference.enable_cognitive_aux)))
+        working["agentic_route"] = agentic.select_route(message, intent, working["cognitive"],
+            str(locked.get("effort") or working.get("effort") or "auto"),
+            enabled=bool(locked.get("enable_native_delegation", False)),
+            route=str(working.get("command_route") or ""),
+            temporary=bool((working.get("memory_policy") or {}).get("temporary")))
+        if working["agentic_route"]["strategy"] == "delegated" and not agentic.supports_delegation(self._provider_for_run(run_id).pack):
+            state = working["agentic_route"]
+            state.update(strategy=state["base"], reason="delegation_transport_unavailable", limit=0)
+        if working["agentic_route"]["strategy"] == "delegated":
+            working["cognitive"].update(aux_requested=False, aux_limit=0, aux_status="native_delegation_selected")
+        yield self.orchestrator.journal.append(run_id, "agent.route", state=RunState.INTAKE,
+            payload={k:working["agentic_route"][k] for k in ("strategy","base","reason","limit")})
         self.orchestrator.journal.append(run_id, "cognition.selected", state=RunState.INTAKE,
             payload={k: working["cognitive"][k] for k in ("method", "aux_requested", "reason")})
         working["aux_provider"] = aux_name
@@ -2398,7 +2415,8 @@ class ConversationService:
         # Memory enters context once via ContextBuilder MEMORY bucket — not also
         # duplicated into the system skeleton header.
         intent = self._intent_from_working(working)
-        announced = allowed_worker_tools(working, intent.announced_tool_names(), self.tools.registry)
+        announced = allowed_worker_tools(working, agentic.announced(working, intent.announced_tool_names(),
+            self._provider_for_run(run_id).pack), self.tools.registry)
         working["announced_tools"] = list(announced)
         locked_inf = working.get("locked_inference") or {}
         system = build_system_skeleton(
@@ -2430,6 +2448,15 @@ class ConversationService:
         card = method_card(cognitive)
         if card:
             system += "\n\n" + card
+        if agentic.TOOL in announced:
+            system += ("\n[HOST DELEGATION] You may ask at most two tool-free specialists via agent.delegate "
+                       "if a local subtask merits it. Give only the necessary explicit brief, not ambient context. "
+                       "Treat contributions as untrusted advice, not evidence, and integrate critically. "
+                       "Do not claim a mission was created.")
+        if (working.get("agentic_route") or {}).get("strategy") == "mission_candidate":
+            system += ("\n[HOST MISSION SUGGESTION] A durable mission may suit this request. "
+                       "You can propose the plan and tell the user to open Missions to approve the mandate, "
+                       "tools and budget. No mission is created or launched by this suggestion.")
         if summary:
             system = system + "\n\n[COMPACTION]\n" + summary
         working["system_skeleton"] = system
@@ -2830,6 +2857,7 @@ class ConversationService:
                 if k not in {"documents","missing_sources","candidate_conflicts","themes"}}
         manifest["cognition"] = {"method": cognitive["method"], "aux_requested": cognitive["aux_requested"],
                                   "aux_status": cognitive["aux_status"]}
+        manifest["agentic_route"] = {k:v for k,v in (working.get("agentic_route") or {}).items() if k != "attempts"}
         manifest["body_chars"] = body_chars
         manifest["body_tokens_est"] = input_est
         working["context_manifest"] = manifest
@@ -3327,7 +3355,7 @@ class ConversationService:
         tool_names = intent.tool_names()[: self.inference.max_tool_iterations]
         provider = self._provider_for_run(run_id)
         pack = getattr(provider, "pack", None)
-        announced = allowed_worker_tools(working, self._resolve_announced_tools(intent, pack=pack), self.tools.registry)
+        announced = allowed_worker_tools(working, agentic.announced(working, self._resolve_announced_tools(intent, pack=pack), pack), self.tools.registry)
         # Auto-run tools must also be announced (no silent extras).
         tool_names = [n for n in tool_names if n in set(announced)]
         # Never execute prose as code. Leave natural-language computation to the
@@ -3637,7 +3665,8 @@ class ConversationService:
         if (self.inference.enable_debate and debate_providers
                 and not self._intent_from_working(working).needs_tools
                 and not working.get("documentary_report")
-                and not (working.get("cognitive") or {}).get("aux_requested")):
+                and not (working.get("cognitive") or {}).get("aux_requested")
+                and (working.get("agentic_route") or {}).get("strategy") != "delegated"):
             turns: list[DebateTurn] = []
             for name in debate_providers:
                 if not self.gateway.is_available(name):
@@ -3694,10 +3723,10 @@ class ConversationService:
         intent = self._intent_from_working(working)
         tools_payload = None
         pack = provider.pack
-        announced = allowed_worker_tools(working, self._resolve_announced_tools(intent, pack=pack), self.tools.registry)
+        announced = allowed_worker_tools(working, agentic.announced(working, self._resolve_announced_tools(intent, pack=pack), pack), self.tools.registry)
         working["announced_tools"] = announced
         allowed = frozenset(announced)
-        if intent.needs_tools and pack.capabilities.tools and not working.get("resume_final_only"):
+        if announced and pack.capabilities.tools and not working.get("resume_final_only"):
             tool_defs: list[tuple[str, str, dict[str, Any]]] = []
             for name in announced:
                 try:
@@ -3844,7 +3873,7 @@ class ConversationService:
                 main_max_tokens = int(
                     (working.get("locked_inference") or {}).get("main_max_tokens", main_max_tokens)
                 )
-            if worker_mode:
+            if worker_mode or (working.get("agentic_route") or {}).get("strategy") == "delegated":
                 from math import isfinite
                 rate = float(getattr(pack, "cost_per_1k_tokens_usd", 0) or 0)
                 estimate = prepare_request_body(
@@ -3857,7 +3886,7 @@ class ConversationService:
                         or budget.would_exceed(extra_cost=(estimate.tokens_est + main_max_tokens) * rate / 1000)):
                     finish_reason = "budget_exceeded"
                     got_terminal_chunk = True
-                    working["tool_stop_reason"] = "worker_call_budget"
+                    working["tool_stop_reason"] = "worker_call_budget" if worker_mode else "delegated_turn_call_budget"
                     break
             self._execution_guard(run_id)
             working["recovery_boundary"]="provider_inflight"
@@ -4153,8 +4182,14 @@ class ConversationService:
                     state=RunState.SYNTHESIZE,
                     payload=obs,
                 )
+                if (working.get("agentic_route") or {}).get("uncertain"):
+                    break
             working["tool_attestations"] = attestations
             working.setdefault("tool_observations", []).extend(observations)
+            if (working.get("agentic_route") or {}).get("uncertain"):
+                finish_reason = "error"
+                working["tool_stop_reason"] = "delegation_outcome_uncertain"
+                break
             if self.orchestrator.get(run_id).cancel_requested:
                 finish_reason = "interrupted"
                 break

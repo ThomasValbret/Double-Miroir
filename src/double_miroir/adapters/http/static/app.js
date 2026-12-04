@@ -196,6 +196,7 @@
     $("#view-app").hidden = false;
   }
   function showLogin() {
+    clearAgenticStatus();
     window.DMMissions?.reset();
     activateTab("overview");
     $("#view-login").hidden = false;
@@ -503,6 +504,7 @@
   }
 
   function renderThread(messages) {
+    if (state.agenticConversation !== state.conversationId) clearAgenticStatus();
     const log = $("#chat-log");
     log.innerHTML = "";
     for (const m of messages) {
@@ -1113,7 +1115,41 @@
     }
   }
 
+  function clearAgenticStatus() {
+    state.agenticConversation = null;
+    state.agenticGoal = "";
+    $("#chat-agentic-status").hidden = true;
+    $("#chat-agentic-status").textContent = "";
+    $("#chat-mission-suggest").hidden = true;
+  }
+  function showAgenticEvent(event, conversationId, goal) {
+    if (conversationId !== state.conversationId) return;
+    const data = event.payload || {};
+    const panel = $("#chat-agentic-status");
+    state.agenticConversation = conversationId;
+    if (event.event_type === "agent.route") {
+      const labels = {direct:"Réponse directe", react:"ReAct avec outils", research:"Recherche approfondie",
+        delegated:"Délégation consultative autorisée (2 appels max.)", mission_candidate:"Mission durable conseillée (non créée)"};
+      panel.textContent = labels[data.strategy] || "";
+      panel.hidden = !panel.textContent;
+      state.agenticGoal = data.strategy === "mission_candidate" ? goal || "" : "";
+      $("#chat-mission-suggest").hidden = !state.agenticGoal;
+    } else if (event.event_type === "agent.delegated" || event.event_type === "agent.result") {
+      const label = event.event_type === "agent.delegated" ? "Consultation en cours" :
+        data.status === "complete" ? "Contribution consultative reçue" :
+        data.status === "uncertain" ? "Consultation incertaine · arrêt" : "Contribution non valide";
+      panel.textContent = label + " · " + (data.role || "") + " · " + (data.model || "");
+      panel.hidden = false;
+    }
+  }
+  $("#chat-mission-suggest")?.addEventListener("click", () => {
+    if (state.agenticConversation !== state.conversationId || !state.agenticGoal) return;
+    activateTab("missions");
+    window.DMMissions?.newMission(state.agenticGoal);
+  });
+
   async function followRunStream(posted, opts = {}) {
+    if (!opts.resume) clearAgenticStatus();
     const log = $("#chat-log");
     const provider = posted.run?.provider || $("#chat-provider").value || "mock-alpha";
     const runId = posted.run?.id;
@@ -1211,6 +1247,9 @@
           lastEventId = Math.max(lastEventId, data.seq);
           state.lastEventSeq = lastEventId;
           assistant.dataset.lastSeq = String(lastEventId);
+        }
+        if (["agent.route","agent.delegated","agent.result"].includes(data.event_type)) {
+          showAgenticEvent(data, conversationId, posted.run?.goal || "");
         }
         if (data.event_type === "message.token") {
           streamed += data.payload?.text || "";
