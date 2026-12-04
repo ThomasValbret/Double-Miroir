@@ -173,6 +173,7 @@ class ConversationService:
         self.context_builder = context_builder or ContextBuilder(
             memory=self.memory,
             artifacts=self.artifacts,
+            evidence=self.tools.evidence,
         )
         self.inference = inference or config_from_env()
         if classifiers is None:
@@ -1859,6 +1860,7 @@ class ConversationService:
         compaction_fingerprint = ""
         compaction_delta_ids: list[str] = []
         exact_checkpoint = False
+        summary_covered_ids: set[str] = set()
         if enable_compaction and old:
             # Critical path: durable checkpoint → validate fingerprint → delta suffix.
             current_fp = _history_fingerprint(old)
@@ -1872,18 +1874,17 @@ class ConversationService:
             covered_set = set(covered_ids)
             if durable and durable.summary and durable.fingerprint:
                 # Checkpoint valid only if it matches a prefix of current old msgs.
-                if durable.fingerprint == current_fp:
+                if durable.fingerprint == current_fp and durable.profile_id == run.profile_id:
                     prefix_ok = True
                     exact_checkpoint = True
+                    summary_covered_ids = {str(m.id) for m in old}
                     summary = durable.summary
                     compaction_version = int(durable.version)
                     compaction_fingerprint = durable.fingerprint
-                elif covered_set:
+                elif covered_set and durable.profile_id == run.profile_id:
                     old_ids = [str(m.id) for m in old]
-                    # Prefix match: covered ids equal the leading segment.
-                    if old_ids[: len(covered_ids)] == list(covered_ids) or set(
-                        old_ids
-                    ) >= covered_set:
+                    # A set inclusion is not a prefix.
+                    if old_ids[: len(covered_ids)] == list(covered_ids):
                         # Recompute fingerprint of covered prefix.
                         covered_msgs = [m for m in old if str(m.id) in covered_set]
                         if (
@@ -1891,6 +1892,7 @@ class ConversationService:
                             and _history_fingerprint(covered_msgs) == durable.fingerprint
                         ):
                             prefix_ok = True
+                            summary_covered_ids = set(covered_ids)
                             summary = durable.summary
                             compaction_version = int(durable.version)
                             compaction_fingerprint = durable.fingerprint
@@ -1909,7 +1911,9 @@ class ConversationService:
             if not summary:
                 summary = cached_summary_for(
                     conversation_id=run.conversation_id, old_messages=old
-                ) or self._compaction_by_conv.get(run.conversation_id, "")
+                )
+                if summary:
+                    summary_covered_ids = {str(m.id) for m in old}
             if not after_commit and not summary:
                 aux = self._aux_for_run(
                     run_id, locked.get("aux_provider") or self.inference.aux_provider
@@ -1939,6 +1943,7 @@ class ConversationService:
                     )
                 working["aux_calls"] = int(working.get("aux_calls") or 0) + 1
                 if summary:
+                    summary_covered_ids = {str(m.id) for m in old}
                     try:
                         row = self.compaction_store.append(
                             conversation_id=run.conversation_id,
@@ -1970,6 +1975,12 @@ class ConversationService:
             )
             working["compaction_prefix_ok"] = bool(prefix_ok)
             working["compaction_exact_match"] = bool(exact_checkpoint)
+        # No summary or incomplete prefix: admit the uncovered original turns.
+        uncovered_history = [m for m in old if str(m.id) not in summary_covered_ids]
+        context_history = uncovered_history + list(recent)
+        working["compaction_old_ids"] = [str(m.id) for m in old]
+        working["compaction_covered_ids"] = sorted(summary_covered_ids)
+        working["compaction_uncovered_ids"] = [str(m.id) for m in uncovered_history]
         working["compaction_summary"] = summary
         working["compaction_version"] = compaction_version
         working["compaction_fingerprint"] = compaction_fingerprint
@@ -2131,8 +2142,10 @@ class ConversationService:
         assembly = self.context_builder.build(
             profile=profile,
             project=project,
-            history=recent,
+            history=context_history,
             memories=memory_rows,
+            elastic=True,
+            conversation_id=run.conversation_id,
             tool_schemas=tool_schemas,
             run_id=run_id,
             instructions_extra=system,
@@ -2163,6 +2176,10 @@ class ConversationService:
                 "history": assembly.token_budget.history,
                 "memory": assembly.token_budget.memory,
                 "instructions": assembly.token_budget.instructions,
+                "evidence": assembly.token_budget.evidence,
+                "artifacts": assembly.token_budget.artifacts,
+                "tools": assembly.token_budget.tools,
+                "output_reserve": assembly.token_budget.output_reserve,
                 "context_tokens": pack_ctx,
             }
         )
@@ -2347,7 +2364,7 @@ class ConversationService:
             compaction_summary=summary,
             compaction_version=compaction_version,
             compaction_fingerprint=compaction_fingerprint,
-            memory_ids=[m.id for m in memory_rows],
+            memory_ids=[b.memory_id for b in assembly.blocks if b.memory_id is not None],
             transcript_snapshot=snap,
             provider_request_hash=str(working["provider_request_hash"]),
             prepared_body=prepared.as_public_dict(),
@@ -2376,7 +2393,7 @@ class ConversationService:
                     "fits": gen_budget.fits,
                     "breakdown": prepared.breakdown.as_dict(),
                 },
-                "memory_hits": len(memory_rows),
+                "memory_hits": sum(b.memory_id is not None for b in assembly.blocks),
                 "tools": intent.tool_names(),
                 "history_blocks": sum(
                     1 for b in assembly.blocks if b.bucket.value == "history"
@@ -3600,20 +3617,28 @@ class ConversationService:
                             result["compaction_refreshed"] = False
                             result["compaction_idempotent_hit"] = True
                         else:
-                            prior = self._compaction_by_conv.get(run.conversation_id, "")
-                            if not prior and durable and durable.summary:
-                                prior = durable.summary
-                            # When pending is a suffix, expand to full old set for
-                            # checkpoint ancestry (fil + covered prefix + delta).
+                            prior = ""
                             covered: list = []
-                            if durable and durable.message_ids:
-                                covered_set = set(durable.message_ids)
-                                covered = [m for m in history if str(m.id) in covered_set]
+                            # Reuse only the prefix admitted by this run, and
+                            # recheck its fingerprint against the current history.
+                            admitted_ids = set(working.get("compaction_covered_ids") or [])
+                            if (durable and durable.profile_id == run.profile_id
+                                    and durable.message_ids and durable.summary
+                                    and set(durable.message_ids) == admitted_ids):
+                                candidate = [m for m in history if str(m.id) in admitted_ids]
+                                if ([str(m.id) for m in candidate] == list(durable.message_ids)
+                                        and _history_fingerprint(candidate) == durable.fingerprint):
+                                    covered = candidate
+                                    prior = durable.summary
                             compact_msgs = list(covered) + [
                                 m for m in old if m not in covered
                             ]
-                            if not compact_msgs:
-                                compact_msgs = old
+                            if not covered:
+                                # A formerly valid prefix can become invalid
+                                # between admission and the background task.
+                                # Rebuild from the complete frozen old segment.
+                                admitted_old = set(working.get("compaction_old_ids") or [])
+                                compact_msgs = [m for m in history if str(m.id) in admitted_old] or old
                             compact_meta: dict[str, Any] = {}
                             summary = compact_history(
                                 aux,

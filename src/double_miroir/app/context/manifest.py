@@ -33,6 +33,11 @@ def build_context_manifest(
                 "untrusted": bool(b.untrusted),
                 "memory_id": str(b.memory_id) if b.memory_id else None,
                 "artifact_id": str(b.artifact_id) if b.artifact_id else None,
+                "artifact_version": b.artifact_version,
+                "source_id": str(b.source_id) if b.source_id else None,
+                "span_id": str(b.span_id) if b.span_id else None,
+                "message_id": b.provenance.get("message_id"),
+                "attachment_id": b.provenance.get("attachment_id"),
                 "chars": len(b.content or ""),
             }
         )
