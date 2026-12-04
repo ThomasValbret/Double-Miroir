@@ -115,6 +115,7 @@ class CorpusPhaseRunner:
         resume_cursor: str | None = None,
         batch_size: int | None = None,
         force_llm_phases: bool = False,
+        selected_source_ids: list[str] | None = None,
     ) -> PhasePlanResult:
         if actor != profile_id:
             raise IsolationError("Corpus phases ACL")
@@ -131,6 +132,7 @@ class CorpusPhaseRunner:
             budget_chars=budget_chars,
             resume_cursor=resume_cursor,
             batch_size=batch_size,
+            selected_source_ids=selected_source_ids,
         )
         coverage = report.to_dict() if hasattr(report, "to_dict") else dict(report)
         host_passages = [
@@ -599,6 +601,9 @@ class CorpusPhaseRunner:
                 "insufficient": "insufficient",
             }
             verdict = mapping.get(verdict, verdict)
+            pairs={str(p["passage_id"]):str(p["revision"]) for p in passages}
+            if not pids or not revs or any(pairs.get(pid) not in revs for pid in pids):
+                verdict="insufficient"
             if verdict not in {"supported", "partial", "contradictory", "insufficient"}:
                 verdict = "insufficient"
             verdicts.append(

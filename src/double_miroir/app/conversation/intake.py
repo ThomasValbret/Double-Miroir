@@ -153,6 +153,12 @@ def _web_negated(message: str) -> bool:
     ))
 
 
+def documentary_requested(message: str) -> bool:
+    lower=message.casefold()
+    return any(k in lower for k in ("tout le corpus","tous les documents","toutes les pièces",
+        "chaque document","ensemble du corpus","corpus exhaustif","all documents","entire corpus","every document"))
+
+
 def _sanitize_intent_from_message(message: str, intent: IntentRoute) -> IntentRoute:
     """Host-side bound: explicit negative instructions override model JSON."""
     from double_miroir.app.memory.retrieval import history_requested
@@ -160,6 +166,10 @@ def _sanitize_intent_from_message(message: str, intent: IntentRoute) -> IntentRo
         intent = replace(intent, memoire=True, conversationnelle=False)
         if not any(k in message.lower() for k in ("web", "internet", "actualité", "news", "recherche approfondie")):
             intent = replace(intent, recherche_web=False, freshness_needed=False)
+    if documentary_requested(message):
+        intent=replace(intent,corpus_mode="exhaustive",fichiers=True,conversationnelle=False)
+        if not any(k in message.casefold() for k in ("web","internet","en ligne","online","public search")):
+            intent=replace(intent,recherche_web=False,freshness_needed=False)
     if _web_negated(message):
         intent = replace(intent, recherche_web=False, freshness_needed=False,
                          urgence_outils="haute" if (intent.code or intent.memoire or intent.fichiers) else "aucune",
@@ -451,7 +461,7 @@ def run_intake(
 ) -> tuple[IntentRoute, str]:
     """Classify + optional rewrite. Without aux, heuristics keep the original text."""
     if provider is None or not config.enable_intake_aux:
-        return _heuristic_intent(message), message
+        return _sanitize_intent_from_message(message,_heuristic_intent(message)), message
     intent = classify_intent(
         provider,
         message=message,

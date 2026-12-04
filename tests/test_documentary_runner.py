@@ -79,3 +79,69 @@ def test_missing_segments_remain_pending():
         entries=entries,missing=[],refresh=lambda:(entries,[]),call=lambda q,b: {},
         cancelled=lambda:False)
     assert report["documents_analyzed"]==0 and report["partial"] and not obs
+
+
+def test_resume_on_new_run_preserves_completed_segments():
+    owner,project,entries=corpus_entries(8)
+    runner=DocumentaryRunner(DurableWorkerStore(),EvidenceRegister())
+    args=dict(profile_id=owner,project_id=project,question="all",entries=entries,missing=[],
+        refresh=lambda:(entries,[]),call=valid,cancelled=lambda:False)
+    first,_=runner.run(**args,run_id=uuid4(),max_batches=1)
+    final,obs=runner.run(**args,run_id=uuid4(),resume_job_id=first["job_id"],max_batches=2)
+    assert final["job_id"]!=first["job_id"] and final["documents_analyzed"]==8
+    assert len(obs)==8 and final["batches_attempted"]==2
+
+
+def test_review_only_accepts_matching_ids_and_revision():
+    from double_miroir.app.corpus.documentary import validate_review
+    candidates=[{"id":"0","revision":"rev0","claim":"x","quote":"y"}]
+    assert validate_review({"verdicts":[{"id":"0","revision":"wrong","verdict":"supported"}]},candidates)=={}
+    assert validate_review({"verdicts":[{"id":"0","revision":"rev0","verdict":"supported"}]},candidates)=={"0":"supported"}
+
+
+def test_documentary_citations_do_not_trigger_public_search():
+    from double_miroir.app.conversation.intake import run_intake
+    from double_miroir.app.conversation.inference import ChatInferenceConfig
+    intent,_=run_intake(None,message="Analyse tous les documents avec sources et citations",
+                       history=[],config=ChatInferenceConfig())
+    assert intent.corpus_mode=="exhaustive" and not intent.recherche_web
+
+
+def test_chat_exhaustive_batch_and_final_context(monkeypatch,tmp_path):
+    import json
+    from double_miroir.adapters.providers.mock_alpha import MockAlphaProvider
+    from double_miroir.adapters.providers.base import CompletionResult
+    from double_miroir.app.conversation.service import ConversationService
+    from double_miroir.app.conversation.inference import ChatInferenceConfig
+    from double_miroir.app.attachments import AttachmentService
+    from double_miroir.adapters.persistence.attachment_store import InMemoryAttachmentStore
+    original=MockAlphaProvider.complete
+    def complete(self,req):
+        prompt=req.messages[-1]["content"]
+        if "ENTREE_JSON:" in prompt and '"segments"' in prompt:
+            obj=json.loads(prompt.split("ENTREE_JSON:\n",1)[1])
+            return CompletionResult(text=json.dumps(valid(obj["question"],obj["segments"])),
+                usage={"input_tokens":100,"output_tokens":80})
+        if "ENTREE_JSON:" in prompt and '"verdicts"' in prompt:
+            candidates=json.loads(prompt.split("ENTREE_JSON:\n",1)[1])
+            return CompletionResult(text=json.dumps({"verdicts":[{"id":row["id"],
+                "revision":row["revision"],"verdict":"supported"} for row in candidates]}),
+                usage={"input_tokens":100,"output_tokens":80})
+        return original(self,req)
+    monkeypatch.setattr(MockAlphaProvider,"complete",complete)
+    att=AttachmentService(store=InMemoryAttachmentStore(),root=tmp_path)
+    svc=ConversationService(attachments=att,inference=ChatInferenceConfig(
+        enable_async_memory=False,enable_compaction=False,enable_cognitive_aux=False))
+    owner,_=svc.bootstrap_profile(email=f"doc-{uuid4()}@test.local",display_name="Doc")
+    conv=svc.create_conversation(profile_id=owner.id)
+    doc=att.upload(actor=owner.id,profile_id=owner.id,filename="witness.txt",
+                   content=b"SECRET_LAST=9173")
+    run,_=svc.send_message(conversation_id=conv.id,actor=owner.id,
+        content="Analyse tous les documents",provider="mock-alpha",
+        attachment_ids=[doc.id],start_executor=False)
+    list(svc.stream_run(run.id))
+    work=svc.orchestrator.working_memory(run.id)
+    report=work["documentary_report"]
+    assert report["documents_analyzed"]==1 and report["observations_admitted"]==1
+    assert any("SECRET_LAST=9173" in str(m.get("content")) for m in work["provider_messages"])
+    assert any(r.phase=="corpus.batch" and r.run_id==str(run.id) for r in svc.call_port.records())

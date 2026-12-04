@@ -1713,11 +1713,40 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         try:
             sess = _require_session(request, svc)
             body = await request.json()
+            if body.get("run_id"):
+                return JSONResponse(svc.documentary_status(UUID(str(body["run_id"])),actor=sess.profile_id))
             project_id = UUID(body["project_id"]) if body.get("project_id") else None
             if project_id is not None:
                 svc.workspace.get_project(project_id, actor=sess.profile_id)
+            if body.get("conversation_id") or body.get("resume_job_id") or body.get("provider") or body.get("connection_id"):
+                if not body.get("conversation_id"):
+                    raise DomainError("conversation_id required for documentary execution")
+                if not (body.get("provider") or body.get("connection_id")):
+                    raise DomainError("Explicit provider or connection required")
+                conv=svc.workspace.get_conversation(UUID(str(body["conversation_id"])),actor=sess.profile_id)
+                if project_id is not None and conv.project_id!=project_id:
+                    raise IsolationError("Documentary conversation project mismatch")
+                resume=body.get("resume_job_id")
+                route="documentary:"+str(UUID(str(resume))) if resume else "documentary"
+                run,_=svc.send_message(conversation_id=conv.id,actor=sess.profile_id,
+                    content=str(body.get("question") or body.get("query") or ""),
+                    provider=str(body.get("provider") or "mock-alpha"),model=str(body.get("model") or ""),
+                    effort=str(body.get("effort") or "auto"),
+                    connection_id=UUID(str(body["connection_id"])) if body.get("connection_id") else None,
+                    source_ids=_optional_source_ids(body),
+                    attachment_ids=[UUID(str(a)) for a in body.get("attachment_ids") or []],
+                    max_output_tokens=body.get("max_output_tokens"),
+                    idempotency_key=body.get("idempotency_key"),route=route,start_executor=True)
+                return JSONResponse({"run_id":str(run.id),"state":run.state.value,
+                    "stream_url":f"/runs/{run.id}/events","status_endpoint":"/corpus/phases"},status_code=202)
             from double_miroir.app.corpus.phases import CorpusPhaseRunner
 
+            selected=_optional_source_ids(body)
+            if selected is None and project_id is not None:
+                selected=svc.project_sources.selected_ref_ids(actor=sess.profile_id,project_id=project_id)
+            if selected is not None:
+                selected=svc.project_sources.resolve_for_admission(actor=sess.profile_id,
+                    project_id=project_id,source_ids=selected).get("admitted_source_ids",[])
             runner = CorpusPhaseRunner(svc.corpus, llm=None)
             plan = runner.run(
                 actor=sess.profile_id,
@@ -1736,11 +1765,12 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     int(body["batch_size"]) if body.get("batch_size") is not None else None
                 ),
                 force_llm_phases=bool(body.get("force_llm_phases", False)),
+                selected_source_ids=selected,
             )
         except (KeyError, ValueError, DomainError) as exc:
             status = 403 if isinstance(exc, IsolationError) else 400
             return _json_error(exc, status)
-        return JSONResponse(plan.to_dict())
+        return JSONResponse({**plan.to_dict(),"execution_mode":"host_preview","semantic_verification":False})
 
     async def list_memories(request: Request) -> Response:
         try:

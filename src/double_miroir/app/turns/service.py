@@ -114,9 +114,7 @@ class TurnService:
         )
         working = self.svc.orchestrator.working_memory(run.id)
         working["modality_plan"] = plan.to_dict()
-        # Stamp even when [] so edit/regenerate keep "none" (≠ defaults).
-        if source_ids is not None:
-            working["source_ids"] = [str(s) for s in source_ids]
+        # ConversationService already froze the admitted selection, including [].
         working["api_turn"] = True
         # Apply native vision parts onto frozen provider messages once assembled.
         working["vision_parts"] = [
@@ -191,6 +189,8 @@ class TurnService:
                 or "none",
             },
         }
+        if working.get("documentary_report") is not None:
+            payload["documentary"]=self.svc.documentary_status(run.id,actor=actor)["report"]
         if run.state in TERMINAL_STATES:
             payload["result"] = self.structured_result(run.id, actor=actor)
         return payload

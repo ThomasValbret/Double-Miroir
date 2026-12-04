@@ -532,7 +532,7 @@ class CorpusService:
                      str(e.metadata.get("project_source_id") or "")}
             if not allowed.intersection(aliases) or e.revoked_at is not None:
                 continue
-            if (e.metadata.get("rights") or {}).get("mode")=="deny":
+            if str((e.metadata.get("rights") or {}).get("mode") or "read").lower() in {"deny","forbidden","none","blocked"}:
                 continue
             selected.append(e)
         # For reindexed connectors use the latest current revision, not all history.
