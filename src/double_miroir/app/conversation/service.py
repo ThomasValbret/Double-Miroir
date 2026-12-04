@@ -635,8 +635,10 @@ class ConversationService:
                 "displayed content_hash does not match stored version"
             )
         source = blob.decode("utf-8", errors="replace")
-        gen = generated_code_execution_status()
-        demo_ok = demo_exec_allowed()
+        stack = getattr(self, "_execution_stack", None) or self._wire_execution_tools()
+        caps = stack.supervisor.capabilities
+        gen = generated_code_execution_status(caps)
+        demo_ok = demo_exec_allowed() and caps.backend.value == "reinforced_subprocess"
         if gen.get("status") != "available" and not demo_ok:
             return {
                 "ok": False,
@@ -651,7 +653,6 @@ class ConversationService:
                 "generated_code": gen,
             }
 
-        stack = getattr(self, "_execution_stack", None) or self._wire_execution_tools()
         run_id = uuid4()
         ws = RunWorkspace(
             root=stack.workspace_root,
@@ -659,8 +660,10 @@ class ConversationService:
             run_id=run_id,
             project_id=art.project_id,
             limits=stack.supervisor.limits,
+            capabilities=caps,
         )
-        # Dedicated layout: RO inputs + writable outputs.
+        # Dedicated layout: input artifact is frozen in the artifact store;
+        # the isolated guest operates on a disposable working copy.
         ws.write("inputs/main.py", source, overwrite=True)
         try:
             _os.chmod(ws.resolve("inputs/main.py"), 0o444)
@@ -2958,6 +2961,7 @@ class ConversationService:
     def _synthesize_stream(
         self, run_id: UUID, package: PromptPackage, provider: Any
     ) -> Iterator[RunEvent]:
+        run = self.orchestrator.get(run_id)
         working = self.orchestrator.working_memory(run_id)
         messages = list(working.get("provider_messages") or [])
         if not messages:
@@ -3053,7 +3057,7 @@ class ConversationService:
         self._seed_attachment_files(run_id)
         base_messages = list(messages)
         batches: list[dict[str, Any]] = []
-        working["native_tool_batches"] = batches
+        working["native_tool_batch_count"] = 0
         repeated_read_signature = ""
         repeated_read_count = 0
         stop_no_progress = False
@@ -3102,7 +3106,10 @@ class ConversationService:
                 messages, refs = reconstruct(pack, base_messages, batches,
                     query=str(working.get("raw_user_message") or run.goal),
                     target_chars=max(2000, int(window * 4 * 0.60)),
-                    allow_references=can_replay and bool(stream_tools))
+                    allow_references=can_replay and bool(
+                        stream_tools or working.get("observation_refs_admitted")),
+                    permitted_refs=None if stream_tools else
+                        set(working.get("observation_refs_admitted") or []))
                 if refs:
                     prior_refs = list(working.get("observation_refs_admitted") or [])
                     working["observation_refs_admitted"] = list(dict.fromkeys(prior_refs + refs))
@@ -3460,6 +3467,7 @@ class ConversationService:
                            "thought_signature": tc.thought_signature} for tc in stamped],
                 "observations": observations,
             })
+            working["native_tool_batch_count"] = len(batches)
             # Detect repeated read-only calls with identical arguments/results.
             # Do not assume that a repeated effect is safe to replay.
             if all(o.get("tool") in {"workspace.read", "workspace.list", READ_TOOL}

@@ -67,3 +67,26 @@ def test_regular_file_validation_refuses_links(tmp_path):
     (root / "leak").symlink_to(marker)
     with pytest.raises(LinuxSandboxError):
         regular_files(root, ResourceLimits())
+
+
+def test_explicit_missing_backend_never_falls_back(monkeypatch, tmp_path):
+    from double_miroir.sandboxd import isolation
+    from double_miroir.sandboxd.executor import SandboxExecutor, SandboxExecutionError
+    monkeypatch.setenv("DM_EXEC_BACKEND", "bubblewrap")
+    monkeypatch.setenv("DM_EXEC_DEMO", "1")
+    monkeypatch.setattr(isolation.shutil, "which", lambda name: None)
+    caps = isolation.detect_isolation()
+    assert caps.backend.value == "bubblewrap"
+    assert generated_code_execution_status(caps)["status"] == "unavailable"
+    with pytest.raises(SandboxExecutionError):
+        SandboxExecutor(capabilities=caps).execute_python("print('must not run')")
+
+
+def test_workspace_refuses_link_even_without_backend(tmp_path):
+    ws = RunWorkspace(root=tmp_path / "ws", profile_id=uuid4())
+    outside = tmp_path / "private"
+    outside.write_text("secret")
+    (ws.root / "link").symlink_to(outside)
+    with pytest.raises(WorkspaceExecError):
+        ws.read("link")
+    assert not ws.list_files()

@@ -86,6 +86,7 @@ def _reference(obs: dict[str, Any], query: str) -> dict[str, Any]:
 def reconstruct(
     pack: Any, base: list[dict[str, Any]], batches: list[dict[str, Any]], *,
     query: str, target_chars: int, allow_references: bool,
+    permitted_refs: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Rebuild the wire transcript from immutable inputs, retaining newest batch.
 
@@ -110,6 +111,8 @@ def reconstruct(
     for bi, batch in enumerate(rows[:-1]):
         for oi, obs in enumerate(batch["observations"]):
             if obs.get("tool") not in REPLAYABLE:
+                continue
+            if permitted_refs is not None and observation_ref(obs) not in permitted_refs:
                 continue
             text = observation_text(obs)
             if len(text) < 2000:

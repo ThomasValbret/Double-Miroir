@@ -43,3 +43,14 @@ def test_replay_does_not_bypass_memory_and_file_tools():
         obs = {"tool": name, "call_id": "c", "output": {"text": "SECRET"}}
         assert not read_observation([obs], observation_ref(obs))["ok"]
     assert not read_observation([], "foreign")["ok"]
+
+
+def test_final_synthesis_only_reuses_previously_exposed_refs():
+    pack = openai_pack(model="gpt-4o")
+    obs = [{"tool": "workspace.read", "call_id": f"c{i}", "ok": True,
+            "output": {"text": "data " * 3000}} for i in range(3)]
+    batches = [{"calls": [{"id": o["call_id"], "name": "workspace-read",
+                           "arguments": "{}"}], "observations": [o]} for o in obs]
+    _, refs = reconstruct(pack, [], batches, query="data", target_chars=100,
+                          allow_references=True, permitted_refs={observation_ref(obs[0])})
+    assert refs == [observation_ref(obs[0])]

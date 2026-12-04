@@ -201,6 +201,8 @@ class RunWorkspace:
         path = self.resolve(rel)
         if not path.is_file():
             raise WorkspaceExecError(f"missing file: {rel}")
+        if path.stat().st_size > self.max_file_bytes:
+            raise WorkspaceExecError("file exceeds max_file_bytes")
         text = path.read_text(encoding="utf-8")
         if count and count > 0:
             updated = text.replace(find, replace, count)
@@ -362,6 +364,8 @@ class RunWorkspace:
         self.exec_count += 1
 
     def _file_meta(self, rel: str, path: Path) -> dict[str, Any]:
+        if path.is_file() and path.stat().st_size > self.max_file_bytes:
+            raise WorkspaceExecError("file exceeds max_file_bytes")
         data = path.read_bytes() if path.is_file() else b""
         mime, _ = mimetypes.guess_type(rel)
         return {

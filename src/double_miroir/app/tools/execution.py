@@ -26,6 +26,7 @@ from double_miroir.sandboxd.isolation import (
 )
 from double_miroir.sandboxd.limits import ResourceLimits
 from double_miroir.sandboxd.supervisor import SandboxSupervisor
+from double_miroir.sandboxd.executor import SandboxExecutionError
 
 AssetRegistrar = Callable[..., dict[str, Any]]
 
@@ -224,7 +225,7 @@ def build_execution_tool_stack(
                     result["status"] = "demo_limited"
                     result["generated_code"] = gen
                 return result
-            except (WorkspaceExecError, PermissionError) as exc:
+            except (WorkspaceExecError, SandboxExecutionError, PermissionError) as exc:
                 return {
                     "ok": False,
                     "error": str(exc),
@@ -309,7 +310,7 @@ def build_execution_tool_stack(
                 result["demo_limited"] = True
                 result["status"] = "demo_limited"
             return result
-        except (WorkspaceExecError, PermissionError) as exc:
+        except (WorkspaceExecError, SandboxExecutionError, PermissionError) as exc:
             return {
                 "ok": False,
                 "error": str(exc),

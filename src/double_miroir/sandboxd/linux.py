@@ -70,7 +70,7 @@ def bubblewrap_argv(binary: str, root: Path, command: list[str],
 @lru_cache(maxsize=4)
 def probe_bubblewrap(binary: str) -> tuple[bool, str]:
     """Run a real guest witness; binary presence alone is insufficient."""
-    if sys.platform != "linux" or not binary:
+    if sys.platform != "linux" or not binary or not os.path.isabs(binary):
         return False, "Linux/Bubblewrap unavailable"
     try:
         with tempfile.TemporaryDirectory(prefix="dm-probe-") as tmp:
@@ -214,6 +214,11 @@ def run_isolated(binary: str, root: Path, command: list[str], limits: ResourceLi
         if not (cancelled or timed_out or failure) and proc.returncode == 0:
             try:
                 final = regular_files(staged, limits)
+                # Preflight destination conflicts before modifying any file.
+                for rel in final:
+                    dest = root / rel
+                    if dest.is_dir() or any(parent.is_file() for parent in dest.parents if parent != root and root in parent.parents):
+                        raise LinuxSandboxError("file/directory type change refused")
                 for rel, path in final.items():
                     dest = root / rel
                     dest.parent.mkdir(parents=True, exist_ok=True)
