@@ -189,12 +189,14 @@
               <textarea id="artifact-editor" rows="16" spellcheck="false"></textarea>
               <div class="row">
                 <button type="button" id="btn-save-artifact">Enregistrer version</button>
+                <button type="button" id="btn-exec-artifact">Exécuter</button>
                 <button type="button" id="btn-diff-artifact" class="ghost">Diff</button>
                 <button type="button" id="btn-preview-artifact" class="ghost">Aperçu</button>
                 <button type="button" id="btn-download-artifact" class="ghost">Télécharger</button>
                 <button type="button" id="btn-restore-artifact" class="ghost">Restaurer</button>
               </div>
               <pre id="artifact-diff" class="code-view" hidden></pre>
+              <pre id="artifact-exec-out" class="code-view" hidden></pre>
               <iframe id="artifact-preview" class="preview-frame" sandbox="allow-scripts" hidden></iframe>
               <p id="canvas-status" class="hint"></p>
             </div>

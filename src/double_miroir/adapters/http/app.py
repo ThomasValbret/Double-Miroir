@@ -27,6 +27,7 @@ from double_miroir.domain.errors import (
     IsolationError,
     NotFoundError,
     PolicyDeniedError,
+    VersionConflictError,
 )
 from double_miroir.domain.states import TERMINAL_STATES
 
@@ -2037,6 +2038,9 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         except (ValueError, DomainError) as exc:
             status = 403 if isinstance(exc, IsolationError) else 404
             return _json_error(exc, status)
+        from double_miroir.app.artifacts.code_canvas import download_filename
+
+        fname = download_filename(art.title, art.language, version=ver.version)
         return JSONResponse(
             {
                 "artifact_id": str(artifact_id),
@@ -2046,6 +2050,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 "version": ver.version,
                 "content": blob.decode("utf-8", errors="replace"),
                 "content_hash": ver.content_hash,
+                "download_filename": fname,
             }
         )
 
@@ -2056,11 +2061,19 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             body = await request.json()
             art_before = svc.artifacts.get(artifact_id, actor=sess.profile_id)
             from_version = art_before.latest_version
+            base_raw = body.get("base_version")
+            base_version = int(base_raw) if base_raw is not None else None
+            expected_hash = (
+                str(body.get("expected_content_hash") or body.get("content_hash") or "")
+                or None
+            )
             ver = svc.artifacts.add_version(
                 artifact_id=artifact_id,
                 actor=sess.profile_id,
                 content=str(body.get("content") or ""),
                 summary=str(body.get("summary") or "Edited in canvas"),
+                base_version=base_version,
+                expected_content_hash=expected_hash,
             )
             if body.get("title") or body.get("language") is not None:
                 svc.artifacts.update_meta(
@@ -2085,6 +2098,21 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                         UUID(str(body["message_id"])) if body.get("message_id") else None
                     ),
                 )
+        except VersionConflictError as exc:
+            latest = None
+            try:
+                latest = svc.artifacts.latest(artifact_id, actor=sess.profile_id)
+            except Exception:
+                pass
+            return JSONResponse(
+                {
+                    "error": str(exc),
+                    "type": "VersionConflictError",
+                    "latest_version": latest.version if latest else None,
+                    "latest_content_hash": latest.content_hash if latest else None,
+                },
+                status_code=409,
+            )
         except (ValueError, DomainError) as exc:
             status = 403 if isinstance(exc, IsolationError) else 400
             return _json_error(exc, status)
@@ -2170,6 +2198,34 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             status = 403 if isinstance(exc, IsolationError) else 404
             return _json_error(exc, status)
         return JSONResponse(payload)
+
+    async def exec_artifact(request: Request) -> Response:
+        """Execute the frozen displayed canvas version (voluntary, same sandbox as chat)."""
+        artifact_id = UUID(request.path_params["artifact_id"])
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            version = int(body.get("version") or 0)
+            content_hash = str(body.get("content_hash") or "")
+            out = svc.exec_canvas_version(
+                artifact_id=artifact_id,
+                actor=sess.profile_id,
+                version=version,
+                content_hash=content_hash,
+                network_enabled=bool(body.get("network_enabled", False)),
+            )
+        except VersionConflictError as exc:
+            return JSONResponse(
+                {"error": str(exc), "type": "VersionConflictError"},
+                status_code=409,
+            )
+        except (KeyError, ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            if isinstance(exc, NotFoundError):
+                status = 404
+            return _json_error(exc, status)
+        code = 200 if out.get("ok") or out.get("status") == "unavailable" else 200
+        return JSONResponse(out, status_code=code)
 
     async def ui_index(_: Request) -> Response:
         # Prefer Vite build; fall back to embedded static SPA.
@@ -2597,6 +2653,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/artifacts/{artifact_id}/diff", diff_artifact, methods=["GET"]),
         Route("/artifacts/{artifact_id}/restore", restore_artifact, methods=["POST"]),
         Route("/artifacts/{artifact_id}/preview", preview_artifact, methods=["GET"]),
+        Route("/artifacts/{artifact_id}/exec", exec_artifact, methods=["POST"]),
         Route("/", ui_index),
     ]
 

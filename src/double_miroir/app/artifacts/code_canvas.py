@@ -57,6 +57,31 @@ def _title_for(language: str, index: int) -> str:
     return f"{stem or base}-{index + 1}.{ext or 'txt'}"
 
 
+def download_filename(title: str, language: str, *, version: int | None = None) -> str:
+    """Build a download name that preserves title stem + language extension."""
+    raw = (title or "").strip() or "artifact"
+    # Drop path separators; keep basename.
+    raw = raw.replace("\\", "/").split("/")[-1] or "artifact"
+    stem, dot, ext = raw.rpartition(".")
+    lang = (language or "").lower().strip()
+    lang_ext = ""
+    if lang in _LANG_TITLES:
+        lang_ext = _LANG_TITLES[lang].rsplit(".", 1)[-1]
+    elif lang and lang not in {"text", "txt", "plain"}:
+        lang_ext = lang
+    if not stem:
+        # title had no extension
+        stem = raw
+        ext = lang_ext or "txt"
+    elif lang_ext and ext.lower() in {"txt", "text", "plain"}:
+        ext = lang_ext
+    elif not ext:
+        ext = lang_ext or "txt"
+    if version is not None:
+        return f"{stem}.v{int(version)}.{ext}"
+    return f"{stem}.{ext}"
+
+
 def extract_fenced_blocks(text: str, *, min_chars: int = _MIN_PROMOTE_CHARS) -> list[ExtractedBlock]:
     """Return substantial fenced code blocks suitable for the code canvas."""
     out: list[ExtractedBlock] = []

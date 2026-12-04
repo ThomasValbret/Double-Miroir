@@ -516,6 +516,162 @@ class ConversationService:
 
     # --- messaging / runs ----------------------------------------------------
 
+    def exec_canvas_version(
+        self,
+        *,
+        artifact_id: UUID,
+        actor: UUID,
+        version: int,
+        content_hash: str,
+        network_enabled: bool = False,
+    ) -> dict[str, Any]:
+        """Voluntarily execute the displayed canvas version (frozen id+digest).
+
+        Same ``ArtifactManager`` + ``code.exec`` / RunWorkspace path as chat.
+        Inputs land under ``inputs/`` (read-only after write); new files under
+        ``outputs/`` are preferred for asset registration.
+        """
+        import hashlib as _hashlib
+        import os as _os
+
+        from double_miroir.app.exec.workspace import RunWorkspace, WorkspaceExecError
+        from double_miroir.domain.errors import VersionConflictError
+        from double_miroir.sandboxd.isolation import (
+            demo_exec_allowed,
+            generated_code_execution_status,
+        )
+
+        art = self.artifacts.get(artifact_id, actor=actor)
+        ver = self.artifacts.get_version(artifact_id, int(version), actor=actor)
+        blob = self.artifacts.read_content(
+            artifact_id, actor=actor, version=int(version)
+        )
+        digest = _hashlib.sha256(blob).hexdigest()
+        expected = str(content_hash or "").strip()
+        if not expected:
+            raise DomainError("content_hash required to freeze the displayed version")
+        if expected not in {str(ver.content_hash), digest}:
+            raise VersionConflictError(
+                "displayed content_hash does not match stored version"
+            )
+        source = blob.decode("utf-8", errors="replace")
+        gen = generated_code_execution_status()
+        demo_ok = demo_exec_allowed()
+        if gen.get("status") != "available" and not demo_ok:
+            return {
+                "ok": False,
+                "status": "unavailable",
+                "error": gen.get("detail")
+                or "generated-code execution unavailable without proven OS backend",
+                "artifact_id": str(artifact_id),
+                "version": int(version),
+                "content_hash": digest,
+                "untrusted": True,
+                "demo_limited": True,
+                "generated_code": gen,
+            }
+
+        stack = getattr(self, "_execution_stack", None) or self._wire_execution_tools()
+        run_id = uuid4()
+        ws = RunWorkspace(
+            root=stack.workspace_root,
+            profile_id=actor,
+            run_id=run_id,
+            project_id=art.project_id,
+            limits=stack.supervisor.limits,
+        )
+        # Dedicated layout: RO inputs + writable outputs.
+        ws.write("inputs/main.py", source, overwrite=True)
+        try:
+            _os.chmod(ws.resolve("inputs/main.py"), 0o444)
+        except OSError:
+            pass
+        ws.root.joinpath("outputs").mkdir(parents=True, exist_ok=True)
+        try:
+            result = ws.run_python(source, network_enabled=bool(network_enabled))
+        except WorkspaceExecError as exc:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "artifact_id": str(artifact_id),
+                "version": int(version),
+                "content_hash": digest,
+                "untrusted": True,
+            }
+        changed = list(result.get("files_changed") or [])
+        # Prefer dedicated outputs/ for durable publication.
+        out_changed = [m for m in changed if str(m.get("path") or "").startswith("outputs/")]
+        publish = out_changed or changed
+        assets: list[dict[str, Any]] = []
+        if stack.asset_registrar is not None and publish:
+            # Inline retry registration (mirrors _register_assets).
+            for meta in publish:
+                # Skip the frozen RO input itself.
+                if str(meta.get("path") or "") == "inputs/main.py":
+                    continue
+                try:
+                    blob_out = ws.resolve(meta["path"]).read_bytes()
+                except Exception:
+                    continue
+                last_err: Exception | None = None
+                for attempt in range(3):
+                    try:
+                        rec = stack.asset_registrar(
+                            actor=actor,
+                            profile_id=actor,
+                            filename=meta.get("name") or meta["path"].split("/")[-1],
+                            content=blob_out,
+                            content_type=meta.get("mime") or "application/octet-stream",
+                            project_id=art.project_id,
+                            provenance={
+                                "origin": "canvas.exec",
+                                "run_id": str(run_id),
+                                "artifact_id": str(artifact_id),
+                                "version": int(version),
+                                "content_hash": digest,
+                                "workspace_path": meta["path"],
+                                "digest": meta.get("digest"),
+                                "publish_attempt": attempt + 1,
+                            },
+                        )
+                        assets.append(rec.to_dict() if hasattr(rec, "to_dict") else dict(rec))
+                        last_err = None
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        last_err = exc
+                if last_err is not None:
+                    assets.append(
+                        {
+                            "ok": False,
+                            "publish_failed": True,
+                            "error": str(last_err),
+                            "path": meta.get("path"),
+                            "digest": meta.get("digest"),
+                        }
+                    )
+        demo_marker = gen.get("status") != "available"
+        out = {
+            "ok": bool(result.get("ok", True)),
+            "artifact_id": str(artifact_id),
+            "version": int(version),
+            "content_hash": digest,
+            "stdout": result.get("stdout") or "",
+            "stderr": result.get("stderr") or "",
+            "exit_code": result.get("exit_code"),
+            "files_changed": changed,
+            "assets": assets,
+            "run_id": str(run_id),
+            "untrusted": True,
+            "guarantees": result.get("guarantees"),
+        }
+        if demo_marker:
+            out["demo_limited"] = True
+            out["status"] = "demo_limited"
+            out["generated_code"] = gen
+        else:
+            out["status"] = "ok" if out["ok"] else "failed"
+        return out
+
     def note_canvas_edit(
         self,
         *,
