@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 import httpx
 
 from double_miroir.app.research.sources import WEB_STUB_CORPUS
+from double_miroir.app.research.investigation import trace_engine, check_cancel
 
 
 def _utcnow() -> datetime:
@@ -137,6 +138,7 @@ class PublicWebBackend:
         return httpx.Client(**kwargs)
 
     def _get(self, url: str) -> tuple[int, str, str]:
+        check_cancel()
         if self._fetch_fn is not None:
             return self._fetch_fn(url)
         if not self.allow_network:
@@ -156,8 +158,10 @@ class PublicWebBackend:
         try:
             status, _ctype, body = self._get(url)
         except Exception:
+            trace_engine("duckduckgo", "unavailable")
             return []
         if status != 200 or not body:
+            trace_engine("duckduckgo", "unavailable")
             return []
         hits: list[PublicHit] = []
         snippets = [
@@ -182,6 +186,9 @@ class PublicWebBackend:
             )
             if len(hits) >= limit:
                 break
+        valid_empty = any(marker in body.lower() for marker in
+                          ("no results", "no more results", "aucun résultat", "result--no-result"))
+        trace_engine("duckduckgo", "hits" if hits else "empty" if valid_empty else "unavailable")
         return hits
 
     def search_wikipedia(self, query: str, *, limit: int = 4, lang: str = "fr") -> list[PublicHit]:
@@ -197,8 +204,10 @@ class PublicWebBackend:
         try:
             status, _ctype, body = self._get(api)
         except Exception:
+            trace_engine("wikipedia_"+lang, "unavailable")
             return []
         if status != 200 or not body:
+            trace_engine("wikipedia_"+lang, "unavailable")
             # Try English as secondary locale.
             if lang != "en":
                 return self.search_wikipedia(query, limit=limit, lang="en")
@@ -208,8 +217,10 @@ class PublicWebBackend:
         try:
             data = json.loads(body)
         except json.JSONDecodeError:
+            trace_engine("wikipedia_"+lang, "unavailable")
             return []
         if not isinstance(data, list) or len(data) < 4:
+            trace_engine("wikipedia_"+lang, "unavailable")
             return []
         titles = list(data[1] or [])
         descs = list(data[2] or [])
@@ -220,21 +231,24 @@ class PublicWebBackend:
             if not uri:
                 continue
             excerpt = descs[i] if i < len(descs) else ""
+            fetched_summary = False
             if not excerpt:
                 # Enrich via REST summary when description empty.
                 summary = self._wikipedia_summary(title, lang=lang)
                 if summary:
                     excerpt = summary
+                    fetched_summary = True
             hits.append(
                 PublicHit(
                     uri=uri,
                     title=str(title),
                     excerpt=str(excerpt or title),
-                    provider=f"wikipedia_{lang}",
+                    provider="wikipedia_summary" if fetched_summary else f"wikipedia_{lang}",
                 )
             )
             if len(hits) >= limit:
                 break
+        trace_engine("wikipedia_"+lang, "hits" if hits else "empty")
         if not hits and lang != "en":
             return self.search_wikipedia(query, limit=limit, lang="en")
         return hits
@@ -326,6 +340,8 @@ class PublicWebBackend:
                     ]
                 )
 
+        if not self.allow_network and self._fetch_fn is None:
+            trace_engine("public_web", "unavailable")
         if self.allow_network or self._fetch_fn is not None:
             _add(self.search_duckduckgo(query, limit=limit))
             if len(discovered) < limit:
@@ -333,9 +349,10 @@ class PublicWebBackend:
 
         enriched: list[PublicHit] = []
         for hit in discovered[: max(limit, 4)]:
+            check_cancel()
             if enrich_pages and hit.provider.startswith("duckduckgo"):
                 page = self.fetch_page(hit.uri, title_hint=hit.title)
-                if page is not None and len(page.excerpt) > len(hit.excerpt):
+                if page is not None and page.excerpt.strip():
                     page.title = page.title or hit.title
                     enriched.append(page)
                     continue

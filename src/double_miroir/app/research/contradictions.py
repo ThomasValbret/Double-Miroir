@@ -9,7 +9,7 @@ from double_miroir.domain.entities import ResearchContradiction, SourceSpan
 
 
 _NEGATION = re.compile(
-    r"\b(not|never|no|cannot|can't|doesn't|don't|isn't|aren't|won't|without)\b",
+    r"\b(not|never|no|cannot|can't|doesn't|don't|isn't|aren't|won't|without|jamais|aucun|aucune|sans|pas)\b",
     re.I,
 )
 

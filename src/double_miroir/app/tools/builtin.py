@@ -15,7 +15,7 @@ from double_miroir.app.tools.policy import ToolPolicy
 from double_miroir.app.tools.receipts import ReceiptLedger
 from double_miroir.app.tools.registry import ToolDefinition, ToolRegistry
 from double_miroir.app.tools.search import CitedSearchTool
-from double_miroir.domain.entities import ResearchBudget
+from double_miroir.domain.entities import ResearchBudget, SourceSpan
 from double_miroir.domain.receipts import EffectClass
 from double_miroir.workers.base import DurableWorkerStore
 
@@ -143,12 +143,13 @@ def build_read_tool_stack(
         if not question.strip():
             return {"ok": False, "untrusted": True, "error": "question required"}
         budget_raw = payload.get("budget") or {}
+        defaults = research.default_budget
         budget = ResearchBudget(
-            max_queries=int(budget_raw.get("max_queries", 8)),
-            max_steps=int(budget_raw.get("max_steps", 12)),
-            max_cost_usd=float(budget_raw.get("max_cost_usd", 0.5)),
-            min_coverage=float(budget_raw.get("min_coverage", 0.6)),
-            max_no_progress_steps=int(budget_raw.get("max_no_progress_steps", 3)),
+            max_queries=max(0, min(defaults.max_queries, int(budget_raw.get("max_queries", 8)))),
+            max_steps=max(0, min(defaults.max_steps, int(budget_raw.get("max_steps", 12)))),
+            max_cost_usd=max(0.0, min(defaults.max_cost_usd, float(budget_raw.get("max_cost_usd", 0.5)))),
+            min_coverage=max(0.5, min(1.0, float(budget_raw.get("min_coverage", 0.6)))),
+            max_no_progress_steps=max(1, min(defaults.max_no_progress_steps, int(budget_raw.get("max_no_progress_steps", 3)))),
         )
         families = payload.get("families")
         job_id = _uuid(payload.get("job_id"))
@@ -197,11 +198,68 @@ def build_read_tool_stack(
                 return _scope_denied()
         except Exception:
             return _scope_denied()
-        return research.evidence_payload(
+        result = research.evidence_payload(
             span_id=_uuid(payload.get("span_id")),
             source_id=_uuid(payload.get("source_id")),
-            max_chars=int(payload.get("max_chars") or 2000),
+            max_chars=max(1, min(8000, int(payload.get("max_chars") or 2000))),
         )
+        # Record exactly the excerpt exposed to this run (not unseen tail).
+        run_id = _uuid(payload.get("run_id"))
+        if result.get("ok") and run_id is not None:
+            clips = [result] if result.get("span_id") else result.get("spans", [])
+            for clip in clips:
+                original = evidence.get_span(UUID(clip["span_id"]))
+                text = str(clip.get("text") or "")
+                if not text:
+                    continue
+                exposed = original if text == original.text else SourceSpan(
+                    source_id=source.id, start=original.start, end=original.start+len(text),
+                    text=text, page=original.page, locator=original.locator)
+                evidence.record(source=source, span=exposed, run_id=run_id,
+                                tool_name="research.evidence")
+                clip["span_id"] = str(exposed.id)
+        return result
+
+    def _evidence_cite(payload: dict[str, Any]) -> dict[str, Any]:
+        # A quotation must be present in an excerpt actually exposed in this
+        # run. Matching text is provenance validation, not semantic entailment.
+        try:
+            run_id = _uuid(payload.get("run_id"))
+            span_id = _uuid(payload.get("span_id"))
+            claim = str(payload.get("claim") or "").strip()
+            quote = str(payload.get("quote") or "").strip()
+            if run_id is None or span_id is None or not claim or len(claim)>600 or not quote or len(quote)>1200:
+                return _scope_denied()
+            span = evidence.get_span(span_id)
+            source = evidence.get_source(span.source_id)
+            if (not _scope_matches(source,payload) or (source.metadata or {}).get("stub")
+                    or not any(e.span_id==span_id and e.tool_name=="research.evidence"
+                               for e in evidence.list_entries(run_id=run_id))
+                    or quote not in span.text):
+                return _scope_denied()
+            # Preserve the exact supporting quotation as an immutable span.
+            offset = span.text.index(quote)
+            proof = SourceSpan(source_id=source.id, start=span.start+offset,
+                end=span.start+offset+len(quote), text=quote, page=span.page, locator=span.locator)
+            entry = evidence.record(source=source,span=proof,run_id=run_id,
+                                    tool_name="evidence.cite",claim=claim)
+            return {"ok":True,"untrusted":True,"citation_id":str(entry.citation_id),
+                    "span_id":str(proof.id),"claim":claim,"quote":quote,
+                    "marker":"[cite:"+str(entry.citation_id)+"]",
+                    "verification":"exact_quote_only"}
+        except Exception:
+            return _scope_denied()
+
+    registry.register(ToolDefinition(name="evidence.cite",version="1",
+        description=("Associe une affirmation à un extrait relu via research.evidence dans ce run. "
+                     "Fournis une citation textuelle exacte et l'affirmation soutenue. "
+                     "Insère l'affirmation exacte suivie du marker retourné dans la réponse finale. "
+                     "Vérifie sens, date, négation et portée : le contrôle lexical ne prouve pas l'implication."),
+        input_schema={"type":"object","required":["span_id","claim","quote"],
+          "properties":{"span_id":{"type":"string"},"claim":{"type":"string"},
+                        "quote":{"type":"string"},"run_id":{"type":"string"},
+                        "profile_id":{"type":"string"},"project_id":{"type":"string"}}},
+        effect_class=EffectClass.READ,idempotent=False),handler=_evidence_cite)
 
     def _research_cancel(payload: dict[str, Any]) -> dict[str, Any]:
         job_id = _uuid(payload.get("job_id"))
@@ -219,7 +277,8 @@ def build_read_tool_stack(
                 "Deep research compact: crawl/search hors prompt, pertinence auto, "
                 "retour = coverage + fact_ledger (clips) + for_llm (résidu) + outcome. "
                 "Pour le texte d’un span : research.evidence. "
-                "Citations = evidence.cite seulement."
+                "Les extraits sont des candidats non vérifiés. Relire le span utile puis evidence.cite "
+                "pour chaque affirmation, avec le marqueur retourné dans la synthèse."
             ),
             input_schema={
                 "type": "object",

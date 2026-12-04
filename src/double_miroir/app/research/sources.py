@@ -76,21 +76,24 @@ def diversify_query_plan(question: str, *, families: list[str] | None = None) ->
     """
     from double_miroir.app.prompt.catalog import RESEARCH_PLAN_V1
 
-    chosen = families or list(DEFAULT_FAMILIES)
+    from double_miroir.app.research.investigation import aspects_for
+    chosen = list(dict.fromkeys(families or DEFAULT_FAMILIES))
     plan: list[dict[str, Any]] = []
     for fam in chosen:
         plan.append({"family": fam, "query": question, "gap": "full_question", "stop": "family_round"})
-    tokens = [t for t in question.lower().split() if len(t) >= 4][:4]
-    for tok in tokens:
-        for fam in chosen:
-            plan.append(
-                {
-                    "family": fam,
-                    "query": tok,
-                    "gap": f"token:{tok}",
-                    "stop": "token_round",
-                }
-            )
+    facets = aspects_for(question)
+    anchor = facets[0].label
+    for variant in ("", " evidence sources", " limitations contradictions"):
+        for facet in facets:
+            focus = facet.label
+            query = f"{anchor} {focus}".strip() if focus != anchor else anchor
+            for fam in chosen:
+                candidate = (query + variant).strip()
+                if any(step["family"] == fam and step["query"] == candidate for step in plan):
+                    continue
+                plan.append({"family": fam, "query": candidate, "gap": facet.key,
+                             "stop": "adaptive_gap", "variant": variant.strip()})
+    plan = plan[:96]
     meta = RESEARCH_PLAN_V1.meta()
     meta["mode"] = "host_deterministic"
     for step in plan:
@@ -221,7 +224,7 @@ def search_family(
     if family not in SOURCE_FAMILIES:
         return []
     kind, docs = SOURCE_FAMILIES[family]
-    stub = family in {"web", "connector"}
+    stub = family in {"web", "connector", "corpus"}
     return _hits_from_docs(
         kind=kind,
         docs=docs,

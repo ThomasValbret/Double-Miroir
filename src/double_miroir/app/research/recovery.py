@@ -94,7 +94,7 @@ def overlap_score(query_tokens: set[str], text: str) -> float:
 
 @dataclass
 class ResolvedFact:
-    """Fact settled deterministically — no LLM needed to 'find' it again."""
+    """Lexically selected evidence candidate, not an established fact."""
 
     uri: str
     title: str
@@ -163,8 +163,8 @@ class RecoveryBundle:
             "covered_aspects": self.covered_aspects,
             "sources_index": self.sources_index,
             "note": (
-                "Faits extraits sans LLM (chevauchement lexical / aspects). "
-                "Ne pas renvoyer ces passages bruts au modèle."
+                "Passages candidats sélectionnés lexicalement, pas des faits vérifiés. "
+                "Relire les spans et vérifier chaque affirmation."
             ),
         }
 
@@ -216,6 +216,7 @@ class RecoveryBundle:
                     "span_id": fact.span_id,
                     "citation_id": fact.citation_id,
                     "clip": clip,
+                    "verification": "candidate_only",
                     "stub": fact.stub,
                 }
             )
@@ -243,7 +244,7 @@ class RecoveryBundle:
             "mode": "relevant_residual_only",
             "instruction": (
                 "Budget contexte serré : trancher uniquement ce résidu pertinent. "
-                "Les faits auto-scorés sont dans fact_ledger (clips). "
+                "Les passages candidats auto-scorés sont dans fact_ledger (clips), non vérifiés. "
                 "Pour plus de texte : research.evidence(span_id=…). "
                 "Ne pas redemander le crawl brut."
             ),
@@ -298,9 +299,12 @@ class RecoveryBundle:
 
 
 def _aspect_keys_for_text(text: str, aspects: list[CoverageAspect]) -> list[str]:
+    from double_miroir.app.research.investigation import matched_aspects
     lower = (text or "").lower()
-    keys: list[str] = []
+    keys: list[str] = [a.key for a in matched_aspects(text, [a for a in aspects if a.key.startswith("facet:")])]
     for aspect in aspects:
+        if aspect.key.startswith("facet:"):
+            continue
         if aspect.key == "aspect:overall":
             if text.strip():
                 keys.append(aspect.key)
@@ -480,8 +484,8 @@ def recover_from_sources(
             ResidualItem(
                 kind="synthesis",
                 hint=(
-                    "Répondre à la question en s’appuyant sur deterministic.resolved_facts "
-                    "et sur le résidu ci-dessus ; ne pas retravailler le crawl brut."
+                    "Les resolved_facts sont seulement des passages candidats. "
+                    "Vérifier les affirmations, limites et contradictions sur les spans."
                 ),
                 passages=[],
                 aspect_keys=open_aspects,

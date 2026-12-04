@@ -87,6 +87,7 @@ class IntentRoute:
                 "research.deep",
                 "research.status",
                 "research.evidence",
+                "evidence.cite",
                 "research.cancel",
                 "search.cited",
             ):

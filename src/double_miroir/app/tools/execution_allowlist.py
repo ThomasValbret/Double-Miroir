@@ -22,6 +22,8 @@ CHAT_SUPPORTED_TOOLS: tuple[str, ...] = (
     "research.deep",
     "research.status",
     "research.evidence",
+    "evidence.cite",
+    "research.cancel",
     "files.read",
     "memory.recall",
 ) + CODE_ANNOUNCED_TOOLS + ("observation.read",)

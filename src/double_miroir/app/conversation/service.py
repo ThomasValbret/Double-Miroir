@@ -175,6 +175,8 @@ class ConversationService:
         if hasattr(self.memory, "bind_embeddings"):
             self.memory.bind_embeddings(self.embeddings)
         self.tools = tools or build_read_tool_stack()
+        self.tools.research.cancel_run_check = self._research_cancel_requested
+        self.tools.research.plan_advisor = self._research_plan_advice
         # Share one ArtifactManager across tools, context, and the code canvas.
         if artifacts is not None:
             self.artifacts = artifacts
@@ -1555,6 +1557,7 @@ class ConversationService:
             "enable_rewrite": self.inference.enable_rewrite,
             "enable_intake_aux": self.inference.enable_intake_aux,
             "enable_cognitive_aux": self.inference.enable_cognitive_aux,
+            "enable_research_planner": self.inference.enable_research_planner,
             "enable_compaction": self.inference.enable_compaction,
             "enable_async_memory": self.inference.enable_async_memory
             and mem_policy.allow_write,
@@ -2925,6 +2928,78 @@ class ConversationService:
                 allowed = set(supported)
                 announced = [n for n in announced if n in allowed]
         return announced
+
+    def _research_cancel_requested(self, run_id: UUID) -> bool:
+        try:
+            return self.orchestrator.get(run_id).cancel_requested
+        except DomainError:
+            return False
+
+    def _research_plan_advice(self, run_id: UUID, question: str, families: list[str],
+                              host_plan: list[dict[str, Any]], research_budget: Any) -> dict[str, Any] | None:
+        """At most one structured research planning call on the locked provider."""
+        from double_miroir.app.prompt.catalog import RESEARCH_PLAN_V1
+        from double_miroir.app.research.investigation import tokens
+        try:
+            run = self.orchestrator.get(run_id)
+        except DomainError:
+            return None
+        working = self.orchestrator.working_memory(run_id)
+        locked = working.get("locked_inference") or {}
+        intent = self._intent_from_working(working)
+        original = str(working.get("raw_user_message") or run.goal)
+        if (run.cancel_requested or working.get("research_planner_attempted")
+                or not locked.get("enable_research_planner",self.inference.enable_research_planner)
+                or locked.get("effort")=="rapide" or not intent._wants_deep_research_autorun()
+                or not intent.recherche_web or not tokens(original)&tokens(question)
+                or not any(f in {"web_public","web_crawl"} for f in families)
+                or len(original)>6000 or len(question)>6000):
+            return None
+        # The planner sees the user's request and a deterministic plan derived
+        # from it, not documents, historical memories or retrieved page text.
+        prompt = RESEARCH_PLAN_V1.render(question=original,
+            families=json.dumps([f for f in families if f in {"web_public","web_crawl"}]),
+            host_plan=json.dumps([{"family":s["family"],"query":s["query"],"gap":s["gap"]}
+                                  for s in host_plan[:6]],ensure_ascii=False))
+        messages = [{"role":"system","content":"Planificateur consultatif. Aucun outil, aucun effet. "
+                     "Ne propose que des requêtes publiques ancrées dans la demande; JSON uniquement."},
+                    {"role":"user","content":prompt}]
+        provider = self._provider_for_run(run_id)
+        pack = provider.pack
+        max_tokens = min(512,int(getattr(pack.capabilities,"max_output_tokens",None) or 512))
+        prepared=prepare_request_body(dialect=pack.tool_dialect,provider=pack.provider,
+            model=pack.model,messages=messages,tools=None,max_tokens=max_tokens,
+            temperature=0.0,options={},stream=False)
+        window=int(locked.get("window") or pack.capabilities.context_tokens)
+        rate=float(getattr(pack,"cost_per_1k_tokens_usd",0) or 0)
+        reserve=(int(locked.get("input_tokens") or 0)+int(locked.get("main_max_tokens") or 0))*rate/1000
+        elapsed=(datetime.now(timezone.utc)-run.budget.started_at).total_seconds() if run.budget.started_at else 0
+        if (prepared.tokens_est+max_tokens+256>window or run.budget.remaining_steps()<9 or
+                run.budget.would_exceed(extra_cost=reserve+(prepared.tokens_est+max_tokens)*rate/1000) or
+                elapsed+5>=run.budget.max_duration_seconds):
+            working["research_planner_status"]="skipped_budget"
+            return None
+        working["research_planner_attempted"]=True
+        try:
+            result,rec=self.call_port.complete(provider,CompletionRequest(messages=messages,
+                temperature=0.0,max_tokens=max_tokens,
+                response_format={"type":"json_object"} if pack.capabilities.structured_json else None),
+                phase="research.plan",kind="aux",run_id=run_id,prompt_meta=RESEARCH_PLAN_V1.meta())
+            self._record_usage(run_id,raw=result.usage,kind="research.plan",
+                transmitted_chars=prepared.body_chars,latency_ms=rec.latency_ms)
+            if (self.orchestrator.get(run_id).cancel_requested or result.tool_calls or
+                    result.finish_reason not in {"stop","STOP"} or len(result.text)>16000):
+                raise ValueError("invalid planning response")
+            data=json.loads(result.text)
+            if not isinstance(data,dict) or not isinstance(data.get("axes"),list):
+                raise ValueError("invalid planning shape")
+            working["research_planner_status"]="proposal_received"
+            self.orchestrator.journal.append(run_id,"research.plan_proposed",state=run.state,
+                payload={"count":min(8,len(data["axes"])),"untrusted":True})
+            return data
+        except Exception:
+            working["research_planner_status"]="fallback"
+            return None
 
     def _tool_loop(self, run_id: UUID, intent: IntentRoute) -> Iterator[RunEvent]:
         """One ReAct tool cycle: SELECT → AUTHORIZE → ACT (parallel) → OBSERVE → VERIFY."""
@@ -4598,6 +4673,12 @@ class ConversationService:
                 payload={"chars": len(rewritten), "reason": run.state.value},
             )
         citation_refs = self._collect_citation_refs(run_id)
+        # Convert only accepted citation markers, not model-invented IDs.
+        for ref in citation_refs:
+            marker = "[cite:" + str(ref["citation_id"]) + "]"
+            rewritten = rewritten.replace(marker, "[^" + str(ref["index"]) + "]")
+        import re as _citation_re
+        rewritten = _citation_re.sub(r"\[cite:[0-9a-fA-F-]{36}\]", "[citation non vérifiée]", rewritten)
         working = self.orchestrator.working_memory(run_id)
         lineage_kind = str(working.get("lineage_kind") or "")
         parent_message_id = None
@@ -4846,6 +4927,7 @@ class ConversationService:
             return []
         refs: list[dict[str, Any]] = []
         seen_spans: set[UUID] = set()
+        text = self._stream_buffers.get(run_id, "")
         for entry in evidence.list_entries(run_id=run_id):
             # Footnotes require a claim-bearing citation (not mere consultation).
             if entry.citation_id is None:
@@ -4861,6 +4943,12 @@ class ConversationService:
             claim = (citation.claim or "").strip()
             if not claim:
                 continue
+            if entry.tool_name == "evidence.cite":
+                marker = "[cite:" + str(citation.id) + "]"
+                # A proposed citation is not a final claim. Both the exact
+                # assertion and adjacent marker must occur in the answer.
+                if claim + " " + marker not in text and claim + marker not in text:
+                    continue
             seen_spans.add(entry.span_id)
             refs.append(
                 {
@@ -4876,6 +4964,7 @@ class ConversationService:
                     "revision": (source.metadata or {}).get("revision")
                     or (source.metadata or {}).get("digest"),
                     "tool_name": entry.tool_name,
+                    "verification": "exact_quote_only" if entry.tool_name == "evidence.cite" else "legacy_claim",
                     "untrusted": True,
                 }
             )
