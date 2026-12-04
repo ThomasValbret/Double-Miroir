@@ -179,14 +179,40 @@ class ProjectSourcesService:
         rejected: list[dict[str, Any]] = []
         seen_admit: set[str] = set()
 
-        for raw_id in raw:
+        for raw_token in raw:
+            # Optional pin: ``ref_or_id@digest`` rejects stale revisions.
+            expected_rev: str | None = None
+            raw_id = raw_token
+            if "@" in raw_token:
+                head, _, tail = raw_token.partition("@")
+                if head and tail:
+                    raw_id, expected_rev = head, tail
+
             src = by_public.get(raw_id) or by_ref.get(raw_id)
+            forbidden = False
             if src is None:
                 # Direct UUID lookup (API may pass public id without project filter).
                 try:
                     src = self._lookup(UUID(raw_id), actor=actor)
-                except (ValueError, NotFoundError, IsolationError):
+                except IsolationError:
+                    # Cross-profile → forbidden (never legacy-admit).
+                    forbidden = True
                     src = None
+                except (ValueError, NotFoundError):
+                    src = None
+
+            if forbidden:
+                item = {
+                    "input_id": raw_token,
+                    "public_id": None,
+                    "ref_id": None,
+                    "kind": None,
+                    "revision": None,
+                    "status": "forbidden",
+                }
+                resolved.append(item)
+                rejected.append(item)
+                continue
 
             if src is None:
                 # Legacy attachment id not linked as project_source — still admit
@@ -195,7 +221,7 @@ class ProjectSourcesService:
                     UUID(raw_id)
                 except ValueError:
                     item = {
-                        "input_id": raw_id,
+                        "input_id": raw_token,
                         "public_id": None,
                         "ref_id": None,
                         "kind": None,
@@ -205,8 +231,22 @@ class ProjectSourcesService:
                     resolved.append(item)
                     rejected.append(item)
                     continue
+                if expected_rev:
+                    # Pin without project-source digest → cannot verify → reject.
+                    item = {
+                        "input_id": raw_token,
+                        "public_id": None,
+                        "ref_id": raw_id,
+                        "kind": "attachment",
+                        "revision": None,
+                        "expected_revision": expected_rev,
+                        "status": "stale",
+                    }
+                    resolved.append(item)
+                    rejected.append(item)
+                    continue
                 item = {
-                    "input_id": raw_id,
+                    "input_id": raw_token,
                     "public_id": None,
                     "ref_id": raw_id,
                     "kind": "attachment",
@@ -221,7 +261,7 @@ class ProjectSourcesService:
 
             if project_id is not None and src.project_id != project_id:
                 item = {
-                    "input_id": raw_id,
+                    "input_id": raw_token,
                     "public_id": str(src.id),
                     "ref_id": src.ref_id,
                     "kind": src.kind,
@@ -234,7 +274,7 @@ class ProjectSourcesService:
 
             if src.revoked_at is not None:
                 item = {
-                    "input_id": raw_id,
+                    "input_id": raw_token,
                     "public_id": str(src.id),
                     "ref_id": src.ref_id,
                     "kind": src.kind,
@@ -245,13 +285,43 @@ class ProjectSourcesService:
                 rejected.append(item)
                 continue
 
+            rights = (src.metadata or {}).get("rights") or {}
+            mode = str(rights.get("mode") or "read").lower()
+            if mode in {"deny", "forbidden", "none", "blocked"}:
+                item = {
+                    "input_id": raw_token,
+                    "public_id": str(src.id),
+                    "ref_id": src.ref_id,
+                    "kind": src.kind,
+                    "revision": (src.metadata or {}).get("digest"),
+                    "status": "forbidden",
+                }
+                resolved.append(item)
+                rejected.append(item)
+                continue
+
+            current_rev = str((src.metadata or {}).get("digest") or "")
+            if expected_rev and current_rev and expected_rev != current_rev:
+                item = {
+                    "input_id": raw_token,
+                    "public_id": str(src.id),
+                    "ref_id": src.ref_id,
+                    "kind": src.kind,
+                    "revision": current_rev,
+                    "expected_revision": expected_rev,
+                    "status": "stale",
+                }
+                resolved.append(item)
+                rejected.append(item)
+                continue
+
             ref = src.ref_id or str(src.id)
             item = {
-                "input_id": raw_id,
+                "input_id": raw_token,
                 "public_id": str(src.id),
                 "ref_id": ref,
                 "kind": src.kind,
-                "revision": (src.metadata or {}).get("digest"),
+                "revision": current_rev or (src.metadata or {}).get("digest"),
                 "label": src.label,
                 "status": "ok",
             }

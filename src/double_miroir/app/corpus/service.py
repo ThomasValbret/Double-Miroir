@@ -122,6 +122,10 @@ class CorpusHit:
     source_kind: str = "attachment"
     source_id: str = ""
     truncated: bool = False
+    char_start: int = 0
+    char_end: int = 0
+    page: int | None = None
+    locator: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -135,6 +139,10 @@ class CorpusHit:
             "source_kind": self.source_kind,
             "source_id": self.source_id,
             "truncated": self.truncated,
+            "char_start": self.char_start,
+            "char_end": self.char_end,
+            "page": self.page,
+            "locator": self.locator,
         }
 
 
@@ -442,20 +450,7 @@ class CorpusService:
                 text = text[:remaining]
                 truncated = True
             used += len(text)
-            hits.append(
-                CorpusHit(
-                    entry_id=entry.id,
-                    title=entry.title,
-                    path=entry.path,
-                    text=text,
-                    score=score,
-                    digest=entry.digest,
-                    attachment_id=entry.attachment_id,
-                    source_kind=entry.source_kind,
-                    source_id=entry.source_id,
-                    truncated=truncated,
-                )
-            )
+            hits.append(self._hit_from_entry(entry, text=text, score=score, truncated=truncated))
         return hits
 
     def passages_for_sources(
@@ -504,6 +499,10 @@ class CorpusService:
                     "score": hit.score,
                     "truncated": hit.truncated,
                     "revision": hit.digest,
+                    "char_start": hit.char_start,
+                    "char_end": hit.char_end,
+                    "page": hit.page,
+                    "locator": hit.locator or hit.path,
                 }
             )
         return out
@@ -1116,6 +1115,13 @@ class CorpusService:
             "provenance": record.provenance,
             "rights": record.rights,
         }
+        # Preserve PDF page/zone structure for localized passages.
+        structure = record.parse_result.get("structure")
+        if structure:
+            meta["structure"] = structure
+        refs = record.parse_result.get("references")
+        if refs:
+            meta["references"] = refs
         if duplicate_of:
             meta["duplicate_of"] = duplicate_of
         rel = str((record.provenance or {}).get("relative_path") or record.filename)
@@ -1210,20 +1216,71 @@ class CorpusService:
                 truncated = True
             used += len(text)
             hits.append(
-                CorpusHit(
-                    entry_id=entry.id,
-                    title=entry.title,
-                    path=entry.path,
-                    text=text,
-                    score=0.05,
-                    digest=entry.digest,
-                    attachment_id=entry.attachment_id,
-                    source_kind=entry.source_kind,
-                    source_id=entry.source_id,
-                    truncated=truncated,
-                )
+                self._hit_from_entry(entry, text=text, score=0.05, truncated=truncated)
             )
         return hits
+
+    def _hit_from_entry(
+        self,
+        entry: CorpusEntry,
+        *,
+        text: str,
+        score: float,
+        truncated: bool,
+    ) -> CorpusHit:
+        """Build a hit with localized offsets / page / locator when available."""
+        char_end = len(text)
+        page, locator = self._localize_passage(entry, text)
+        return CorpusHit(
+            entry_id=entry.id,
+            title=entry.title,
+            path=entry.path,
+            text=text,
+            score=score,
+            digest=entry.digest,
+            attachment_id=entry.attachment_id,
+            source_kind=entry.source_kind,
+            source_id=entry.source_id,
+            truncated=truncated,
+            char_start=0,
+            char_end=char_end,
+            page=page,
+            locator=locator or entry.path,
+        )
+
+    def _localize_passage(
+        self, entry: CorpusEntry, text: str
+    ) -> tuple[int | None, str]:
+        """Derive page + locator from indexed PDF structure or path offsets."""
+        meta = entry.metadata or {}
+        structure = meta.get("structure") or {}
+        pages = structure.get("pages") if isinstance(structure, dict) else None
+        if isinstance(pages, list) and pages:
+            # Match first page whose extract appears in the admitted window.
+            for p in pages:
+                if not isinstance(p, dict):
+                    continue
+                page_no = p.get("page")
+                page_text = str(p.get("text") or "")
+                if page_text and page_text[:80] in text:
+                    zones = p.get("zones") or []
+                    zone_id = ""
+                    if zones and isinstance(zones[0], dict):
+                        zone_id = str(zones[0].get("zone_id") or "")
+                    loc = f"{entry.path}#page={page_no}"
+                    if zone_id:
+                        loc = f"{loc}&zone={zone_id}"
+                    try:
+                        return int(page_no), loc
+                    except (TypeError, ValueError):
+                        return None, loc
+            # Fallback: first page marker in joined text ``[page N]``.
+            m = re.search(r"\[page\s+(\d+)\]", text)
+            if m:
+                page_no = int(m.group(1))
+                return page_no, f"{entry.path}#page={page_no}"
+        # Non-PDF: path + character window.
+        return None, f"{entry.path}#chars=0-{len(text)}"
 
     def _score(self, q_tokens: list[str], entry: CorpusEntry) -> float:
         if not q_tokens:

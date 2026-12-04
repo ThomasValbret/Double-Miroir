@@ -567,21 +567,64 @@ class PostgresChatStore:
         )
 
     def next_event_seq(self, run_id: UUID) -> int:
-        # Atomic allocate under row lock on runs (and the process PG lock).
+        """Peek next seq (tests / diagnostics). Prefer ``append_event`` for writes."""
         with self.pg._lock:
-            with self.pg._conn.cursor() as cur:
-                cur.execute("SELECT id FROM runs WHERE id = %s FOR UPDATE", (str(run_id),))
-                cur.execute(
-                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = %s",
-                    (str(run_id),),
-                )
-                seq = int(cur.fetchone()[0])
-            self.pg._conn.commit()
+            try:
+                with self.pg._conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id FROM runs WHERE id = %s FOR UPDATE",
+                        (str(run_id),),
+                    )
+                    cur.execute(
+                        "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = %s",
+                        (str(run_id),),
+                    )
+                    seq = int(cur.fetchone()[0])
+                self.pg._conn.commit()
+            except Exception:
+                self.pg._conn.rollback()
+                raise
         return seq
 
     def append_event(self, event: RunEvent) -> RunEvent:
-        self.pg.append_event(event)
-        return event
+        """Allocate seq + insert in one transaction (cross-process safe).
+
+        ``next_event_seq`` alone then insert raced when two compositions shared
+        the same DATABASE_URL (UniqueViolation on ``run_events_run_id_seq_key``).
+        """
+        with self.pg._lock:
+            try:
+                with self.pg._conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id FROM runs WHERE id = %s FOR UPDATE",
+                        (str(event.run_id),),
+                    )
+                    cur.execute(
+                        "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = %s",
+                        (str(event.run_id),),
+                    )
+                    seq = int(cur.fetchone()[0])
+                    cur.execute(
+                        """
+                        INSERT INTO run_events (
+                          id, run_id, seq, event_type, state, payload, created_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s)
+                        """,
+                        (
+                            str(event.id),
+                            str(event.run_id),
+                            seq,
+                            event.event_type,
+                            event.state.value if event.state else None,
+                            json.dumps(event.payload),
+                            event.created_at,
+                        ),
+                    )
+                self.pg._conn.commit()
+            except Exception:
+                self.pg._conn.rollback()
+                raise
+        return event.model_copy(update={"seq": seq})
 
     def list_events(self, run_id: UUID) -> list[RunEvent]:
         return self.pg.list_events(run_id)

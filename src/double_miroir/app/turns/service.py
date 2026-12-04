@@ -108,13 +108,14 @@ class TurnService:
             idempotency_key=idempotency_key,
             start_executor=False,
             attachment_ids=plan.attachment_ids or None,
-            source_ids=source_ids or None,
+            source_ids=source_ids,
             max_output_tokens=max_output_tokens,
             route="turn",
         )
         working = self.svc.orchestrator.working_memory(run.id)
         working["modality_plan"] = plan.to_dict()
-        if source_ids:
+        # Stamp even when [] so edit/regenerate keep "none" (≠ defaults).
+        if source_ids is not None:
             working["source_ids"] = [str(s) for s in source_ids]
         working["api_turn"] = True
         # Apply native vision parts onto frozen provider messages once assembled.

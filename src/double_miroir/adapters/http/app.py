@@ -35,6 +35,16 @@ def _json_error(exc: Exception, status: int) -> JSONResponse:
     return JSONResponse({"error": str(exc), "type": type(exc).__name__}, status_code=status)
 
 
+def _optional_source_ids(body: dict[str, Any]) -> list[str] | None:
+    """Tri-state selection: absent → defaults; ``[]`` → none; list → explicit.
+
+    Empty list must not collapse to ``None`` (that would re-apply project defaults).
+    """
+    if "source_ids" not in body:
+        return None
+    return [str(x) for x in (body.get("source_ids") or [])]
+
+
 def _bearer(request: Request) -> str | None:
     auth = request.headers.get("authorization") or ""
     if auth.lower().startswith("bearer "):
@@ -716,12 +726,19 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             attachment_ids = [
                 UUID(str(x)) for x in (body.get("attachment_ids") or [])
             ]
-            source_ids: list[str] = [str(x) for x in (body.get("source_ids") or [])]
-            # Merge selected project attachment sources into the turn (Lot 3/5).
+            # Tri-state: absent → defaults; [] → none; list → explicit.
+            source_ids = _optional_source_ids(body)
+            explicit_sources = source_ids is not None
+            # Merge selected project attachment sources only in defaults mode.
             conv = svc.workspace.get_conversation(conversation_id, actor=sess.profile_id)
-            if conv.project_id is not None and body.get("include_project_sources", True):
+            if (
+                not explicit_sources
+                and conv.project_id is not None
+                and body.get("include_project_sources", True)
+            ):
+                source_ids = []
                 seen = {str(a) for a in attachment_ids}
-                seen_src = set(source_ids)
+                seen_src: set[str] = set()
                 for src in svc.project_sources.list_for_project(
                     actor=sess.profile_id,
                     project_id=conv.project_id,
@@ -739,6 +756,9 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                         seen.add(src.ref_id)
                     except ValueError:
                         continue
+                # Empty project selection → None so service applies selected_ref_ids.
+                if not source_ids:
+                    source_ids = None
             # Texte utilisateur verbatim — pièces typées à part (pas dans le contenu).
             content = body["content"]
             composer_note = None
@@ -760,7 +780,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 parent_run_id=UUID(str(parent_raw)) if parent_raw else None,
                 start_executor=True,
                 attachment_ids=attachment_ids or None,
-                source_ids=source_ids or None,
+                source_ids=source_ids,
                 max_output_tokens=body.get("max_output_tokens"),
             )
         except (KeyError, ValueError, DomainError) as exc:
@@ -1277,13 +1297,13 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             project_id = UUID(body["project_id"]) if body.get("project_id") else None
             if project_id is not None:
                 svc.workspace.get_project(project_id, actor=sess.profile_id)
-            selected = None
-            if project_id is not None and body.get("use_selected_sources", True):
+            selected = _optional_source_ids(body)
+            if selected is None and project_id is not None and body.get(
+                "use_selected_sources", True
+            ):
                 selected = svc.project_sources.selected_ref_ids(
                     actor=sess.profile_id, project_id=project_id
                 ) or None
-            if body.get("source_ids"):
-                selected = [str(x) for x in body["source_ids"]]
             batch_size = body.get("batch_size")
             report = svc.corpus.synthesize(
                 actor=sess.profile_id,
@@ -2205,12 +2225,17 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             actor = _require_actor(request, svc)
             body = await request.json()
             attachment_ids = [UUID(str(a)) for a in (body.get("attachment_ids") or [])]
-            source_ids: list[UUID | str] = []
-            for raw in body.get("source_ids") or []:
-                try:
-                    source_ids.append(UUID(str(raw)))
-                except ValueError:
-                    source_ids.append(str(raw))
+            # Preserve explicit empty list (none ≠ defaults).
+            source_ids: list[UUID | str] | None
+            if "source_ids" not in body:
+                source_ids = None
+            else:
+                source_ids = []
+                for raw in body.get("source_ids") or []:
+                    try:
+                        source_ids.append(UUID(str(raw)))
+                    except ValueError:
+                        source_ids.append(str(raw))
             conn_raw = body.get("connection_id")
             conv_raw = body.get("conversation_id")
             proj_raw = body.get("project_id")
@@ -2221,7 +2246,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 attachment_ids=attachment_ids or None,
                 conversation_id=UUID(str(conv_raw)) if conv_raw else None,
                 project_id=UUID(str(proj_raw)) if proj_raw else None,
-                source_ids=source_ids or None,
+                source_ids=source_ids,
                 title=body.get("title"),
                 provider=body.get("provider", "mock-alpha"),
                 model=str(body.get("model") or ""),

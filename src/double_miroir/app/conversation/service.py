@@ -1056,7 +1056,8 @@ class ConversationService:
         self._run_bound_providers[run.id] = prov
         if att_ids:
             working["attachment_ids"] = [str(a) for a in att_ids]
-        if effective_source_ids:
+        # Always stamp selection (including []) so edit/regenerate don't revive defaults.
+        if source_ids is not None or effective_source_ids is not None:
             working["source_ids"] = list(effective_source_ids)
         user_msg = self.workspace.update_message(
             conversation_id,
@@ -3997,14 +3998,18 @@ class ConversationService:
                         "digest": p.get("content_hash") or p.get("revision"),
                         "entry_id": p.get("entry_id"),
                         "revision": p.get("revision") or p.get("content_hash"),
+                        "page": p.get("page"),
+                        "locator": p.get("locator"),
                     },
                 )
                 span = SourceSpan(
                     source_id=source.id,
-                    start=0,
-                    end=len(text),
+                    start=int(p.get("char_start") or 0),
+                    end=int(p.get("char_end") or len(text)),
                     text=text,
-                    locator=str(p.get("path") or p.get("filename") or ""),
+                    locator=str(
+                        p.get("locator") or p.get("path") or p.get("filename") or ""
+                    ),
                 )
                 # Consulted only — no claim ⇒ no footnote citation.
                 evidence.record(
