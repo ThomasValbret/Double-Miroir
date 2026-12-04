@@ -170,25 +170,13 @@
     state.pubkey = data.public_key_pem;
   }
 
-  function encryptPassword(password) {
-    if (!window.JSEncrypt) throw new Error("JSEncrypt missing");
-    const enc = new JSEncrypt();
-    enc.setPublicKey(state.pubkey);
-    const cipher = enc.encrypt(password);
-    if (!cipher) throw new Error("encryption failed");
-    // JSEncrypt returns standard base64; server expects urlsafe — normalize.
-    return cipher.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "") +
-      "==".slice((cipher.length * 3) % 4); // keep padding via urlsafe decode tolerance
-  }
-
-  // Prefer raw base64url without breaking OAEP ciphertext.
-  function encryptPasswordB64(password) {
-    const enc = new JSEncrypt();
-    enc.setPublicKey(state.pubkey);
-    const cipher = enc.encrypt(password);
-    if (!cipher) throw new Error("encryption failed");
-    // Convert std base64 → urlsafe base64 for Python urlsafe_b64decode
-    return cipher.replace(/\+/g, "-").replace(/\//g, "_");
+  async function encryptPasswordB64(password) {
+    if (!window.crypto?.subtle) throw new Error("Connexion : HTTPS ou localhost requis pour le chiffrement natif.");
+    const pem = state.pubkey.replace(/-----[^-]+-----/g, "").replace(/\s/g, "");
+    const bytes = Uint8Array.from(atob(pem), x => x.charCodeAt(0));
+    const key = await crypto.subtle.importKey("spki", bytes, {name:"RSA-OAEP",hash:"SHA-256"}, false, ["encrypt"]);
+    const cipher = await crypto.subtle.encrypt({name:"RSA-OAEP"},key,new TextEncoder().encode(String(password)));
+    return btoa(String.fromCharCode(...new Uint8Array(cipher))).replace(/\+/g,"-").replace(/\//g,"_");
   }
 
   function showApp() {
@@ -306,7 +294,7 @@
         Number(localStorage.getItem(`dm_run_cursor_${state.activeRunId}`) || 0) || 0;
     }
 
-    if (!forceNew && state.projectId && state.conversationId) {
+    if (!forceNew && state.conversationId) {
       try {
         const msgs = await api(`/conversations/${state.conversationId}/messages`);
         renderThread(msgs.messages || []);
@@ -323,6 +311,11 @@
       }
     }
 
+    if (forceNew && !state.projectId && state.conversationId) {
+      const conv = await api("/conversations",{method:"POST",json:{title:"Nouveau chat"}});
+      state.conversationId=conv.id; state.activeRunId=null; state.lastEventSeq=0;
+      persistWorkspace(); renderThread([]); restoreComposerDraft(); await refreshThreads(); return;
+    }
     const project = await resolveProjectForWorkspace();
     state.projectId = project.id;
     await refreshProjectsRail();
@@ -375,7 +368,9 @@
         if (p.id === state.projectId) opt.selected = true;
         sel.appendChild(opt);
       }
-      const active = state.projects.find((p) => p.id === state.projectId) || state.projects[0];
+      const none = document.createElement("option"); none.value = ""; none.textContent = "Hors projet";
+      sel.prepend(none); sel.value = state.projectId || "";
+      const active = state.projects.find((p) => p.id === state.projectId);
       if (active) {
         state.projectId = active.id;
         $("#project-instructions").value = active.instructions || "";
@@ -389,6 +384,10 @@
         }
         await refreshProjectSources();
         await refreshComposerSources();
+      } else {
+        $("#project-instructions").value = ""; $("#project-source-url").value = "";
+        $("#project-url-version").textContent = ""; $("#project-memory-policy").value = "inherit";
+        await refreshProjectSources(); await refreshComposerSources();
       }
       document.querySelector(".chat-layout")?.classList.add("with-threads");
       updateComposerProjectLabel();
@@ -399,10 +398,13 @@
 
   async function refreshProjectSources() {
     const ul = $("#project-sources-list");
-    if (!ul || !state.projectId) return;
-    ul.innerHTML = "";
+    if (!ul) return;
+    const project = state.projectId, token = state.token;
+    ul.replaceChildren();
+    if (!project) return;
     try {
-      const data = await api(`/projects/${state.projectId}/sources`);
+      const data = await api(`/projects/${project}/sources`);
+      if (project !== state.projectId || token !== state.token) return;
       for (const s of data.sources || []) {
         const li = document.createElement("li");
         li.innerHTML = `<label class="row">
@@ -410,11 +412,15 @@
           <span>${escapeHtml(s.label || s.ref_id || s.kind)}</span>
         </label>`;
         li.querySelector("input")?.addEventListener("change", async (ev) => {
-          await api(`/project-sources/${s.id}`, {
-            method: "PATCH",
-            json: { selected: !!ev.target.checked },
-          });
-          await refreshComposerSources();
+          const target = ev.target, checked = target.checked;
+          target.disabled = true;
+          try {
+            await api(`/project-sources/${s.id}`, {method:"PATCH", json:{selected:checked}});
+            if (project === state.projectId && token === state.token) await refreshComposerSources();
+          } catch (ex) {
+            target.checked = !checked;
+            if (project === state.projectId && token === state.token) setChatError(ex.message);
+          } finally { target.disabled = false; }
         });
         ul.appendChild(li);
       }
@@ -422,15 +428,19 @@
         ul.innerHTML = `<li class="hint">Aucune source — importez depuis le composeur</li>`;
       }
     } catch (ex) {
-      ul.innerHTML = `<li class="error">${escapeHtml(String(ex.message || ex))}</li>`;
+      if (project === state.projectId && token === state.token) ul.innerHTML = `<li class="error">${escapeHtml(String(ex.message || ex))}</li>`;
     }
   }
 
   async function refreshComposerSources() {
     const box = $("#composer-sources");
-    if (!box || !state.projectId) return;
+    if (!box) return;
+    const project = state.projectId, token = state.token;
+    box.textContent = "";
+    if (!project) return;
     try {
-      const data = await api(`/projects/${state.projectId}/sources?selected=1`);
+      const data = await api(`/projects/${project}/sources?selected=1`);
+      if (project !== state.projectId || token !== state.token) return;
       const labels = (data.sources || []).map((s) => s.label || s.ref_id).filter(Boolean);
       const pending = state.pendingAttachmentIds.length
         ? ` · pièces tour : ${state.pendingAttachmentIds.length}`
@@ -439,44 +449,11 @@
         ? `Sources projet : ${labels.join(", ")}${pending}`
         : `Sources projet : (aucune sélectionnée)${pending}`;
     } catch {
-      box.textContent = "";
+      if (project === state.projectId && token === state.token) box.textContent = "Sélection des sources indisponible";
     }
   }
 
-  function renderMarkdown(src) {
-    const raw = String(src || "");
-    const fences = [];
-    let text = raw.replace(/```([^\n`]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
-      const i = fences.length;
-      fences.push({ lang: String(lang || "").trim(), code: String(code || "").replace(/\n$/, "") });
-      return `\u0000FENCE${i}\u0000`;
-    });
-    text = escapeHtml(text);
-    text = text.replace(/^### (.+)$/gm, "<h3>$1</h3>");
-    text = text.replace(/^## (.+)$/gm, "<h2>$1</h2>");
-    text = text.replace(/^# (.+)$/gm, "<h1>$1</h1>");
-    text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    text = text.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
-    text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-    text = text.replace(
-      /\[(\d+)\]|\(\^(\d+)\)|\[\^(\d+)\]/g,
-      (m, a, b, c) => {
-        const n = a || b || c;
-        return `<a href="#cite-${n}" class="cite-ref" data-cite="${n}">[${n}]</a>`;
-      }
-    );
-    text = text.replace(/(^|\n)- (.+)/g, "$1<li>$2</li>");
-    text = text.replace(/(?:<li>.*<\/li>\n?)+/g, (block) => `<ul>${block}</ul>`);
-    text = text.replace(/\n{2,}/g, "</p><p>");
-    text = `<p>${text}</p>`;
-    text = text.replace(/<p><\/p>/g, "");
-    text = text.replace(/\u0000FENCE(\d+)\u0000/g, (_, i) => {
-      const f = fences[Number(i)] || { lang: "", code: "" };
-      const lang = f.lang ? ` data-lang="${escapeHtml(f.lang)}"` : "";
-      return `</p><pre${lang}><code>${escapeHtml(f.code)}</code></pre><p>`;
-    });
-    return text;
-  }
+  function renderMarkdown(src) { return window.DMMarkdown.render(src); }
 
   function showCitation(ref) {
     const panel = $("#citation-panel");
@@ -982,7 +959,7 @@
     await refreshArtifacts();
   }
 
-  function openArtifactTab(id) {
+  function openArtifactTab(id, version) {
     window.DMMissions?.close();
     $$("nav [data-tab]").forEach((b) => b.classList.remove("active"));
     const tab = document.querySelector('nav [data-tab="canvas"]');
@@ -990,11 +967,12 @@
     $$("[data-panel]").forEach((p) => {
       p.hidden = p.getAttribute("data-panel") !== "canvas";
     });
-    loadArtifact(id);
+    loadArtifact(id, version).catch(ex => { $("#canvas-status").textContent = ex.message; });
   }
 
-  function showRail(artifactId, title, snippet) {
+  function showRail(artifactId, title, snippet, version) {
     state.railArtifactId = artifactId;
+    state.railArtifactVersion = version;
     const rail = $("#chat-canvas-rail");
     const layout = document.querySelector(".chat-layout");
     rail.hidden = false;
@@ -1005,6 +983,7 @@
 
   function hideRail() {
     state.railArtifactId = null;
+    state.railArtifactVersion = null;
     $("#chat-canvas-rail").hidden = true;
     document.querySelector(".chat-layout").classList.remove("with-rail");
   }
@@ -1023,7 +1002,7 @@
       chip.textContent = `${r.title || "code"} · v${r.version}`;
       chip.addEventListener("click", async () => {
         const content = await api(`/artifacts/${r.artifact_id}/content?version=${r.version}`);
-        showRail(r.artifact_id, r.title, (content.content || "").slice(0, 1200));
+        showRail(r.artifact_id, r.title, (content.content || "").slice(0, 1200), r.version);
       });
       el.appendChild(chip);
     }
@@ -1306,7 +1285,7 @@
               if (last && (last.artifact_refs || []).length) {
                 const r = last.artifact_refs[0];
                 const c = await api(`/artifacts/${r.artifact_id}/content?version=${r.version}`);
-                showRail(r.artifact_id, r.title, (c.content || "").slice(0, 1200));
+                showRail(r.artifact_id, r.title, (c.content || "").slice(0, 1200), r.version);
                 await refreshArtifacts();
                 await refreshLibrary();
               }
@@ -1382,7 +1361,7 @@
 
   async function openMissionChat(conversationId = state.conversationId, projectId = state.projectId) {
     if (!conversationId) return;
-    if (state.activeRunId) {
+    if (state.sending || state.activeRunId) {
       if (conversationId !== state.conversationId) throw new Error("Un chat est en cours ; terminez-le avant de changer de fil.");
       activateTab("overview");
       return;
@@ -1396,8 +1375,10 @@
       state.projectId = projectId || null;
       clearPendingAttachments();
       persistWorkspace();
-      restoreComposerDraft();
+      restoreComposerDraft(); hideRail();
       updateComposerProjectLabel();
+      await refreshProjectsRail();
+      await refreshComposerSources();
     }
     renderThread(msgs.messages || []);
     setChatStatus(`Fil ${String(conversationId).slice(0, 8)} · mission actualisée`);
@@ -1445,7 +1426,7 @@
         method: "POST",
         json: {
           email: fd.get("email"),
-          password_cipher: encryptPasswordB64(fd.get("password")),
+          password_cipher: await encryptPasswordB64(fd.get("password")),
         },
       });
       await afterAuth(data);
@@ -1466,7 +1447,7 @@
         json: {
           email: fd.get("email"),
           display_name: String(fd.get("email")).split("@")[0],
-          password_cipher: encryptPasswordB64(fd.get("password")),
+          password_cipher: await encryptPasswordB64(fd.get("password")),
         },
       });
       await afterAuth(data);
@@ -1485,6 +1466,8 @@
   });
 
   $("#btn-new-chat")?.addEventListener("click", async () => {
+    if (state.sending || state.activeRunId) { setChatError("Attendez la fin du run ou arrêtez-le avant de changer de fil."); return; }
+    saveComposerDraft(); clearPendingAttachments(); hideRail(); clearAgenticStatus();
     if (state.activeEs) {
       try { state.activeEs.close(); } catch {}
       state.activeEs = null;
@@ -1566,6 +1549,17 @@
     input.style.height = `${Math.min(input.scrollHeight, 192)}px`;
   }
 
+  $("[data-research-prefix]").forEach(b => b.addEventListener("click", () => {
+    const input = $("#chat-input");
+    if (!input.value.startsWith(b.dataset.researchPrefix)) input.value = b.dataset.researchPrefix + input.value;
+    autosizeChatInput(); saveComposerDraft(); input.focus();
+  }));
+  $("#btn-toggle-projects")?.addEventListener("click", () => {
+    const rail = $("#projects-rail"), toggle = $("#btn-toggle-projects");
+    rail.hidden = !rail.hidden;
+    document.querySelector(".chat-layout").classList.toggle("projects-collapsed",rail.hidden);
+    toggle.setAttribute("aria-expanded", String(!rail.hidden));
+  });
   $("#chat-input")?.addEventListener("input", () => {
     autosizeChatInput();
     saveComposerDraft();
@@ -1581,7 +1575,13 @@
     e.preventDefault();
     const input = $("#chat-input");
     const content = input.value.trim();
-    if (!content || !state.conversationId) return;
+    if (!content || !state.conversationId || state.sending || state.activeRunId) return;
+    let max_output_tokens;
+    try { max_output_tokens = resolveComposerCeiling(); }
+    catch (ex) { setChatError(ex.message); return; }
+    const conversation = state.conversationId, token = state.token;
+    state.sending = true;
+    $("#btn-send-chat").disabled = true;
     setChatError("");
     const sel = composerSelection();
     state.lastProvider = sel.provider;
@@ -1609,13 +1609,6 @@
     autosizeChatInput();
     let posted;
     try {
-      let max_output_tokens = null;
-      try {
-        max_output_tokens = resolveComposerCeiling();
-      } catch (ceilErr) {
-        setChatError(String(ceilErr.message || ceilErr));
-        return;
-      }
       const payload = {
         content,
         provider: sel.provider,
@@ -1626,24 +1619,26 @@
         attachment_ids: attachmentIds,
       };
       if (max_output_tokens !== null) payload.max_output_tokens = max_output_tokens;
-      posted = await api(`/conversations/${state.conversationId}/messages`, {
+      posted = await api(`/conversations/${conversation}/messages`, {
         method: "POST",
         json: payload,
       });
+      if (token !== state.token || conversation !== state.conversationId) return;
       clearPendingAttachments();
       await refreshComposerSources();
     } catch (ex) {
-      input.value = content;
+      if (token !== state.token || conversation !== state.conversationId) return;
+      if (!input.value.trim()) input.value = content;
       saveComposerDraft();
       autosizeChatInput();
       assistant.remove();
       userEl.remove();
       setChatError(String(ex.message || ex));
       return;
-    }
+    } finally { state.sending = false; $("#btn-send-chat").disabled = false; }
     // Remove optimistic bubbles; followRunStream owns the live assistant node.
     assistant.remove();
-    await followRunStream(posted, {});
+    if (token === state.token && conversation === state.conversationId) await followRunStream(posted, {});
   });
 
   $("#btn-composer-upload")?.addEventListener("click", async () => {
@@ -1685,7 +1680,7 @@
 
   $("#rail-close")?.addEventListener("click", hideRail);
   $("#rail-open-full")?.addEventListener("click", () => {
-    if (state.railArtifactId) openArtifactTab(state.railArtifactId);
+    if (state.railArtifactId) openArtifactTab(state.railArtifactId, state.railArtifactVersion);
   });
 
   $("#btn-refresh-artifacts")?.addEventListener("click", () => refreshArtifacts());
@@ -1852,8 +1847,8 @@
     await api("/auth/password", {
       method: "POST",
       json: {
-        current_cipher: encryptPasswordB64(fd.get("current")),
-        new_cipher: encryptPasswordB64(fd.get("next")),
+        current_cipher: await encryptPasswordB64(fd.get("current")),
+        new_cipher: await encryptPasswordB64(fd.get("next")),
       },
     });
     e.target.reset();
@@ -1869,7 +1864,7 @@
       json: {
         email: fd.get("email"),
         display_name: fd.get("display_name"),
-        password_cipher: encryptPasswordB64(fd.get("password")),
+        password_cipher: await encryptPasswordB64(fd.get("password")),
       },
     });
     e.target.reset();
@@ -1981,13 +1976,15 @@
         const id = c.conversation_id || c.id;
         li.innerHTML = `<button type="button" class="ghost">${escapeHtml(c.title || id.slice(0, 8))}</button>`;
         li.querySelector("button").addEventListener("click", async () => {
+          if (state.sending || state.activeRunId) { setChatError("Terminez le run avant de changer de fil."); return; }
           if (state.activeEs) {
             try { state.activeEs.close(); } catch {}
             state.activeEs = null;
           }
           saveComposerDraft();
           state.conversationId = id;
-          if (c.project_id) state.projectId = c.project_id;
+          state.projectId = c.project_id || null;
+          hideRail(); clearAgenticStatus();
           clearPendingAttachments();
           persistWorkspace();
           const msgs = await api(`/conversations/${id}/messages`);
@@ -1995,6 +1992,8 @@
           restoreComposerDraft();
           setChatStatus(`Fil ${String(id).slice(0, 8)}`);
           updateComposerProjectLabel();
+          await refreshProjectsRail();
+          await refreshComposerSources();
           await reattachActiveRun();
         });
         ul.appendChild(li);
@@ -2027,20 +2026,28 @@
   });
 
   $("#project-select")?.addEventListener("change", async (e) => {
+    if (state.sending || state.activeRunId) { e.target.value = state.projectId || ""; setChatError("Attendez la fin du run ou arrêtez-le avant de changer de projet."); return; }
+    saveComposerDraft(); hideRail(); clearAgenticStatus();
     state.projectId = e.target.value;
     state.conversationId = null;
     state.activeRunId = null;
     state.lastEventSeq = 0;
     clearPendingAttachments();
     persistWorkspace();
-    // forceNew keeps the selected project — never silently reopen Personal.
-    await bootstrapWorkspace({ forceNew: true });
+    // A deliberate hors-projet selection creates an unscoped thread.
+    if (!state.projectId) {
+      const conv = await api("/conversations", {method:"POST",json:{title:"Nouveau chat"}});
+      state.projectId = null; state.conversationId = conv.id; persistWorkspace();
+      renderThread([]); restoreComposerDraft(); await refreshThreads();
+    } else await bootstrapWorkspace({ forceNew: true });
     await refreshProjectsRail();
     updateComposerProjectLabel();
   });
 
   $("#project-create-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (state.sending || state.activeRunId) { setChatError("Terminez le run avant de changer de projet."); return; }
+    saveComposerDraft();
     const fd = new FormData(e.target);
     const project = await api("/projects", {
       method: "POST",

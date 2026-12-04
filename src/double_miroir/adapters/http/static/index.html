@@ -5,13 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Double-Miroir</title>
   <link rel="stylesheet" href="/assets/app.css" />
-  <script src="https://cdn.jsdelivr.net/npm/jsencrypt@3.3.2/bin/jsencrypt.min.js"></script>
 </head>
 <body>
   <div id="app">
     <section id="view-login" class="panel hero">
       <div class="brand">Double-Miroir</div>
-      <p class="lede">Connexion chiffrée — le mot de passe ne part jamais en clair.</p>
+      <p class="lede">Connexion protégée par RSA-OAEP. Utilisez HTTPS ou localhost ; aucun script tiers requis.</p>
       <form id="login-form" class="stack">
         <label>Email <input name="email" type="email" required value="admin@localhost" /></label>
         <label>Mot de passe <input name="password" type="password" required /></label>
@@ -27,7 +26,7 @@
       <header class="top">
         <div class="brand-sm">Double-Miroir</div>
         <nav>
-          <button data-tab="overview" class="active">Overview</button>
+          <button data-tab="overview" class="active">Chat</button>
           <button data-tab="canvas">Canvas</button>
           <button data-tab="missions">Missions</button>
           <button data-tab="capabilities">Capacités</button>
@@ -44,12 +43,13 @@
           <div class="row" style="justify-content:space-between;align-items:center">
             <h1>Chat</h1>
             <div class="row">
+              <button type="button" id="btn-toggle-projects" class="ghost" aria-controls="projects-rail" aria-expanded="true">Projets et fils</button>
               <button type="button" id="btn-mission-from-chat" class="ghost">Créer une mission</button>
               <button type="button" id="btn-new-chat" class="ghost">Nouveau chat</button>
               <button type="button" id="btn-cancel-run" class="ghost" hidden>Arrêter</button>
             </div>
           </div>
-          <p id="chat-status" class="hint"></p>
+          <p id="chat-status" class="hint" role="status"></p>
           <div id="chat-agentic-status" class="hint" role="status" hidden></div>
           <button type="button" id="chat-mission-suggest" class="ghost" hidden>Préparer une mission pour cette demande</button>
           <p id="chat-empty-providers" class="hint" hidden>
@@ -68,6 +68,7 @@
                 <input name="name" placeholder="Nouveau projet…" required />
                 <button type="submit">Créer</button>
               </form>
+              <details class="project-options"><summary>Réglages du projet</summary>
               <label>Instructions
                 <textarea id="project-instructions" rows="3" placeholder="Consignes du projet"></textarea>
               </label>
@@ -83,6 +84,7 @@
               </label>
               <button type="button" id="btn-save-project" class="ghost">Enregistrer projet</button>
               <p id="project-url-version" class="hint"></p>
+              </details>
               <h3 class="rail-sub">Sources</h3>
               <ul id="project-sources-list" class="list"></ul>
               <div class="canvas-rail-head" style="margin-top:0.75rem">
@@ -102,7 +104,7 @@
               <ul id="threads-list-alt" class="list"></ul>
             </aside>
             <div class="chat-main">
-              <div id="chat-log" class="chat-log"></div>
+              <div id="chat-log" class="chat-log" role="log" aria-label="Conversation"></div>
               <aside id="citation-panel" class="citation-panel" hidden>
                 <div class="row" style="justify-content:space-between">
                   <strong>Citation</strong>
@@ -126,15 +128,20 @@
                   autocomplete="off"
                 ></textarea>
                 <p class="hint composer-keys">Entrée envoie · Maj+Entrée nouvelle ligne · collage multiligne OK</p>
+                <div class="row composer-modes" aria-label="Type de demande">
+                  <button type="button" class="ghost" data-research-prefix="Recherche sur le web : ">Recherche web</button>
+                  <button type="button" class="ghost" data-research-prefix="Fais une recherche approfondie sur : ">Recherche approfondie</button>
+                  <button type="button" class="ghost" data-research-prefix="Analyse tout le corpus sélectionné : ">Corpus exhaustif</button>
+                </div>
                 <div class="composer-controls row">
-                  <select id="chat-provider" title="Connexion"></select>
-                  <select id="chat-model" title="Modèle"></select>
-                  <select id="chat-effort" title="Effort">
+                  <select id="chat-provider" aria-label="Connexion" title="Connexion"></select>
+                  <select id="chat-model" aria-label="Modèle" title="Modèle"></select>
+                  <select id="chat-effort" aria-label="Effort" title="Effort">
                     <option value="auto">Auto</option>
                     <option value="rapide">Rapide</option>
                     <option value="approfondi">Approfondi</option>
                   </select>
-                  <select id="chat-ceiling" title="Plafond sortie (tour)">
+                  <select id="chat-ceiling" aria-label="Plafond de sortie" title="Plafond sortie (tour)">
                     <option value="">Hériter</option>
                     <option value="auto">Auto</option>
                     <option value="4096">4 096</option>
@@ -153,10 +160,10 @@
                     title="Plafond explicite"
                     hidden
                   />
-                  <button type="submit">Envoyer</button>
+                  <button type="submit" id="btn-send-chat">Envoyer</button>
                 </div>
               </form>
-              <p id="chat-error" class="error" hidden></p>
+              <p id="chat-error" class="error" role="alert" hidden></p>
             </div>
             <aside id="chat-canvas-rail" class="canvas-rail" hidden>
               <div class="canvas-rail-head">
@@ -231,7 +238,7 @@
         </section>
 
         <section data-panel="canvas" class="panel" hidden>
-          <h1>Espace de code</h1>
+          <h1>Canvas · documents et code</h1>
           <p class="hint">
             Artefacts <code>code</code> versionnés (Artifact / ArtifactVersion),
             séparés du fil — diff, édition, aperçu HTML.
@@ -420,13 +427,14 @@
             <button type="submit">Verser</button>
           </form>
           <ul id="library-list" class="list"></ul>
-          <h2>Artefacts code</h2>
+          <h2>Artefacts versionnés</h2>
           <p class="hint">Même bibliothèque Artifact/ArtifactVersion que le canvas (pas de copie dans les messages).</p>
           <ul id="library-artifacts" class="list"></ul>
         </section>
       </main>
     </section>
   </div>
+  <script src="/assets/markdown.js"></script>
   <script src="/assets/missions.js"></script>
   <script src="/assets/app.js"></script>
 </body>
