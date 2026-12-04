@@ -184,6 +184,10 @@ class ConversationService:
 
             attachments = AttachmentService()
         self.attachments = attachments
+        # The production read tool resolves through the run's admitted IDs on
+        # every read, never through the unscoped fixture dictionary.
+        if hasattr(self.tools.files, "set_scope_resolver"):
+            self.tools.files.set_scope_resolver(self._read_run_attachment)
         if auth is None:
             from double_miroir.app.auth import AuthService
 
@@ -366,6 +370,8 @@ class ConversationService:
                 actor=profile_id,
                 profile_id=profile_id,
                 project_id=project_id or (policy.project_id if policy else None),
+                conversation_id=(service.orchestrator.get(UUID(str(run_id_raw))).conversation_id
+                                 if run_id_raw else None),
                 query=str(payload.get("query") or ""),
                 limit=int(payload.get("limit") or 8),
                 include_profile=policy.include_profile if policy else True,
@@ -942,6 +948,10 @@ class ConversationService:
         conn = admitted["conn"]
         pack = admitted["pack"]
         att_ids = list(attachment_ids or [])
+        for aid in att_ids:
+            record = self.attachments.get(aid, actor=actor)
+            if record.project_id is not None and record.project_id != conv.project_id:
+                raise IsolationError("Attachment belongs to another project")
         att_digests = self._attachment_command_digests(actor=actor, attachment_ids=att_ids)
 
         effective_sources: list[str] | None
@@ -2652,35 +2662,83 @@ class ConversationService:
         messages.append({"role": "user", "layer": "current", "content": current})
         return messages
 
-    def _seed_attachment_files(self, run_id: UUID) -> None:
-        """Expose uploaded pieces to files.read by filename and attachment id."""
+    def _admitted_attachment_ids(self, run_id: UUID) -> list[UUID]:
         run = self.orchestrator.get(run_id)
         working = self.orchestrator.working_memory(run_id)
         raw_ids = list(working.get("attachment_ids") or [])
         if not raw_ids and run.user_message_id:
-            raw_ids = [
-                str(a) for a in (self._pending_attachments.get(run.user_message_id) or [])
-            ]
-        if not raw_ids:
-            return
-        files_tool = getattr(self.tools, "files", None)
-        if files_tool is None or not hasattr(files_tool, "put_fixture"):
-            return
-        seeded: list[str] = []
-        for raw in raw_ids:
-            try:
-                aid = UUID(str(raw))
-                record, blob = self.attachments.download(aid, actor=run.profile_id)
-            except Exception:  # noqa: BLE001
+            raw_ids = list(self._pending_attachments.get(run.user_message_id) or [])
+        return list(dict.fromkeys(UUID(str(raw)) for raw in raw_ids))
+
+    def _read_run_attachment(
+        self, *, run_id: UUID | None, profile_id: UUID | None,
+        project_id: UUID | None, filename: str, attachment_id: str | None,
+    ):
+        """Resolve only explicitly admitted attachments, rechecking ACL/revocation."""
+        if run_id is None or profile_id is None:
+            return None
+        try:
+            run = self.orchestrator.get(run_id)
+            if run.profile_id != profile_id or run.project_id != project_id:
+                return None
+            matches = []
+            for aid in self._admitted_attachment_ids(run_id):
+                if attachment_id and str(aid) != attachment_id:
+                    continue
+                try:
+                    record = self.attachments.get(aid, actor=profile_id)
+                except DomainError:
+                    continue
+                if record.project_id is not None and record.project_id != project_id:
+                    continue
+                if not attachment_id and filename not in {record.filename, str(aid)}:
+                    continue
+                matches.append(aid)
+            # Ambiguous filenames and unknown IDs must not fall back to another file.
+            if len(matches) != 1:
+                return None
+            return self.attachments.download(matches[0], actor=profile_id)
+        except (DomainError, ValueError, KeyError):
+            return None
+
+    def _execution_input_files(self, run_id: UUID) -> dict[str, str]:
+        run = self.orchestrator.get(run_id)
+        staged: dict[str, str] = {}
+        duplicates: set[str] = set()
+        for aid in self._admitted_attachment_ids(run_id):
+            resolved = self._read_run_attachment(
+                run_id=run_id, profile_id=run.profile_id, project_id=run.project_id,
+                filename="", attachment_id=str(aid),
+            )
+            if resolved is None:
                 continue
-            files_tool.put_fixture(record.filename, blob, alias=str(aid))
-            seeded.append(record.filename)
+            record, blob = resolved
+            if record.filename in staged or record.filename in duplicates:
+                duplicates.add(record.filename)
+                staged.pop(record.filename, None)
+                continue
+            try:
+                staged[record.filename] = blob.decode("utf-8")
+            except UnicodeDecodeError:
+                continue  # binary input requires an explicit binary asset contract
+        return staged
+
+    def _seed_attachment_files(self, run_id: UUID) -> None:
+        """Expose metadata only; bytes are resolved afresh by each authorized read."""
+        run = self.orchestrator.get(run_id)
+        working = self.orchestrator.working_memory(run_id)
+        seeded = []
+        for aid in self._admitted_attachment_ids(run_id):
+            resolved = self._read_run_attachment(
+                run_id=run_id, profile_id=run.profile_id, project_id=run.project_id,
+                filename="", attachment_id=str(aid),
+            )
+            if resolved is not None:
+                seeded.append(resolved[0].filename)
+        working["attachment_files_seeded"] = seeded
         if seeded:
-            working["attachment_files_seeded"] = seeded
             self.orchestrator.journal.append(
-                run_id,
-                "attachments.seeded_for_tools",
-                state=run.state,
+                run_id, "attachments.seeded_for_tools", state=run.state,
                 payload={"filenames": seeded, "count": len(seeded)},
             )
 
@@ -2706,9 +2764,18 @@ class ConversationService:
         pack = getattr(provider, "pack", None)
         announced = self._resolve_announced_tools(intent, pack=pack)
         # Auto-run tools must also be announced (no silent extras).
-        tool_names = [n for n in tool_names if n in set(announced) or not announced]
-        if not announced:
-            announced = list(tool_names)
+        tool_names = [n for n in tool_names if n in set(announced)]
+        # Never execute prose as code. Leave natural-language computation to the
+        # model's native tool call, with the original user request intact.
+        if "code.exec" in tool_names:
+            from double_miroir.app.tools.execution import extract_python_source
+            if not extract_python_source(str(working.get("raw_user_message") or run.goal)):
+                tool_names.remove("code.exec")
+        if "files.read" in tool_names:
+            # Preload only a single unambiguous admitted attachment; the model
+            # can choose IDs explicitly when there are several.
+            if len(working.get("attachment_files_seeded") or []) != 1:
+                tool_names.remove("files.read")
         working["selected_tools"] = tool_names
         working["announced_tools"] = announced
         allowed = frozenset(announced)
@@ -2729,6 +2796,8 @@ class ConversationService:
         observations: list[dict[str, Any]] = []
         attestations: list[dict[str, Any]] = []
         for i, name in enumerate(tool_names):
+            if self.orchestrator.get(run_id).cancel_requested:
+                break
             call_id = f"{run_id}:{name}:{i+1}"
             query = str(working.get("rewritten_query") or run.goal)
             # Host identity stamped; project_id omitted hors projet (absent ≠ null).
@@ -2756,18 +2825,7 @@ class ConversationService:
                     or ""
                 )
                 payload["source"] = extract_python_source(raw)
-                # Seed attachment bytes into the run workspace when present.
-                seeded_files: dict[str, str] = {}
-                for fname in list(working.get("attachment_files_seeded") or []):
-                    files_tool = getattr(self.tools, "files", None)
-                    blob = None
-                    if files_tool is not None and hasattr(files_tool, "_files"):
-                        blob = files_tool._files.get(fname)  # noqa: SLF001
-                    if isinstance(blob, (bytes, bytearray)):
-                        try:
-                            seeded_files[fname] = bytes(blob).decode("utf-8")
-                        except UnicodeDecodeError:
-                            continue
+                seeded_files = self._execution_input_files(run_id)
                 if seeded_files:
                     payload["files"] = seeded_files
             try:
@@ -2907,8 +2965,6 @@ class ConversationService:
         tools_payload = None
         pack = provider.pack
         announced = self._resolve_announced_tools(intent, pack=pack)
-        if not announced and working.get("announced_tools"):
-            announced = list(working.get("announced_tools") or [])
         working["announced_tools"] = announced
         allowed = frozenset(announced)
         if intent.needs_tools and pack.capabilities.tools:
@@ -3065,6 +3121,13 @@ class ConversationService:
                 finish_reason = "tool_limit"
                 working["tool_stop_reason"] = "tool_budget_exhausted"
                 break
+            ids = [(tc.id or "").strip() for tc in pending_tools]
+            if not all(ids) or len(set(ids)) != len(ids):
+                # No effect may occur when the assistant batch cannot be
+                # correlated. Reject it before any invocation.
+                finish_reason = "error"
+                working["tool_stop_reason"] = "invalid_tool_call_ids"
+                break
             executed_tool_calls += len(pending_tools)
             working["tool_calls_executed"] = executed_tool_calls
 
@@ -3072,6 +3135,8 @@ class ConversationService:
             attestations = list(working.get("tool_attestations") or [])
             seen_call_ids: set[str] = set()
             for tc in pending_tools:
+                if self.orchestrator.get(run_id).cancel_requested:
+                    break
                 call_id = (tc.id or "").strip()
                 try:
                     canonical = from_wire_name(tc.name)
@@ -3190,6 +3255,10 @@ class ConversationService:
                         project_id=run.project_id,
                     )
                     args = normalize_tool_arguments(canonical, args)
+                    if canonical == "code.exec":
+                        supplied = args.get("files") or {}
+                        if isinstance(supplied, dict):
+                            args["files"] = {**supplied, **self._execution_input_files(run_id)}
                 try:
                     invocation = self.tools.invoker.invoke(
                         canonical,
@@ -3240,6 +3309,10 @@ class ConversationService:
                     payload=obs,
                 )
             working["tool_attestations"] = attestations
+            working.setdefault("tool_observations", []).extend(observations)
+            if self.orchestrator.get(run_id).cancel_requested:
+                finish_reason = "interrupted"
+                break
             # Dialect-correct continuation: assistant tool-call block THEN results,
             # matched by call id (two same-tool calls ≠ last observation twice).
             stamped = [
@@ -4204,11 +4277,9 @@ class ConversationService:
                     source_ids=[str(s) for s in raw_sources],
                 )
             except Exception:
-                plan = {
-                    "resolved": [],
-                    "admitted_source_ids": [str(s) for s in raw_sources],
-                    "rejected": [],
-                }
+                # A failed authorization check is not authorization.
+                plan = {"resolved": [], "admitted_source_ids": [],
+                        "rejected": [{"reason": "source_resolution_failed"}]}
         working["source_plan"] = plan
         admitted_ids = list(plan.get("admitted_source_ids") or [])
         if not admitted_ids:
@@ -4226,7 +4297,9 @@ class ConversationService:
                 admitted_ids = list(recheck.get("admitted_source_ids") or [])
                 working["source_plan"] = recheck
             except Exception:
-                pass
+                admitted_ids = []
+                working["source_plan"] = {"resolved": [], "admitted_source_ids": [],
+                                          "rejected": [{"reason": "source_recheck_failed"}]}
         if not admitted_ids:
             working["sources_consulted"] = []
             working["corpus_passages"] = []

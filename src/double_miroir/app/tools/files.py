@@ -179,6 +179,10 @@ class FileReadTool:
         # alias (e.g. attachment_id) → canonical filename for format detection
         self._aliases: dict[str, str] = {}
         self._pipeline = pipeline
+        self._scope_resolver = None
+
+    def set_scope_resolver(self, resolver: Any) -> None:
+        self._scope_resolver = resolver
 
     def put_fixture(self, filename: str, content: bytes, *, alias: str | None = None) -> None:
         self._files[filename] = content
@@ -215,9 +219,22 @@ class FileReadTool:
             source="files.read",
         )
         key = (attachment_id or "").strip() or (filename or "").strip()
-        content = self._files.get(key) if key else None
-        if content is None and filename and attachment_id:
-            content = self._files.get(filename)
+        record = None
+        if self._scope_resolver is not None:
+            resolved = self._scope_resolver(
+                run_id=run_id, profile_id=profile_id, project_id=project_id,
+                filename=filename, attachment_id=attachment_id,
+            )
+            if resolved is None:
+                content = None
+            else:
+                record, content = resolved
+                max_chars = max(1, min(int(max_chars), 32_000))
+        else:
+            # Explicit standalone fixture/demo path, not composed chat.
+            content = self._files.get(key) if key else None
+            if content is None and filename and attachment_id:
+                content = self._files.get(filename)
         if content is None:
             return {
                 "ok": False,
@@ -228,8 +245,10 @@ class FileReadTool:
                 "attachment_id": attachment_id,
             }
         # Resolve a real filename for MIME/format detection (UUID aliases alone are unknown).
-        display = (filename or "").strip()
-        if attachment_id and str(attachment_id) in self._aliases:
+        display = record.filename if record is not None else (filename or "").strip()
+        if record is not None:
+            pass
+        elif attachment_id and str(attachment_id) in self._aliases:
             display = self._aliases[str(attachment_id)]
         elif not display or "." not in display:
             for cand, blob in self._files.items():
@@ -259,7 +278,8 @@ class FileReadTool:
             profile_id=profile_id,
             project_id=project_id,
             untrusted=True,
-            metadata={"format": fmt.value, "mime": detection["mime"]},
+            metadata={"format": fmt.value, "mime": detection["mime"],
+                      **({"attachment_id": str(record.id)} if record is not None else {})},
         )
         # Prefer the tail segment locator when truncated so end citations work.
         segments = list(parsed.get("segments") or [])

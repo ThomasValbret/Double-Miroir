@@ -36,3 +36,40 @@ def test_pending_calls_and_overflow_not_success():
     assert outcome_from_finish("tool_calls") is CompletionOutcome.LIMIT
     assert outcome_from_finish("tool_limit") is CompletionOutcome.LIMIT
     assert outcome_from_finish("context_overflow") is CompletionOutcome.REFUSE
+
+
+
+def test_intent_respects_no_web_and_drafting():
+    from double_miroir.app.conversation.intake import _heuristic_intent
+    from double_miroir.app.tools.execution import extract_python_source
+    assert not _heuristic_intent("Ne cherche pas sur le web").recherche_web
+    assert not _heuristic_intent("Écris un script Python").code
+    assert _heuristic_intent("Quels sont les derniers changements réglementaires ?").recherche_web
+    assert extract_python_source("Calcule la moyenne de ces données") == ""
+
+
+def test_scoped_file_reader_ignores_fixture_cache():
+    from double_miroir.app.tools.files import FileReadTool
+    from double_miroir.app.tools.evidence import EvidenceRegister
+    tool = FileReadTool(EvidenceRegister())
+    tool.put_fixture("secret.txt", b"private bytes", alias="forged")
+    tool.set_scope_resolver(lambda **kwargs: None)
+    assert not tool.read("secret.txt", run_id=uuid4(), profile_id=uuid4())["ok"]
+    assert not tool.read(attachment_id="forged", run_id=uuid4(), profile_id=uuid4())["ok"]
+
+
+def test_research_tool_scope_rejects_other_owner():
+    from double_miroir.app.tools.builtin import build_read_tool_stack
+    from double_miroir.domain.entities import WorkerKind
+    stack = build_read_tool_stack()
+    owner, project = uuid4(), uuid4()
+    job = stack.research.workers.create(kind=WorkerKind.RESEARCH, goal="private",
+                                        profile_id=owner, project_id=project)
+    for name in ("research.status", "research.cancel"):
+        denied = stack.invoker.invoke(name, {"job_id": str(job.id),
+            "profile_id": str(uuid4()), "project_id": str(project)},
+            idempotency_key=str(uuid4()))
+        assert denied.output["refused"]
+    allowed = stack.invoker.invoke("research.status", {"job_id": str(job.id),
+        "profile_id": str(owner), "project_id": str(project)}, idempotency_key=str(uuid4()))
+    assert allowed.output["ok"]

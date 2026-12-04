@@ -54,7 +54,7 @@ def extract_python_source(text: str) -> str:
     """Pull a python fence or treat the whole blob as source when it looks like code."""
     raw = (text or "").strip()
     if not raw:
-        return "print('ok')\n"
+        return ""
     match = _FENCE_RE.search(raw)
     if match:
         return match.group(1).strip() + "\n"
@@ -65,9 +65,9 @@ def extract_python_source(text: str) -> str:
         for p in ("import ", "from ", "print(", "def ", "class ", "for ", "with ", "#")
     ):
         return raw if raw.endswith("\n") else raw + "\n"
-    # Fallback: wrap a print of the request (still executable).
-    safe = raw.replace("\\", "\\\\").replace("'", "\\'")[:500]
-    return f"print('{safe}')\n"
+    # A prose task is not executable Python. The model must provide code.
+    return ""
+
 
 
 def build_execution_tool_stack(
@@ -194,6 +194,9 @@ def build_execution_tool_stack(
         if not isinstance(source, str) or not source.strip():
             # Allow query/goal fallback for intent-driven tool loop.
             source = extract_python_source(str(payload.get("query") or ""))
+        if not source or not str(source).strip():
+            return {"ok": False, "status": "invalid_input", "untrusted": True,
+                    "error": "Executable Python source required; natural-language query is not code"}
         env_id = payload.get("environment_id")
         files = payload.get("files") or {}
         workdir_files = {

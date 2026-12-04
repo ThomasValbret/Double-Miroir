@@ -58,6 +58,20 @@ def build_phase6_tool_stack(
     def _uuid(raw: Any) -> UUID | None:
         return UUID(str(raw)) if raw else None
 
+    def _scope_matches(resource: Any, payload: dict[str, Any]) -> bool:
+        return (resource.profile_id == _uuid(payload.get("profile_id"))
+                and resource.project_id == _uuid(payload.get("project_id")))
+
+    def _job_allowed(job_id: UUID, payload: dict[str, Any]) -> bool:
+        try:
+            return _scope_matches(research.workers.get(job_id), payload)
+        except Exception:
+            return False
+
+    def _scope_denied() -> dict[str, Any]:
+        return {"ok": False, "untrusted": True, "refused": True,
+                "error": "resource_not_found_or_not_authorized"}
+
     def _research_deep(payload: dict[str, Any]) -> dict[str, Any]:
         question = str(payload.get("question") or payload.get("query") or "")
         if not question.strip():
@@ -72,6 +86,9 @@ def build_phase6_tool_stack(
         )
         families = payload.get("families")
         job_id = _uuid(payload.get("job_id"))
+        job_id = _uuid(payload.get("job_id"))
+        if job_id is not None and not _job_allowed(job_id, payload):
+            return _scope_denied()
         result = research.run(
             question,
             run_id=_uuid(payload.get("run_id")),
@@ -88,9 +105,33 @@ def build_phase6_tool_stack(
         if job_id is None:
             return {"ok": False, "untrusted": True, "error": "job_id required"}
         compact = payload.get("compact", True) is not False
+        if not _job_allowed(job_id, payload):
+            return _scope_denied()
         return research.status(job_id, compact=bool(compact))
 
     def _research_evidence(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            sid = _uuid(payload.get("source_id"))
+            span_id = _uuid(payload.get("span_id"))
+            if span_id is not None:
+                actual = research.evidence.get_span(span_id).source_id
+                if sid is not None and sid != actual:
+                    return _scope_denied()
+                sid = actual
+            if sid is None:
+                return _scope_denied()
+            source = research.evidence.get_source(sid)
+            if not _scope_matches(source, payload):
+                return _scope_denied()
+            # This route serves research results, not attachment bytes or
+            # revoked project documents. Those have their own ACL-aware reader.
+            if (source.metadata or {}).get("attachment_id") or not any(
+                entry.source_id == sid and entry.tool_name in {"research.deep", "search.cited"}
+                for entry in research.evidence.list_entries()
+            ):
+                return _scope_denied()
+        except Exception:
+            return _scope_denied()
         return research.evidence_payload(
             span_id=_uuid(payload.get("span_id")),
             source_id=_uuid(payload.get("source_id")),
@@ -101,6 +142,8 @@ def build_phase6_tool_stack(
         job_id = _uuid(payload.get("job_id"))
         if job_id is None:
             return {"ok": False, "untrusted": True, "error": "job_id required"}
+        if not _job_allowed(job_id, payload):
+            return _scope_denied()
         return research.cancel(job_id)
 
     def _image_generate(payload: dict[str, Any]) -> dict[str, Any]:

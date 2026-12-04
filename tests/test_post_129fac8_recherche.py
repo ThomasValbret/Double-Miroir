@@ -108,7 +108,8 @@ def test_deep_activation_button_natural_api():
     # Bouton / exhaustive → autorun deep
     button = IntentRoute(recherche_web=True, corpus_mode="exhaustive", reason="ui_deep_button")
     assert "research.deep" in button.tool_names()
-    assert "search.cited" in button.tool_names()
+    assert "search.cited" not in button.tool_names()
+    assert "search.cited" in button.announced_tool_names()
 
     # Naturel
     natural = _heuristic_intent("Fais une recherche approfondie sur ReAct")
