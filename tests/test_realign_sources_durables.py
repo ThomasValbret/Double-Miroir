@@ -307,9 +307,15 @@ def test_pg_two_compositions_shared_volume_survive_restart(tmp_path: Path, monke
     refs = svc2.citations_for_run(UUID(run_id), actor=profile.id)
     assert refs and any(MARKER in (r.get("claim") or "") for r in refs)
 
-    # Troisième composition : relecture citations sans registre RAM.
+    # Third composition: proof ledger itself now survives, as do message citations.
     svc3 = compose_service(database_url=dsn)
-    assert svc3.tools.evidence.list_entries(run_id=UUID(run_id)) == []
+    durable_entries = svc3.tools.evidence.list_entries(run_id=UUID(run_id))
+    assert {e.id for e in durable_entries} == {
+        e.id for e in evidence.list_entries(run_id=UUID(run_id))
+    }
+    assert any(e.source_id == source.id and e.span_id == span.id
+               and e.citation_id is not None for e in durable_entries)
+    assert svc3.tools.evidence.get_span(span.id).text == span.text
     durable = svc3.citations_for_run(UUID(run_id), actor=profile.id)
     assert durable and any(MARKER in (r.get("claim") or r.get("excerpt") or "") for r in durable)
 

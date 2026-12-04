@@ -4,6 +4,12 @@
 # Distingue : executed / skipped / failed. Ne doit jamais être un job requis.
 set -u
 
+# Paid calls are operator opt-in, not part of an ordinary PR/push.
+if [[ "${GITHUB_ACTIONS:-}" == "true" && "${DM_RUN_LIVE_SMOKES:-0}" != "1" ]]; then
+  echo "live_smokes=not_executed_explicit_opt_in_required"
+  exit 0
+fi
+
 echo "live_smoke_budget_usd=${DM_LIVE_SMOKE_MAX_USD:-1}"
 echo "live_partie_iv_budget_usd=${DM_LIVE_PARTIE_IV_MAX_USD:-2}"
 status_gemini="not_executed"

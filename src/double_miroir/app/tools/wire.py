@@ -1,7 +1,7 @@
 """Wire-name + host-identity helpers for the single tool harness.
 
 Canonical tool ids stay dotted (``search.cited``, ``research.deep``). Wire
-translation is identity and reversible. Host identity (run/profile/project)
+translation is collision-free and reversible. Host identity (run/profile/project)
 is always injected by the host — model-supplied values are overwritten.
 Absent optional fields stay absent (never ``null`` placeholders).
 """
@@ -18,29 +18,30 @@ from double_miroir.adapters.providers.base import ToolCallDelta
 # Host-owned keys — never trusted from the model payload.
 HOST_IDENTITY_KEYS = frozenset({"run_id", "profile_id", "project_id"})
 
-# Canonical wire names are dotted (search.cited, code.exec, host.command).
-_WIRE_NAME = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+# Canonical IDs use dots; provider names must satisfy the intersection of
+# OpenAI, Anthropic and Gemini function-name grammars. Hyphens cannot occur
+# inside canonical segments, which makes the substitution injective.
+_CANONICAL_NAME = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+_WIRE_NAME = re.compile(r"^[a-z][a-z0-9_]*(-[a-z][a-z0-9_]*)+$")
 
 
 def is_legal_wire_name(name: str) -> bool:
-    text = (name or "").strip()
-    return bool(text) and _WIRE_NAME.fullmatch(text) is not None
+    return len(name) <= 64 and _WIRE_NAME.fullmatch(name) is not None
 
 
 def to_wire_name(canonical: str) -> str:
-    """Map canonical → provider wire (identity; dialects accept dotted names)."""
-    name = (canonical or "").strip()
-    if not is_legal_wire_name(name):
-        raise ValueError(f"illegal wire name: {canonical!r}")
-    return name
+    if not _CANONICAL_NAME.fullmatch(canonical):
+        raise ValueError(f"illegal canonical tool name: {canonical!r}")
+    wire = canonical.replace(".", "-")
+    if not is_legal_wire_name(wire):
+        raise ValueError(f"illegal wire name: {wire!r}")
+    return wire
 
 
 def from_wire_name(wire: str) -> str:
-    """Map provider wire → canonical (identity, reversible with ``to_wire_name``)."""
-    name = (wire or "").strip()
-    if not is_legal_wire_name(name):
+    if not is_legal_wire_name(wire):
         raise ValueError(f"illegal wire name: {wire!r}")
-    return name
+    return wire.replace("-", ".")
 
 
 def assert_wire_roundtrip(name: str) -> str:
@@ -86,11 +87,59 @@ def normalize_tool_arguments(tool_name: str, args: dict[str, Any]) -> dict[str, 
     return out
 
 
+def observation_for_model(observation: dict[str, Any]) -> dict[str, Any]:
+    """Project execution receipts onto their model-facing contract.
+
+    Keep full observations in the journal and receipt ledger; never send
+    duplicated sandbox diagnostics, host paths or attachment parsing dumps.
+    Preserve stdout/stderr, status, files, download IDs and publish errors.
+    Non-execution observations retain their original contract.
+    """
+    if observation.get("tool") not in {"code.exec", "host.command"}:
+        return observation
+    output = observation.get("output")
+    if not isinstance(output, dict):
+        return observation
+
+    def select(row: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+        return {key: row[key] for key in keys if key in row}
+
+    projected = select(output, (
+        "ok", "status", "exit_code", "stdout", "stderr", "stdout_truncated",
+        "stderr_truncated", "timed_out", "cancelled", "error", "reason",
+        "refused", "untrusted", "demo_limited", "exec_count", "network_enabled",
+        "run_id", "environment_id",
+    ))
+    generated = output.get("generated_code")
+    if isinstance(generated, dict):
+        projected["generated_code"] = select(generated, ("status", "backend", "demo_limited"))
+    for name in ("files", "files_changed"):
+        rows = output.get(name)
+        if isinstance(rows, list):
+            projected[name] = [
+                select(row, ("path", "name", "mime", "byte_size", "digest"))
+                for row in rows if isinstance(row, dict)
+            ]
+    assets = output.get("assets")
+    if isinstance(assets, list):
+        projected["assets"] = [
+            select(row, ("id", "filename", "name", "content_type", "byte_size",
+                         "content_hash", "parse_status", "ok", "error", "path",
+                         "digest", "publish_failed"))
+            for row in assets if isinstance(row, dict)
+        ]
+    projected["receipt_detail_omitted"] = True
+    return {**observation, "output": projected}
+
+
 def sourced_preload_message(observation: dict[str, Any]) -> dict[str, Any]:
     """Auto-run / preload results as sourced data — never native tool roles."""
-    blob = json.dumps(observation.get("output") or observation, ensure_ascii=False, default=str)[
-        :4000
-    ]
+    projected = observation_for_model(observation)
+    payload = projected.get("output") or projected
+    if projected is not observation:
+        payload = {**payload, "receipt_id": observation.get("receipt_id"),
+                   "call_id": observation.get("call_id")}
+    blob = json.dumps(payload, ensure_ascii=False, default=str)
     tool = str(observation.get("tool") or "tool")
     return {
         "role": "user",
@@ -130,7 +179,7 @@ def correlation_report(
         "duplicate_call_ids": duplicate_call_ids,
         "orphan_observations": orphan_observations,
         "unmatched_calls": unmatched_calls,
-        "ok": not (missing_call_ids or duplicate_call_ids or orphan_observations),
+        "ok": not (missing_call_ids or duplicate_call_ids or orphan_observations or unmatched_calls),
     }
 
 

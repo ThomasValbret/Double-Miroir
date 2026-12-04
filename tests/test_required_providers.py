@@ -54,7 +54,7 @@ def test_tool_dialect_auto_from_pack():
     openai_shaped = prepare_tools_for_pack(openai_pack(model="m"), tools)
     assert openai_shaped[0]["type"] == "function"
     anth = prepare_tools_for_pack(anthropic_pack(model="m"), tools)
-    assert anth[0]["name"] == "search.cited"
+    assert anth[0]["name"] == "search-cited"
     assert "input_schema" in anth[0]
     mistral_shaped = prepare_tools_for_pack(mistral_pack(model="m"), tools)
     assert mistral_shaped[0]["type"] == "function"
@@ -97,7 +97,7 @@ def test_anthropic_mock_http_accepts_anthropic_tools():
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode())
         assert body["model"] == "claude-sonnet-4-5"
-        assert body["tools"][0]["name"] == "search.cited"
+        assert body["tools"][0]["name"] == "search-cited"
         assert "input_schema" in body["tools"][0]
         return httpx.Response(
             200,

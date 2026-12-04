@@ -14,6 +14,7 @@ from double_miroir.app.tools.wire import (
     assert_wire_roundtrip,
     correlation_report,
     from_wire_name,
+    observation_for_model,
     to_wire_name,
 )
 
@@ -130,7 +131,9 @@ def continuation_after_tools(
     """
     dialect = pack.tool_dialect
     report = correlation_report(tool_calls, observations)
-    by_id, by_name_queues = _index_observations(tool_calls, observations)
+    by_id, by_name_queues = _index_observations(
+        tool_calls, [observation_for_model(obs) for obs in observations]
+    )
     # Duplicate call ids must not silently share one observation.
     if report["duplicate_call_ids"]:
         for dup in report["duplicate_call_ids"]:
@@ -199,7 +202,7 @@ def continuation_after_tools(
                         {
                             "type": "tool_result",
                             "tool_use_id": cid or f"missing:{_wire_name(tc)}",
-                            "content": json.dumps(obs, ensure_ascii=False, default=str)[:4000],
+                            "content": json.dumps(obs, ensure_ascii=False, default=str),
                         }
                     ],
                 }
@@ -291,7 +294,7 @@ def continuation_after_tools(
                 "name": _wire_name(tc),
                 "tool_call_id": cid or f"missing:{_wire_name(tc)}",
                 "layer": "tool_result",
-                "content": json.dumps(obs, ensure_ascii=False, default=str)[:4000],
+                "content": json.dumps(obs, ensure_ascii=False, default=str),
             }
         )
     return messages

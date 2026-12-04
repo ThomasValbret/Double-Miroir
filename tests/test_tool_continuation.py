@@ -15,7 +15,7 @@ def test_openai_continuation_includes_assistant_tool_calls():
     msgs = continuation_after_tools(openai_pack(model="gpt-4o"), tool_calls=calls, observations=obs)
     assert msgs[0]["role"] == "assistant"
     assert msgs[0]["tool_calls"][0]["id"] == "call_1"
-    assert msgs[0]["tool_calls"][0]["function"]["name"] == "search.cited"
+    assert msgs[0]["tool_calls"][0]["function"]["name"] == "search-cited"
     assert msgs[1]["role"] == "tool"
     assert msgs[1]["tool_call_id"] == "call_1"
 

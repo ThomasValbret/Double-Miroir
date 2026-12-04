@@ -47,7 +47,7 @@ def test_ollama_tool_dialect_maps_to_openai_wire():
     tools = [("search.cited", "search", {"type": "object", "properties": {}})]
     shaped = prepare_tools_for_pack(ollama_pack(model="m"), tools)
     assert shaped[0]["type"] == "function"
-    assert shaped[0]["function"]["name"] == "search.cited"
+    assert shaped[0]["function"]["name"] == "search-cited"
 
 
 def test_ollama_mock_http_uses_dedicated_pack():

@@ -7,7 +7,7 @@ Called from ConversationService while advancing the existing ReAct machine
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Sequence
 
 from double_miroir.adapters.providers.base import CompletionRequest, Provider
@@ -53,7 +53,8 @@ class IntentRoute:
         if self.recherche_web:
             if self._wants_deep_research_autorun():
                 names.append("research.deep")
-            names.append("search.cited")
+            else:
+                names.append("search.cited")
         if self.code:
             names.append("code.exec")
         if self.fichiers:
@@ -142,8 +143,21 @@ def _negation_markers(message: str) -> bool:
     )
 
 
+def _web_negated(message: str) -> bool:
+    lower = message.lower().replace("’", "'")
+    return any(k in lower for k in (
+        "ne cherche pas", "ne recherche pas", "sans recherche", "sans chercher",
+        "sans le web", "sans internet", "do not search", "don't search", "no web",
+        "without searching", "without browsing", "do not browse",
+    ))
+
+
 def _sanitize_intent_from_message(message: str, intent: IntentRoute) -> IntentRoute:
-    """Host-side bound: negations / « explique sans lancer » override model JSON."""
+    """Host-side bound: explicit negative instructions override model JSON."""
+    if _web_negated(message):
+        intent = replace(intent, recherche_web=False, freshness_needed=False,
+                         urgence_outils="haute" if (intent.code or intent.memoire or intent.fichiers) else "aucune",
+                         conversationnelle=not (intent.code or intent.memoire or intent.fichiers))
     if not _negation_markers(message):
         return intent
     return IntentRoute(
@@ -183,6 +197,12 @@ def _heuristic_intent(message: str) -> IntentRoute:
             "citations",
         )
     )
+    web = web or any(k in lower for k in (
+        "derniers changements", "dernières nouvelles", "à jour", "aujourd'hui",
+        "latest", "current regulations", "as of today",
+    ))
+    if _web_negated(message):
+        web = False
     code = any(
         k in lower
         for k in (
@@ -203,10 +223,17 @@ def _heuristic_intent(message: str) -> IntentRoute:
     explicit_exec = (not negated_exec) and any(
         k in lower for k in ("exécute", "execute", "lance le", "run the", "run ")
     )
+    # Drafting code is not consent to execute it. Natural-language calculation
+    # and explicitly requested workspace edits may offer tools, not preexecute prose.
+    compute = any(k in lower for k in ("calcule", "calculer", "calculate", "compute"))
+    workspace_action = "workspace" in lower and any(k in lower for k in (
+        "écris", "écrit", "modifie", "crée", "write", "modify", "create", "list", "liste",
+    ))
+    code = bool(code and (explicit_exec or compute or workspace_action))
     if explain_only and not explicit_exec:
         code = False
     mem = any(k in lower for k in ("souviens", "mémoire", "memory", "rappelle"))
-    files = any(k in lower for k in ("fichier", "file", "pdf", "document"))
+    files = any(k in lower for k in ("fichier", "file", "pdf", "document", "pièce jointe", "pièces jointes", "corpus"))
     tools = web or code or mem or files
     goal = "answer"
     effect = "absent"

@@ -13,6 +13,7 @@ class CompletionOutcome(StrEnum):
     CANCEL = "cancel"
     REFUSE = "refuse"
     ERROR = "error"
+    BUDGET = "budget"
 
 
 def outcome_from_finish(
@@ -31,7 +32,7 @@ def outcome_from_finish(
     if not reason:
         # No terminal marker from the provider → coupure, not success.
         return CompletionOutcome.CANCEL
-    if reason in {"length", "max_tokens"}:
+    if reason in {"length", "max_tokens", "tool_limit", "tool_calls"}:
         return CompletionOutcome.LIMIT
     if reason in {
         "refusal",
@@ -44,9 +45,11 @@ def outcome_from_finish(
         return CompletionOutcome.REFUSE
     if reason in {"interrupted", "cancelled", "canceled"}:
         return CompletionOutcome.CANCEL
+    if reason == "budget_exceeded":
+        return CompletionOutcome.BUDGET
     if reason in {"error", "failed", "failure"}:
         return CompletionOutcome.ERROR
-    if reason in {"stop", "tool_calls"}:
+    if reason == "stop":
         return CompletionOutcome.COMPLETE
     # Unknown vendor token: treat as error rather than silent success.
     return CompletionOutcome.ERROR
@@ -60,6 +63,8 @@ def terminal_state_for_outcome(outcome: CompletionOutcome) -> RunState:
         return RunState.OUTPUT_LIMITED
     if outcome is CompletionOutcome.REFUSE:
         return RunState.REFUSED
+    if outcome is CompletionOutcome.BUDGET:
+        return RunState.BUDGET_EXCEEDED
     if outcome is CompletionOutcome.ERROR:
         return RunState.FAILED
     return RunState.COMPLETE

@@ -53,6 +53,8 @@ def compose_service(
     from double_miroir.adapters.persistence.attachment_store import PostgresAttachmentStore
     from double_miroir.adapters.persistence.connection_store import PostgresConnectionStore
     from double_miroir.adapters.persistence.corpus_store import PostgresCorpusStore
+    from double_miroir.adapters.persistence.research_store import PostgresEvidenceRegister, PostgresWorkerStore
+    from double_miroir.app.tools.builtin import build_read_tool_stack
     from double_miroir.adapters.persistence.object_store import LocalObjectStore
     from double_miroir.adapters.persistence.project_source_store import (
         PostgresProjectSourceStore,
@@ -102,6 +104,8 @@ def compose_service(
         "corpus": corpus,
         "project_sources": project_sources,
         "artifacts": artifacts,
+        "tools": build_read_tool_stack(evidence=PostgresEvidenceRegister(pg),
+                                       workers=PostgresWorkerStore(pg)),
     }
     if gateway is not None:
         kwargs["gateway"] = gateway
@@ -111,6 +115,8 @@ def compose_service(
         "database": True,
         "project_sources": "postgres",
         "corpus": "postgres",
+        "research": "postgres",
+        "evidence": "postgres",
         "data_root": str(data_root),
     }
     # Re-materialize durable connections into the gateway (A≠B aliases).

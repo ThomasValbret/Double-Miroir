@@ -268,9 +268,8 @@ def test_csv_archive_via_chat_and_api(tmp_path: Path, monkeypatch):
     )
     list(svc.stream_run(run.id))
     done = _wait_complete(svc, run.id)
-    assert done.state is RunState.COMPLETE, done.state
-
     working = svc.orchestrator.working_memory(run.id)
+    assert done.state is RunState.COMPLETE, (done.state, working.get("generation_budget"), working.get("refuse_reason"))
     announced = working.get("announced_tools") or []
     assert "code.exec" in announced
     assert "host.command" in announced
