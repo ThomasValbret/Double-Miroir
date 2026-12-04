@@ -19,6 +19,8 @@
     activeEs: null,
     lastEventSeq: Number(localStorage.getItem("dm_last_event_seq") || 0) || 0,
     lastProvider: localStorage.getItem("dm_provider") || "",
+    lastModel: localStorage.getItem("dm_model") || "",
+    lastEffort: localStorage.getItem("dm_effort") || "auto",
   };
 
   const TERMINAL_RUN_STATES = [
@@ -36,6 +38,9 @@
     if (state.projectId) localStorage.setItem("dm_project_id", state.projectId);
     else localStorage.removeItem("dm_project_id");
     if (state.lastProvider) localStorage.setItem("dm_provider", state.lastProvider);
+    if (state.lastModel) localStorage.setItem("dm_model", state.lastModel);
+    else localStorage.removeItem("dm_model");
+    localStorage.setItem("dm_effort", state.lastEffort);
     if (state.activeRunId) {
       localStorage.setItem("dm_active_run_id", state.activeRunId);
       localStorage.setItem("dm_last_event_seq", String(state.lastEventSeq || 0));
@@ -684,8 +689,31 @@
       if (o.connection_id) opt.dataset.connectionId = o.connection_id;
       sel.appendChild(opt);
     }
-    rebuildModelSelect();
-    sel.onchange = () => { rebuildModelSelect(); window.DMPersonal?.modelChanged(); };
+    // Restore exact connection/model before constructing the dependent selector.
+    const restored = [...sel.options].find(o => o.value === state.lastProvider) ||
+      [...sel.options].find(o => o.dataset.provider === state.lastProvider &&
+        (!state.lastModel || o.dataset.model === state.lastModel));
+    if(restored)sel.value=restored.value;
+    rebuildModelSelect(restored ? state.lastModel : "");
+    const effortSelect=$("#chat-effort");
+    if([...effortSelect.options].some(o=>o.value===state.lastEffort))effortSelect.value=state.lastEffort;
+    state.lastProvider=sel.value||"";
+    state.lastModel=modelSel.value||"";
+    state.lastEffort=effortSelect.value||"auto";
+    sel.onchange = () => {
+      rebuildModelSelect();
+      state.lastProvider=sel.value;
+      state.lastModel=modelSel.value;
+      persistWorkspace();
+      window.DMPersonal?.modelChanged();
+      setChatStatus(`Modèle : ${state.lastProvider}`);
+    };
+    modelSel.onchange=()=>{
+      state.lastModel=modelSel.value;
+      state.lastProvider=sel.value;
+      persistWorkspace();
+    };
+    effortSelect.onchange=()=>{state.lastEffort=effortSelect.value;persistWorkspace();};
     window.DMPersonal?.modelChanged();
 
     // Settings connections cards
@@ -775,17 +803,10 @@
       });
     }
 
-    if (state.lastProvider) {
-      const opt = [...sel.options].find(
-        (o) => o.value === state.lastProvider || o.dataset.provider === state.lastProvider
-      );
-      if (opt) sel.value = opt.value;
-    }
-    state.lastProvider = sel.value || state.lastProvider;
     persistWorkspace();
   }
 
-  function rebuildModelSelect() {
+  function rebuildModelSelect(preferredModel = "") {
     const sel = $("#chat-provider");
     const modelSel = $("#chat-model");
     if (!sel || !modelSel) return;
@@ -817,7 +838,8 @@
       o.textContent = m;
       modelSel.appendChild(o);
     }
-    if (opt.dataset.model) modelSel.value = opt.dataset.model;
+    if (preferredModel && models.has(preferredModel)) modelSel.value = preferredModel;
+    else if (opt.dataset.model) modelSel.value = opt.dataset.model;
     // Effort levels stay Auto / Rapide / Approfondi for the selected model pack.
     const effortSel = $("#chat-effort");
     if (effortSel && !effortSel.options.length) {
@@ -1550,11 +1572,6 @@
     }
   });
 
-  $("#chat-provider")?.addEventListener("change", () => {
-    state.lastProvider = $("#chat-provider").value;
-    persistWorkspace();
-    setChatStatus(`Modèle : ${state.lastProvider}`);
-  });
 
   $("#citation-close")?.addEventListener("click", () => {
     const panel = $("#citation-panel");
@@ -1651,7 +1668,9 @@
     }
     if(conversation!==state.conversationId||token!==state.token){state.sending=false;$("#btn-send-chat").disabled=false;return;}
     const sel = composerSelection();
-    state.lastProvider = sel.provider;
+    state.lastProvider = $("#chat-provider").value;
+    state.lastModel = sel.model;
+    state.lastEffort = sel.effort;
     persistWorkspace();
     const idempotencyKey =
       (window.crypto && crypto.randomUUID && crypto.randomUUID()) ||

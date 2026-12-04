@@ -151,8 +151,12 @@ def test_browser_offline_login_render_and_scope(monkeypatch,tmp_path):
             import re
             expect(page.locator("#chat-usage-price")).to_have_text(re.compile(r"\d+,\d{4} €"))
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+2")
+            selected_provider=page.locator("#chat-provider").input_value()
+            selected_model=page.locator("#chat-model").input_value()
             page.reload()
             expect(page.locator("#composer-project-label")).to_have_text("Aucun projet actif",timeout=20000)
+            expect(page.locator("#chat-provider")).to_have_value(selected_provider)
+            expect(page.locator("#chat-model")).to_have_value(selected_model)
             expect(page.locator(".msg.assistant .msg-body table")).to_be_visible()
             page.locator("#btn-chat-advanced").click()
             expect(page.locator("#thread-system-prompt")).to_have_value("UI_SYSTEM_SENTINEL")
