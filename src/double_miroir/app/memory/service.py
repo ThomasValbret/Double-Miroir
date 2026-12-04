@@ -1568,7 +1568,9 @@ class MemoryService:
                 continue
             if item.project_id != project_id:
                 continue
-            if item.subject_key != subject_key or item.scope != scope:
+            if item.scope != scope or (item.subject_key != subject_key and not
+                    (item.provenance.get("previous_locations") and
+                     self._same_lifecycle_subject(item.subject_key, subject_key))):
                 continue
             if scope in {MemoryScope.THREAD, MemoryScope.TEMP} and item.conversation_id != conversation_id:
                 continue

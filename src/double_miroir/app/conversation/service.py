@@ -498,6 +498,8 @@ class ConversationService:
     def _recall_history(self, run: Run, policy: ResolvedMemoryPolicy, query: str,
                         *, limit: int = 4) -> list[dict[str, Any]]:
         # Archive excerpts are evidence, not durable memories or new instructions.
+        if not self.memory.historical_recall_allowed(run.profile_id):
+            return []
         candidates = []
         conversations = self.workspace.list_conversations(actor=run.profile_id)
         conversations.sort(key=lambda c: c.updated_at if hasattr(c, "updated_at") else c.created_at,
