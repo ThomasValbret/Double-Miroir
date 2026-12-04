@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 from uuid import UUID
+from double_miroir.app.run.production import PRODUCTION_MODES
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -89,6 +90,8 @@ class MissionAutonomyMixin:
         # worker boundary. Dependency excerpts are independently rechecked.
         data = {"role": "restricted_worker_context",
                 "dependencies": self._dependencies(mission), "specialist": advice}
+        if self._worker_mode(mission) in PRODUCTION_MODES:
+            data["production_inputs"] = self._production_inputs(mission)
         previous = next((p for p in reversed(mission.repairs)
                          if p.objective_index == mission.cursor), None)
         if previous is not None:

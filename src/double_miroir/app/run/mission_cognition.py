@@ -300,6 +300,8 @@ class MissionCognitionMixin:
         if objective_index is not None:
             raise DomainError("objective_index is only valid for a DAG")
         self._aux_scope(mission, revision, {"review"})
+        if mission.spec.objectives[mission.cursor].production is not None:
+            raise DomainError("Production uses the host contract, not model review")
         run = self._run(mission, mission.active_run_id)
         message = self._message(mission, run)
         if message is None or len(message.content) > 12000:

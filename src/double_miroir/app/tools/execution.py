@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -80,6 +81,8 @@ def build_execution_tool_stack(
     workspace_root: Path | None = None,
     asset_registrar: AssetRegistrar | None = None,
     allow_demo_exec: bool | None = None,
+    production_scope: Callable[[dict[str, Any]], bool] | None = None,
+    cancel_check: Callable[[UUID], bool] | None = None,
 ) -> ExecutionToolStack:
     supervisor = SandboxSupervisor(
         limits=ResourceLimits(network_enabled=network_enabled),
@@ -88,7 +91,7 @@ def build_execution_tool_stack(
 
     registry = registry or ToolRegistry()
     ledger = ledger or ReceiptLedger()
-    root = Path(workspace_root or (Path(".dm-data") / "workspaces"))
+    root = Path(workspace_root or (Path(os.environ.get("DM_DATA_ROOT") or ".dm-data") / "workspaces"))
     root.mkdir(parents=True, exist_ok=True)
     workspaces: dict[str, RunWorkspace] = {}
     demo_ok = (
@@ -127,7 +130,7 @@ def build_execution_tool_stack(
         *,
         ws: RunWorkspace,
     ) -> list[dict[str, Any]]:
-        if asset_registrar is None:
+        if asset_registrar is None or (production_scope and production_scope(payload)):
             return []
         registered: list[dict[str, Any]] = []
         for meta in files_meta:
@@ -181,7 +184,7 @@ def build_execution_tool_stack(
     def _code_exec(payload: dict[str, Any]) -> dict[str, Any]:
         gen = generated_code_execution_status(supervisor.capabilities)
         # Isolation opt-in belongs to the host, never to an untrusted tool payload.
-        if gen["status"] != "available" and not demo_ok:
+        if gen["status"] != "available" and (not demo_ok or (production_scope and production_scope(payload))):
             return {
                 "ok": False,
                 "status": "unavailable",
@@ -215,6 +218,7 @@ def build_execution_tool_stack(
                 result = ws.run_python(
                     source,
                     network_enabled=bool(payload.get("network_enabled", False)),
+                    cancel_check=(lambda: cancel_check(ws.run_id)) if cancel_check and production_scope and production_scope(payload) else None,
                 )
                 changed = list(result.get("files_changed") or [])
                 assets = _register_assets(payload, changed, ws=ws)
