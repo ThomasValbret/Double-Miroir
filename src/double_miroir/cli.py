@@ -685,6 +685,40 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_mission_worker(args: argparse.Namespace) -> int:
+    import json
+    import os
+    import time
+    from double_miroir.app.compose import compose_service
+    from double_miroir.app.run.missions import MissionService
+    from double_miroir.app.run.mission_scheduler import schedule_page
+
+    dsn = args.database_url or os.environ.get("DATABASE_URL")
+    if not dsn:
+        print("DATABASE_URL is required for mission-worker")
+        return 2
+    if not 0.1 <= args.poll_seconds <= 3600 or not 1 <= args.page_size <= 100 or not 1 <= args.max_runs <= 16:
+        print("Invalid mission-worker limits")
+        return 2
+    app = compose_service(database_url=dsn)
+    svc = MissionService(app)
+    cursor = None
+    try:
+        while True:
+            cursor, reports = schedule_page(svc, after=cursor, limit=args.page_size,
+                                            max_runs=args.max_runs)
+            print(json.dumps({"missions": reports, "next_cursor": str(cursor) if cursor else None}),
+                  flush=True)
+            if cursor is None:
+                if args.once:
+                    return 0
+                time.sleep(args.poll_seconds)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        svc.pg.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dm", description="Double-Miroir CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -757,6 +791,14 @@ def build_parser() -> argparse.ArgumentParser:
     eval_sub = p_evals.add_subparsers(dest="evals_command", required=True)
     p_list = eval_sub.add_parser("list", help="List reference and adversarial cases")
     p_list.set_defaults(func=cmd_evals_list)
+
+    p_worker = sub.add_parser("mission-worker", help="Run the opt-in durable DAG scheduler")
+    p_worker.add_argument("--database-url", default=None)
+    p_worker.add_argument("--once", action="store_true", help="Process one scan of scheduled missions")
+    p_worker.add_argument("--poll-seconds", type=float, default=2.0)
+    p_worker.add_argument("--page-size", type=int, default=16)
+    p_worker.add_argument("--max-runs", type=int, default=4, help="Maximum streams per mission per scan")
+    p_worker.set_defaults(func=cmd_mission_worker)
 
     p_migrate = sub.add_parser("migrate", help="Apply PostgreSQL migrations")
     p_migrate.add_argument(

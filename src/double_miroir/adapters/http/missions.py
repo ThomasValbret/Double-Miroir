@@ -23,6 +23,9 @@ def mission_routes(service, require_session):
                 if mid is None:
                     result = await run_in_threadpool(svc.list, actor)
                     return JSONResponse([m.model_dump(mode="json") for m in result])
+                if request.url.path.endswith("/results"):
+                    result = await run_in_threadpool(svc.result_manifest, actor, mid)
+                    return JSONResponse(result)
                 result = await run_in_threadpool(svc.get, actor, mid)
             elif mid is None:
                 spec = MissionSpec.model_validate(await request.json())
@@ -40,15 +43,24 @@ def mission_routes(service, require_session):
                     body = await request.json()
                     method = {"propose": svc.propose, "approve-plan": svc.approve_plan,
                               "specialist": svc.specialist, "review": svc.review}[action]
-                    result = await run_in_threadpool(method, actor, mid, int(body["revision"]))
+                    if action == "review":
+                        result = await run_in_threadpool(method, actor, mid, int(body["revision"]),
+                                                         objective_index=body.get("objective_index"))
+                    else:
+                        result = await run_in_threadpool(method, actor, mid, int(body["revision"]))
                 elif action == "accept":
                     body = await request.json()
                     result = await run_in_threadpool(svc.accept, actor, mid,
-                                                     int(body["revision"]), str(body["note"]))
+                                                     int(body["revision"]), str(body["note"]),
+                                                     objective_index=body.get("objective_index"))
                 elif action == "revise":
                     body = await request.json()
                     plan = [Objective.model_validate(o) for o in body["objectives"]]
                     result = await run_in_threadpool(svc.revise, actor, mid, int(body["revision"]), plan)
+                elif action == "schedule":
+                    body = await request.json()
+                    result = await run_in_threadpool(svc.set_schedule, actor, mid,
+                        int(body["revision"]), body["enabled"])
                 elif action == "cancel":
                     result = await run_in_threadpool(svc.cancel, actor, mid)
                 else:
@@ -62,5 +74,6 @@ def mission_routes(service, require_session):
     return [
         Route("/missions", endpoint, methods=["GET", "POST"]),
         Route("/missions/{mission_id}", endpoint, methods=["GET"]),
+        Route("/missions/{mission_id}/results", endpoint, methods=["GET"], name="mission_results"),
         Route("/missions/{mission_id}/{action}", endpoint, methods=["POST"]),
     ]

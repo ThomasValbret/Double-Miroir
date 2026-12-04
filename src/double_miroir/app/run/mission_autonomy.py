@@ -133,6 +133,8 @@ class MissionAutonomyMixin:
         self._check_acquired(mission)
         if any(p.objective_index == mission.cursor and p.content_hash == digest for p in mission.repairs):
             return self._repair_stop(mission, "repair_stagnation_identical_candidate")
+        if obj.exact_output is None and review.result.get("same_failure"):
+            return self._repair_stop(mission, "repair_stagnation_same_failure")
         if len(mission.repairs) >= spec.max_repairs:
             return self._repair_stop(mission, "repair_budget_exhausted")
         repair = RepairReceipt(objective_index=mission.cursor, run_id=run.id,

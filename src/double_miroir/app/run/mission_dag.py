@@ -40,7 +40,7 @@ def dag_status(mission, slots, *, cancelling=None):
         return "complete"
     cancel = mission.dag_cancel_requested if cancelling is None else cancelling
     if cancel:
-        return "cancelling" if any(s.status in ACTIVE for s in slots) else "cancelled"
+        return "cancelling" if any(s.status not in {"accepted", "blocked", "cancelled"} for s in slots) else "cancelled"
     if any(s.status in ACTIVE for s in slots):
         return "running"
     if runnable_indices(mission.spec.objectives, slots):
@@ -72,10 +72,12 @@ class MissionDagMixin:
         if len(witnesses) != len(set(witnesses)) or set(witnesses) != accepted:
             raise DomainError("DAG accepted slots and witnesses disagree")
 
-    def _dag_pump_locked(self, actor, mid, *, launch, new_limit=None):
+    def _dag_pump_locked(self, actor, mid, *, launch, new_limit=None, scheduled=False):
         mission = self.get(actor, mid)
         self._dag_check_slots(mission)
         if mission.status in {"complete", "cancelled"}:
+            return mission
+        if scheduled and not mission.schedule_enabled and not mission.dag_cancel_requested:
             return mission
         if not mission.dag_cancel_requested:
             self._check_acquired(mission)
@@ -123,16 +125,18 @@ class MissionDagMixin:
                     self.service.ensure_executor(run.id)
         return mission
 
-    def dag_tick(self, actor, mid, *, launch=True, new_limit=None):
+    def dag_tick(self, actor, mid, *, launch=True, new_limit=None, scheduled=False):
         with self._dag_lock(mid):
-            return self._dag_pump_locked(actor, mid, launch=launch, new_limit=new_limit)
+            return self._dag_pump_locked(actor, mid, launch=launch, new_limit=new_limit, scheduled=scheduled)
 
-    def dag_drive(self, actor, mid, *, max_runs):
+    def dag_drive(self, actor, mid, *, max_runs, scheduled=False):
         """Bounded waves; streams overlap, all admission/acceptance is serialized."""
         remaining = max_runs
         attempted = set()
         while remaining:
-            mission = self.dag_tick(actor, mid, launch=False, new_limit=remaining)
+            mission = self.dag_tick(actor, mid, launch=False, new_limit=remaining, scheduled=scheduled)
+            if scheduled and not mission.schedule_enabled and not mission.dag_cancel_requested:
+                return mission
             run_ids = []
             for slot in mission.dag_slots:
                 if slot.status not in {"running", "cancelling"} or slot.active_run_id in attempted:
@@ -155,7 +159,7 @@ class MissionDagMixin:
                 list(pool.map(execute, run_ids))
             attempted.update(run_ids)
             remaining -= len(run_ids)
-            mission = self.dag_tick(actor, mid, launch=False, new_limit=0)
+            mission = self.dag_tick(actor, mid, launch=False, new_limit=0, scheduled=scheduled)
             if mission.status in {"complete", "cancelled", "blocked"}:
                 return mission
         return mission
@@ -213,7 +217,7 @@ class MissionDagMixin:
             items.append({**witness.model_dump(mode="json"), "task": obj.task,
                 "depends_on": obj.depends_on, "criterion": obj.criterion,
                 "excerpt": msg.content[:1200], "truncated": len(msg.content) > 1200,
-                "citations": msg.citation_refs})
+                "citations": msg.model_dump(mode="json").get("citation_refs", [])})
         return {"mission_id": str(mid), "revision": mission.revision,
                 "status": mission.status, "accepted": items,
                 "missing_indices": sorted(set(range(len(mission.spec.objectives))) -
