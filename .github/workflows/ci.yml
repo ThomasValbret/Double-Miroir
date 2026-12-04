@@ -82,6 +82,7 @@ jobs:
           pytest -q \
             tests/test_realign_sources_durables.py \
             tests/test_chat_reliability.py \
+            tests/test_product_audit_ui.py \
             tests/test_agentic_chat.py \
             tests/test_mission_supervisor.py \
             tests/test_mission_production.py \
@@ -168,7 +169,7 @@ jobs:
             python -m playwright install --with-deps chromium
           fi
           dm migrate --database-url "$DATABASE_URL"
-          pytest -q tests/test_mission_supervisor.py
+          pytest -q tests/test_mission_supervisor.py tests/test_product_audit_ui.py
       - name: Chromium dump-dom (optionnel — documenté si absent)
         run: |
           if command -v google-chrome >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1; then

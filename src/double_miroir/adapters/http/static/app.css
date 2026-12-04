@@ -11,7 +11,7 @@
   --font-body: "Source Sans 3", "Segoe UI", sans-serif;
 }
 
-@import url("https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=Source+Sans+3:wght@400;600&display=swap");
+/* Local system fonts: no remote font or script dependency. */
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -378,3 +378,55 @@ button.linkish {
   .mission-layout { grid-template-columns:1fr; }
   .mission-list-pane { max-height:240px; overflow:auto; }
 }
+
+
+/* Chat-first, responsive product surface. */
+:root { --font-display: system-ui, sans-serif; --font-body: system-ui, sans-serif; }
+.top { z-index: 20; background: #142019; }
+nav { min-width:0; }
+.panel { max-width: 1800px; margin-inline:auto; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+button:disabled { opacity:.5; cursor:not-allowed; }
+.chat-main,.chat-log,.canvas-editor-pane,.canvas-list-pane,.projects-rail,.composer { min-width:0; }
+.chat-layout.projects-collapsed { grid-template-columns:minmax(0,1fr); }
+.chat-layout.projects-collapsed.with-rail { grid-template-columns:minmax(0,1fr) minmax(220px,32%); }
+.projects-rail input:not([type=checkbox]),.projects-rail textarea,.projects-rail select { width:100%; min-width:0; }
+.project-options { padding:.65rem 0; border-top:1px solid var(--line); margin-top:.75rem; }
+.project-options summary { cursor:pointer; color:var(--muted); margin-bottom:.65rem; }
+.project-options label { margin-bottom:.5rem; }
+.chat-log { min-height:48vh; max-height:62vh; scroll-behavior:auto; }
+.msg { max-width:78ch; margin:1.15rem auto; overflow-wrap:anywhere; }
+.msg.user { margin-left:auto; margin-right:0; width:fit-content; max-width:88%; padding:.75rem 1rem; border-radius:14px 14px 3px 14px; background:#24372c; color:var(--ink); }
+.msg.user .msg-body { white-space:pre-wrap; }
+.msg.assistant .msg-body { line-height:1.65; }
+.msg-body table { border-collapse:collapse; width:100%; font-size:.9rem; }
+.msg-body th,.msg-body td { padding:.5rem .65rem; border:1px solid var(--line); text-align:left; }
+.msg-body th { background:rgba(61,143,110,.14); }
+.msg-body .table-wrap { overflow:auto; margin:.75rem 0; }
+.msg-body blockquote { margin:.6rem 0; border-left:3px solid var(--accent); padding:.15rem .8rem; color:var(--muted); }
+.msg-body a { color:#bcd8c8; }
+.msg-body pre { max-width:100%; }
+.composer { border:1px solid var(--line); border-radius:14px; padding:.75rem; background:#18271f; }
+.composer-modes button { font-size:.78rem; padding:.35rem .55rem; }
+.composer-controls select { flex:1 1 8rem; min-width:0; }
+#btn-send-chat { margin-left:auto; }
+.mission-graph { max-width:100%; }
+@media(max-width:900px) {
+  .chat-layout.projects-collapsed.with-rail {grid-template-columns:minmax(0,1fr);}
+  .projects-rail { max-height:30vh; }
+  .chat-log { min-height:40vh; max-height:58vh; }
+}
+@media(max-width:600px) {
+  .panel { padding:.65rem .7rem 1rem; }
+  .top { gap:.45rem; padding:.55rem .7rem; position:static; }
+  .top nav { flex-wrap:nowrap; overflow-x:auto; }
+  .top nav button { white-space:nowrap; font-size:.82rem; padding:.4rem .6rem; }
+  .top > .row { justify-content:flex-end; }
+  .chat-log { padding:.6rem; }
+  .msg.user { max-width:95%; }
+  .composer-controls select { max-width:none; }
+  .canvas-editor-pane .row > input { min-width:0; max-width:100%; }
+}
+
+#chat-run-inspector { margin-bottom:.75rem; }
+#chat-run-inspector .row { justify-content:space-between; }

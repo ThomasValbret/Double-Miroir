@@ -1,0 +1,124 @@
+"""Lot 17 product surface witnesses, no paid inference."""
+import os
+import shutil
+import socket
+import threading
+import time
+from uuid import uuid4
+
+import pytest
+from starlette.testclient import TestClient
+
+from double_miroir.adapters.http import create_app
+from double_miroir.app.conversation.service import ConversationService
+
+
+def test_no_external_boot_dependencies():
+    client=TestClient(create_app(ConversationService()))
+    page=client.get("/")
+    assert page.status_code==200
+    assert "cdn.jsdelivr.net" not in page.text
+    assert "fonts.googleapis.com" not in client.get("/assets/app.css").text
+    assert "RSA-OAEP" in client.get("/assets/app.js").text
+    assert client.get("/assets/markdown.js").status_code==200
+    assert client.get(f"/runs/{uuid4()}/inspect").status_code==401
+
+
+def test_postgres_run_diagnostics_owner_only_and_no_executor(monkeypatch,tmp_path):
+    from test_mission_supervisor import setup
+    app,owner,token,project,conv,account=setup(monkeypatch,tmp_path)
+    run,_=app.send_message(actor=owner.id,conversation_id=conv.id,
+        content="Bonjour PRIVATE_DIAGNOSTIC_SENTINEL",provider="mock-beta",
+        start_executor=False,max_output_tokens=256)
+    list(app.stream_run(run.id))
+    monkeypatch.setattr(app,"ensure_executor",lambda *a,**k:pytest.fail("GET launched a run"))
+    client=TestClient(create_app(app))
+    path=f"/runs/{run.id}/inspect"
+    auth={"Authorization":f"Bearer {token}"}
+    response=client.get(path,headers=auth)
+    assert response.status_code==200,response.text
+    row=response.json()
+    assert row["run_id"]==str(run.id) and row["state"]=="COMPLETE"
+    assert row["contexts"] and row["usage"]
+    assert row["contexts"][0]["generation"]["output_tokens"]<=256
+    assert any(e.get("strategy")=="direct" for e in row["trace"])
+    assert "PRIVATE_DIAGNOSTIC_SENTINEL" not in response.text
+    _,other_token=account()
+    assert client.get(path,headers={"Authorization":f"Bearer {other_token}"}).status_code==403
+
+
+def test_browser_offline_login_render_and_scope(monkeypatch,tmp_path):
+    if os.environ.get("DM_REQUIRE_MISSION_BROWSER")!="1":
+        pytest.skip("dedicated Chromium/PostgreSQL job")
+    import uvicorn
+    from playwright.sync_api import sync_playwright,expect
+    from test_mission_supervisor import setup
+    from test_mission_production import stream_text
+    from double_miroir.adapters.providers.mock_beta import MockBetaProvider
+    app,owner,token,project,conv,_=setup(monkeypatch,tmp_path)
+    # User account comes from real registration, not a localStorage fixture.
+    session=app.auth.resolve_token(token)
+    email=app.auth.get_account(session.account_id).email
+    raw="# Résultat\n\n| A | B |\n| --- | --- |\n| un | deux |\n\n1. Premier\n2. Second\n\n> Citation\n\n<script>window.injected=1</script>\n\n"+chr(96)*3+"python\nprint(2)\n"+chr(96)*3
+    calls=[]
+    def stream(self,messages,**kwargs):
+        calls.append(messages)
+        yield from stream_text(raw)
+    monkeypatch.setattr(MockBetaProvider,"stream",stream)
+    sock=socket.socket();sock.bind(("127.0.0.1",0));sock.listen()
+    port=sock.getsockname()[1]
+    server=uvicorn.Server(uvicorn.Config(create_app(app),log_level="error",lifespan="off"))
+    thread=threading.Thread(target=lambda:server.run(sockets=[sock]),daemon=True);thread.start()
+    try:
+        for _ in range(100):
+            if server.started:break
+            time.sleep(.05)
+        assert server.started
+        with sync_playwright() as pw:
+            chrome=next((p for name in ("google-chrome","google-chrome-stable","chromium","chromium-browser")
+                         if (p:=shutil.which(name))),None)
+            browser=pw.chromium.launch(executable_path=chrome,args=["--no-sandbox"])
+            context=browser.new_context(viewport={"width":390,"height":844})
+            context.route("https://**/*",lambda route:route.abort())
+            page=context.new_page()
+            posts=[]
+            page.on("request",lambda req:posts.append(req) if req.method=="POST" else None)
+            page.goto(f"http://127.0.0.1:{port}/")
+            page.locator("#login-form input[name=email]").fill(email)
+            page.locator("#login-form input[name=password]").fill("fixture-password123")
+            page.locator("#login-form button[type=submit]").click()
+            expect(page.locator("#view-app")).to_be_visible(timeout=20000)
+            page.wait_for_function("document.querySelector('#chat-provider').options.length>0")
+            login=next(req for req in posts if req.url.endswith("/auth/login"))
+            assert "password_cipher" in login.post_data_json
+            assert "fixture-password123" not in login.post_data
+            page.locator("#project-select").select_option("")
+            expect(page.locator("#composer-project-label")).to_have_text("Aucun projet actif")
+            expect(page.locator("#composer-sources")).to_have_text("")
+            page.locator("#btn-toggle-projects").click()
+            expect(page.locator("#projects-rail")).to_be_hidden()
+            page.locator("#chat-provider").select_option(value=page.locator("#chat-provider option[data-provider='mock-beta']").first.get_attribute("value"))
+            page.locator("#chat-input").fill("Bonjour")
+            page.locator("#chat-ceiling").select_option("custom")
+            page.locator("#chat-ceiling-custom").fill("")
+            page.locator("#btn-send-chat").click()
+            expect(page.locator("#chat-input")).to_have_value("Bonjour")
+            assert not calls
+            page.locator("#chat-ceiling").select_option("4096")
+            page.locator("#btn-send-chat").click()
+            expect(page.locator(".msg.assistant .msg-body table")).to_be_visible(timeout=20000)
+            expect(page.locator(".msg.assistant .msg-body ol li")).to_have_count(2)
+            expect(page.locator(".msg.assistant blockquote")).to_contain_text("Citation")
+            expect(page.locator(".msg.assistant .msg-body pre code")).to_contain_text("print(2)")
+            assert not page.evaluate("window.injected")
+            page.get_by_role("button",name="Diagnostic du tour",exact=True).click()
+            expect(page.locator("#chat-run-inspector-body")).to_contain_text("Contexte initial")
+            assert len(calls)==1
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+2")
+            page.reload()
+            expect(page.locator("#composer-project-label")).to_have_text("Aucun projet actif",timeout=20000)
+            expect(page.locator(".msg.assistant .msg-body table")).to_be_visible()
+            assert len(calls)==1
+            browser.close()
+    finally:
+        server.should_exit=True;thread.join(timeout=10);sock.close()
