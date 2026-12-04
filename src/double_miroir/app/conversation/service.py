@@ -1160,7 +1160,7 @@ class ConversationService:
             temporary=bool(getattr(conv, "temporary", False)),
         )
         preferences = ({} if mode_from_route(route) else
-                       self.chat_preferences.freeze(actor,conv,pack,route))
+                       self.chat_preferences.freeze(actor,conv,pack,route,conn=conn,effort=admitted["effort_norm"]))
         if preferences and not mem_policy.include_profile:
             preferences["biography"] = ""
         effective_preferences = {k:v for k,v in preferences.items()
@@ -1423,6 +1423,11 @@ class ConversationService:
             effort_norm, provider=pack.provider, model=pack.model
         )
         working["effort_resolved"] = resolved_effort.as_dict()
+        from double_miroir.adapters.providers.wire_options import filter_request_options
+        effort_wire = filter_request_options(pack, resolved_effort.wire, refuse_unsupported=False)
+        effort_wire.pop("output_effort", None)  # no corresponding adapter serialization
+        effort_wire.update(preferences.get("native_wire") or {})
+        working["effort_resolved"]["wire_keys"] = sorted(effort_wire)
         working["connection_id"] = str(conn.id) if conn else None
         working["connection_revision"] = int(conn.revision) if conn else None
         working["gateway_bind_key"] = bind_key
@@ -1609,6 +1614,9 @@ class ConversationService:
         # Rough input estimate from history + current (refined at contextualize).
         rough_input = max(1, (len(content) + sum(len(m.content) for m in history[-6:])) // 4)
         provider_max_out = getattr(pack.capabilities, "max_output_tokens", None)
+        native_max = (preferences.get("native_settings") or {}).get("max_output_tokens")
+        if native_max is not None:
+            provider_max_out = min(provider_max_out or native_max, native_max)
         gen_budget = resolve_generation_budget(
             context_tokens=ctx_tokens,
             input_tokens=rough_input,
@@ -1652,8 +1660,9 @@ class ConversationService:
             "fits": gen_budget.fits,
             "effort": effort_norm,
             "effort_resolved": resolved_effort.resolved,
-            "effort_wire": dict(resolved_effort.wire),
-            "effort_display": dict(resolved_effort.display),
+            "effort_wire": effort_wire,
+            "native_max_output": native_max,
+            "effort_display": {**dict(resolved_effort.display), "native_overrides": preferences.get("native_settings") or {}},
             "memory_policy": mem_policy.as_dict(),
         }
         if worker_mode:
@@ -2743,6 +2752,8 @@ class ConversationService:
             or locked.get("model")
             or "unknown"
         )
+        if locked.get("native_max_output") is not None:
+            pack_max = min(pack_max or locked["native_max_output"], locked["native_max_output"])
         # Include announced tool schemas in the first-call measurement when known.
         tools_for_measure = self._tools_payload_for_working(working, pack=pack_obj)
         provisional_max = int(locked.get("main_max_tokens") or 0) or None
@@ -3022,6 +3033,8 @@ class ConversationService:
         tools_for_measure = self._tools_payload_for_working(working, pack=pack_obj)
         if not include_tools:
             tools_for_measure = None
+        if locked.get("native_max_output") is not None:
+            pack_max = min(pack_max or locked["native_max_output"], locked["native_max_output"])
         prepared = prepare_request_body(
             dialect=dialect,
             provider=provider_name,

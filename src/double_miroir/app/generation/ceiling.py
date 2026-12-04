@@ -244,7 +244,7 @@ def resolve_generation_budget(
 
     # Hard room left in the window after input + margin + reasoning.
     room = window - input_n - margin_n - reasoning
-    if room < MIN_OUTPUT:
+    if room < MIN_OUTPUT or desired < MIN_OUTPUT:
         # Do NOT force 64 when the plan already overflows the window.
         return GenerationBudget(
             window=window,
@@ -257,7 +257,7 @@ def resolve_generation_budget(
             ceiling_raw=raw,
             context_tokens=window,
             fits=False,
-            adjustment_reason="input_exceeds_window",
+            adjustment_reason="output_below_harness_minimum" if desired < MIN_OUTPUT else "input_exceeds_window",
             requested_output=requested,
             provider_max_output=provider_cap,
             reasoning_tokens=reasoning,

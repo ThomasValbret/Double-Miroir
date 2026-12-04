@@ -1,0 +1,7 @@
+# Lot 20 — native model controls
+
+Per-thread JSON CAS, keyed by connection UUID (or bootstrap provider), canonical provider and model. Existing thread temperature/context/input settings are inherited; new model controls narrow inherited context/input and output bounds. Model patch resolves the actual owner transport, rejects unsupported fields and stale revisions; null removes the override. Main options are frozen in the run and reused for continuations. Auxiliary calls retain their original independent settings. Participant configuration accepts validated native settings; execution is still lot 21.
+
+Conservative matrix: known nonreasoning GPT-4o/3.5 Chat Completions sampling/penalties/seed, nonthinking Claude 3 sampling, selected Gemini sampling, selected OpenAI reasoning effort and explicit Claude/Gemini thinking budget. Generic OpenAI-compatible endpoints and unknown model versions are not assumed to accept additional sampling options. Model-specific context and output caps never widen declared capacity. Vendor defaults not known remain unknown. No real paid provider calls or dynamic capability probes in this lot; the declarations require further live verification. Existing prepared-body manifest measures native messages and options, not byte-for-byte HTTP envelope equality.
+
+Offline tests cover native body mapping, measurement, rejected knobs, PostgreSQL revision/owner isolation, model switching, in-flight freezes and reset. No schema migration: existing chat_thread_preferences JSON is extended with backwards-compatible defaults.

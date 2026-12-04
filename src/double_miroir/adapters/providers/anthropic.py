@@ -263,6 +263,10 @@ class AnthropicProvider:
             body["thinking"] = thinking
             # Thinking models require temperature unset or 1 — drop conflicting hints.
             body.pop("temperature", None)
+        from double_miroir.adapters.providers.native_controls import native_sampling_wire
+        body.update(native_sampling_wire(self._pack.tool_dialect, opts))
+        if "top_p" in opts:
+            body.pop("temperature", None)
         if prepared.tools_wire:
             body["tools"] = prepared.tools_wire
         return body

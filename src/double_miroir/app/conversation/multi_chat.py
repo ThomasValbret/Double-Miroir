@@ -9,6 +9,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from double_miroir.app.conversation.preferences import ThreadPreferences
+from double_miroir.adapters.providers.native_controls import NativeModelSettings, validate_native
 from double_miroir.domain.errors import DomainError, IsolationError, VersionConflictError
 
 
@@ -30,6 +31,7 @@ class Participant(BaseModel):
     effort: Literal["auto","rapide","approfondi"] = "auto"
     max_output_tokens: int | Literal["auto"] = Field(default="auto")
     settings: ThreadPreferences = Field(default_factory=ThreadPreferences)
+    native_settings: NativeModelSettings = Field(default_factory=NativeModelSettings)
 
     @model_validator(mode="after")
     def check_output(self):
@@ -88,6 +90,9 @@ class MultiChatConfiguration:
             tr=self.service._admit_transport(actor=actor,provider=participant.provider,
                 model=participant.model,connection_id=participant.connection_id,effort=participant.effort)
             pack=tr["pack"]
+            if participant.settings.model_overrides:
+                raise DomainError("Use participant native_settings, not thread model overrides")
+            validate_native(pack,participant.native_settings.model_dump(),participant.effort)
             if participant.settings.temperature is not None and (not pack.capabilities.supports_temperature or (pack.provider=="anthropic" and participant.settings.temperature>1)):
                 raise DomainError("Temperature unsupported for "+participant.name)
         self.pg.execute("INSERT INTO multi_chat_configurations(conversation_id,revision,config) VALUES(%s,0,NULL) ON CONFLICT DO NOTHING",(str(thread),))

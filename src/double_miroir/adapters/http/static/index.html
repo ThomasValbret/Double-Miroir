@@ -187,7 +187,10 @@
               <label>Entrée maximale (tokens)<input id="thread-max-prompt" type="number" min="128" max="10000000" step="1" placeholder="Automatique" /></label>
               <label>Contexte maximal (tokens)<input id="thread-max-context" type="number" min="1024" max="10000000" step="1" placeholder="Limite du modèle" /></label>
               <p id="thread-model-defaults" class="hint"></p>
-              <p class="hint">Top-p, top-k et autres paramètres : non encore raccordés.</p>
+              <p class="hint">Paramètres propres à la connexion et au modèle. Vide = hériter. Les valeurs fournisseur inconnues restent inconnues.</p>
+              <div id="thread-native-controls"></div>
+              <button type="button" class="ghost" id="thread-native-reset">Réinitialiser les paramètres du modèle</button>
+              <button type="button" class="ghost" id="thread-legacy-reset" hidden>Effacer les anciens réglages hérités du fil</button>
             </aside>
             <aside id="chat-canvas-rail" class="canvas-rail" hidden>
               <div class="canvas-rail-head">

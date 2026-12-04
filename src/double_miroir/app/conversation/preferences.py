@@ -13,6 +13,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from double_miroir.domain.errors import DomainError, IsolationError, VersionConflictError
 from double_miroir.app.prompt.catalog import SYSTEM_MAIN_V1
+from double_miroir.adapters.providers.native_controls import NativeModelSettings, capability_matrix, explicit_wire, model_key, validate_native
 
 
 class ProfilePreferences(BaseModel):
@@ -28,6 +29,7 @@ class ThreadPreferences(BaseModel):
     temperature: float | None = Field(default=None, ge=0, le=2, allow_inf_nan=False)
     max_context_tokens: int | None = Field(default=None, ge=1024, le=10_000_000)
     max_prompt_tokens: int | None = Field(default=None, ge=128, le=10_000_000)
+    model_overrides: dict[str, NativeModelSettings] = Field(default_factory=dict)
 
 
 def limit_input(budget, settings):
@@ -35,6 +37,9 @@ def limit_input(budget, settings):
     if cap is not None and budget.input_tokens > cap:
         return replace(budget, fits=False, output_tokens=0,
                        adjustment_reason="user_prompt_token_limit")
+    native = settings.get("native_settings") or {}
+    if budget.fits and native.get("reasoning_budget", 0) >= budget.output_tokens:
+        return replace(budget, fits=False, output_tokens=0, adjustment_reason="native_reasoning_budget_exceeds_output")
     return budget
 
 
@@ -73,7 +78,7 @@ class ChatPreferences:
         return {"revision": int(revision), **model.model_validate(raw).model_dump(),
                 "durable": self.pg is not None}
 
-    def patch(self, actor, thread, revision, patch):
+    def patch(self, actor, thread, revision, patch, *, transport=None, model_patch=None):
         if type(revision) is not int or revision < 0 or not isinstance(patch, dict):
             raise DomainError("Invalid settings revision or patch")
         self._owner(actor, thread)
@@ -85,6 +90,23 @@ class ChatPreferences:
             if revision != current["revision"]:
                 raise VersionConflictError("Settings revision changed; reload")
             values = {k:v for k,v in current.items() if k in model.model_fields}
+            if "model_overrides" in patch:
+                raise DomainError("Use a resolved model patch")
+            if model_patch is not None:
+                if not thread or not transport or not isinstance(model_patch, dict):
+                    raise DomainError("Model patch requires a resolved transport")
+                pack = transport["pack"]
+                key_model = model_key(pack, transport.get("conn"))
+                overrides = dict(values.get("model_overrides") or {})
+                merged = {**(overrides.get(key_model) or {}), **model_patch}
+                clean = validate_native(pack, merged, transport["effort_norm"])
+                if clean:
+                    overrides[key_model] = clean
+                else:
+                    overrides.pop(key_model, None)
+                if len(overrides) > 128:
+                    raise DomainError("Too many model overrides")
+                values["model_overrides"] = overrides
             try:
                 updated = model.model_validate({**values, **patch}).model_dump()
                 if not thread and updated["usd_to_eur"] is not None:
@@ -101,17 +123,31 @@ class ChatPreferences:
                 self._rows[(table,key)] = (revision+1,updated)
         return self.get(actor,thread)
 
-    def freeze(self, actor, conv, pack, route):
+    def freeze(self, actor, conv, pack, route, *, conn=None, effort="auto"):
         # Restricted workers, non-owner shared chats and temporary turns cannot
         # inherit a private biography or owner-authored custom prompt.
         if conv.temporary or conv.profile_id != actor or route.startswith("mission"):
             return {}
         thread = self.get(actor,conv.id)
         profile = self.get(actor)
-        if thread["temperature"] is not None and (not pack.capabilities.supports_temperature or (pack.provider=="anthropic" and thread["temperature"]>1)):
+        native = validate_native(pack, thread["model_overrides"].get(model_key(pack, conn), {}), effort)
+        result = {k:thread[k] for k in ThreadPreferences.model_fields if k != "model_overrides"}
+        for k in ("temperature", "max_context_tokens", "max_prompt_tokens"):
+            if k in native:
+                old = result.get(k)
+                result[k] = min(old, native[k]) if old is not None and k != "temperature" else native[k]
+        if result["temperature"] is not None and (not pack.capabilities.supports_temperature or (pack.provider=="anthropic" and result["temperature"]>1)):
             raise DomainError("Temperature unsupported by selected model; reset the override")
+        from double_miroir.app.effort.resolve import resolve_effort
+        from double_miroir.adapters.providers.wire_options import filter_request_options
+        inherited_wire = filter_request_options(pack, resolve_effort(effort, provider=pack.provider, model=pack.model).wire,
+                                                refuse_unsupported=False)
+        if result["temperature"] is not None and (inherited_wire.get("thinking") or inherited_wire.get("reasoning_effort")):
+            raise DomainError("Temperature incompatible with selected reasoning mode")
+        if pack.provider == "anthropic" and result["temperature"] is not None and "top_p" in native:
+            raise DomainError("Anthropic: reset inherited temperature before setting top_p")
         return {"thread_revision":thread["revision"],"profile_revision":profile["revision"],
-                **{k:thread[k] for k in ThreadPreferences.model_fields},
+                **result, "native_settings":native, "native_wire":explicit_wire(pack, native),
                 "biography":profile["biography"]}
 
     def defaults(self, pack):
@@ -120,7 +156,14 @@ class ChatPreferences:
                 "supports_temperature":pack.capabilities.supports_temperature,
                 "context_tokens":pack.capabilities.context_tokens,
                 "max_output_tokens":pack.capabilities.max_output_tokens,
-                "max_prompt_tokens":None}
+                "max_prompt_tokens":None,
+                "native_controls":capability_matrix(pack)}
+
+    def model_view(self, row, transport):
+        pack = transport["pack"]
+        key = model_key(pack, transport.get("conn"))
+        return {**row, "defaults":self.defaults(pack), "model_identity":key,
+                "model_settings":{k:v for k,v in row["model_overrides"].get(key, {}).items() if v is not None}}
 
     def usage(self, actor, thread):
         conv = (self.service.chat_store.get_conversation(thread) if self.pg else
