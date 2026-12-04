@@ -169,7 +169,10 @@ class ToolInvoker:
             invocation.output = raw
             invocation.receipt_id = completed.id
         except Exception as exc:
-            self.ledger.complete(key, response={"error": str(exc)}, failed=True)
+            # For a side effect, an exception can occur after dispatch. Keep
+            # the reservation pending until an operator/provider reconciles it.
+            if definition.effect_class is EffectClass.READ:
+                self.ledger.complete(key, response={"error": str(exc)}, failed=True)
             invocation.output = {"ok": False, "untrusted": True, "error": str(exc)}
             raise
         finally:

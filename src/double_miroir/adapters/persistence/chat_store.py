@@ -602,6 +602,9 @@ class PostgresChatStore:
             updated_at=r[16],
         )
 
+    def request_run_cancel(self,run_id: UUID) -> None:
+        self.pg.execute("UPDATE runs SET cancel_requested=true,updated_at=now() WHERE id=%s",(str(run_id),))
+
     def save_run_checkpoint(self, checkpoint) -> None:
         self.pg.execute(
             "INSERT INTO run_checkpoints(id,run_id,snapshot) VALUES(%s,%s,%s::jsonb) ON CONFLICT(id) DO NOTHING",

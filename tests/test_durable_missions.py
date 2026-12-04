@@ -84,3 +84,56 @@ def test_postgres_restart_admitted_run_and_receipt():
     prior=b.tools.ledger.begin(idempotency_key=key,tool_name="witness",effect_class=EffectClass.WRITE_EXTERNAL,payload=payload)
     assert prior.status=="duplicate" and b.tools.ledger.get(key).status=="pending"
     assert b.tools.ledger.get(key).payload=={}
+
+
+def test_recovery_never_promotes_partial_stream_to_complete():
+    from double_miroir.app.conversation.service import ConversationService
+    from double_miroir.app.conversation.inference import ChatInferenceConfig
+    svc=ConversationService(inference=ChatInferenceConfig(enable_intake_aux=False,
+        enable_async_memory=False,enable_async_postprocess=False))
+    owner,_=svc.bootstrap_profile(email=f"interrupt-{uuid4()}@localhost",display_name="Interrupted")
+    conv=svc.create_conversation(profile_id=owner.id)
+    run,_=svc.send_message(conversation_id=conv.id,actor=owner.id,content="Bonjour",
+        provider="mock-alpha",start_executor=False)
+    for state in (RunState.CONTEXTUALIZE,RunState.PLAN,RunState.SYNTHESIZE):
+        svc.orchestrator.advance(run.id,state)
+    work=svc.orchestrator.working_memory(run.id)
+    work["recovery_boundary"]="provider_inflight"
+    svc.orchestrator.save_checkpoint(run.id)
+    svc.orchestrator.journal.append(run.id,"message.token",state=RunState.SYNTHESIZE,
+                                   payload={"text":"partial witness"})
+    svc.orchestrator.journal.append(run.id,"message.token_done",state=RunState.SYNTHESIZE,
+                                   payload={"finish_reason":"tool_calls"})
+    svc.orchestrator._recovered.add(run.id)
+    list(svc.stream_run(run.id))
+    assert svc.get_run(run.id).state==RunState.FAILED
+    messages=svc.list_messages(conv.id,actor=owner.id)
+    assert any("partial witness" in m.content for m in messages if m.role.value=="assistant")
+    assert not svc.call_port.records()
+
+
+def test_terminal_checkpoint_is_not_reopenable():
+    orch=RunOrchestrator()
+    run=orch.create_run(conversation_id=uuid4(),profile_id=uuid4(),goal="mission")
+    orch.advance(run.id,RunState.CANCELLED)
+    with pytest.raises(DomainError):
+        orch.resume(run.id)
+
+
+def test_postgres_cancel_does_not_overwrite_newer_progress():
+    from helpers_ci import require_database_url
+    from double_miroir.app.compose import compose_service
+    dsn=require_database_url()
+    a=compose_service(database_url=dsn)
+    owner,_=a.bootstrap_profile(email=f"cancel-{uuid4()}@localhost",display_name="Cancel")
+    conv=a.create_conversation(profile_id=owner.id)
+    run,_=a.send_message(conversation_id=conv.id,actor=owner.id,content="Bonjour",
+                        provider="mock-alpha",start_executor=False)
+    b=compose_service(database_url=dsn)
+    b.orchestrator.get(run.id)
+    a.orchestrator.advance(run.id,RunState.CONTEXTUALIZE)
+    b.orchestrator.request_cancel(run.id)
+    actual=a.chat_store.get_run(run.id)
+    assert actual.state==RunState.CONTEXTUALIZE and actual.cancel_requested
+    list(a.stream_run(run.id))
+    assert a.get_run(run.id).state==RunState.CANCELLED

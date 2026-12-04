@@ -113,18 +113,20 @@ class TurnService:
             route="turn",
         )
         working = self.svc.orchestrator.working_memory(run.id)
-        working["modality_plan"] = plan.to_dict()
-        # ConversationService already froze the admitted selection, including [].
-        working["api_turn"] = True
-        # Apply native vision parts onto frozen provider messages once assembled.
-        working["vision_parts"] = [
-            p.to_dict() | {"data_b64": p.data_b64, "mime_type": p.mime_type}
-            for p in plan.parts
-            if p.type == "image" and plan.vision_mode == "native"
-        ]
-        working["vision_mode"] = plan.vision_mode
-        working["audio_mode"] = plan.audio_mode
-        self.svc.orchestrator.save_checkpoint(run.id)
+        # An idempotent retry must not rewrite a live or completed run.
+        if run.state not in TERMINAL_STATES and run.state.value=="INTAKE" and not working.get("api_turn"):
+            working["modality_plan"] = plan.to_dict()
+            # ConversationService already froze the admitted selection, including [].
+            working["api_turn"] = True
+            # Apply native vision parts onto frozen provider messages once assembled.
+            working["vision_parts"] = [
+                p.to_dict() | {"data_b64": p.data_b64, "mime_type": p.mime_type}
+                for p in plan.parts
+                if p.type == "image" and plan.vision_mode == "native"
+            ]
+            working["vision_mode"] = plan.vision_mode
+            working["audio_mode"] = plan.audio_mode
+            self.svc.orchestrator.save_checkpoint(run.id)
         self.svc.ensure_executor(run.id)
         return {
             "turn_id": str(run.id),

@@ -8,7 +8,7 @@ from time import monotonic
 from typing import Any
 from uuid import UUID, uuid4
 
-from double_miroir.app.run.checkpoint import Checkpoint, apply_checkpoint, checkpoint_from_run
+from double_miroir.app.run.checkpoint import Checkpoint, checkpoint_from_run
 from double_miroir.app.run.journal import EventJournal
 from double_miroir.app.telemetry.costs import CostTracker
 from double_miroir.domain.entities import Budget, Run
@@ -124,8 +124,15 @@ class RunOrchestrator:
         run = run.model_copy(
             update={"cancel_requested": True, "updated_at": datetime.now(timezone.utc)}
         )
-        self._runs[run_id] = run
-        self._persist_run(run)
+        if self.chat_store is not None and hasattr(self.chat_store,"request_run_cancel"):
+            # A subscriber with a stale cached state must not overwrite progress.
+            self.chat_store.request_run_cancel(run_id)
+            fresh=self.chat_store.get_run(run_id)
+            if fresh is not None:
+                run=fresh
+        else:
+            self._persist_run(run)
+        self._runs[run_id]=run
         self.journal.append(run_id, "run.cancel_requested", state=run.state)
         return run
 
@@ -301,7 +308,7 @@ class RunOrchestrator:
         if self.chat_store is not None and hasattr(self.chat_store,"save_run_checkpoint"):
             # Temporary turns intentionally do not acquire a resumable private transcript.
             temporary=bool((cp.working_memory.get("memory_policy") or {}).get("temporary"))
-            durable=cp.model_copy(update={"working_memory":{}}) if temporary else cp
+            durable=cp.model_copy(update={"working_memory":{},"goal":""}) if temporary or not cp.working_memory else cp
             self.chat_store.save_run_checkpoint(durable)
         self.journal.append(
             run.id,
