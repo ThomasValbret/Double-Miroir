@@ -154,6 +154,11 @@ def _web_negated(message: str) -> bool:
 
 def _sanitize_intent_from_message(message: str, intent: IntentRoute) -> IntentRoute:
     """Host-side bound: explicit negative instructions override model JSON."""
+    from double_miroir.app.memory.retrieval import history_requested
+    if history_requested(message):
+        intent = replace(intent, memoire=True, conversationnelle=False)
+        if not any(k in message.lower() for k in ("web", "internet", "actualité", "news", "recherche approfondie")):
+            intent = replace(intent, recherche_web=False, freshness_needed=False)
     if _web_negated(message):
         intent = replace(intent, recherche_web=False, freshness_needed=False,
                          urgence_outils="haute" if (intent.code or intent.memoire or intent.fichiers) else "aucune",
@@ -180,6 +185,7 @@ def _sanitize_intent_from_message(message: str, intent: IntentRoute) -> IntentRo
 
 
 def _heuristic_intent(message: str) -> IntentRoute:
+    from double_miroir.app.memory.retrieval import history_requested
     lower = message.lower()
     web = any(
         k in lower
@@ -232,7 +238,11 @@ def _heuristic_intent(message: str) -> IntentRoute:
     code = bool(code and (explicit_exec or compute or workspace_action))
     if explain_only and not explicit_exec:
         code = False
-    mem = any(k in lower for k in ("souviens", "mémoire", "memory", "rappelle"))
+    mem = any(k in lower for k in ("souviens", "mémoire", "memory", "rappelle")) or history_requested(message)
+    # A request to find our previous discussion is local, not a Web search.
+    if history_requested(message) and not any(k in lower for k in (
+            "web", "internet", "actualité", "news", "recherche approfondie")):
+        web = False
     files = any(k in lower for k in ("fichier", "file", "pdf", "document", "pièce jointe", "pièces jointes", "corpus"))
     tools = web or code or mem or files
     goal = "answer"

@@ -150,8 +150,7 @@ def filter_memories_for_policy(
             if not policy.include_project:
                 continue
             if (
-                policy.project_id is not None
-                and item.project_id is not None
+                item.project_id is not None
                 and item.project_id != policy.project_id
             ):
                 continue

@@ -97,3 +97,27 @@ def test_research_and_evidence_survive_new_postgres_composition():
     assert again.tools.evidence.get_span(span.id).text == "Durable proof"
     assert again.tools.evidence.get_source(source.id).profile_id == owner
     assert again.tools.evidence.list_entries(run_id=entry.run_id)[0].id == entry.id
+
+
+
+def test_local_neural_index_survives_restart_and_forget(monkeypatch):
+    from double_miroir.app.embeddings import service as module
+    from double_miroir.app.embeddings.service import EmbeddingResult
+    from double_miroir.domain.entities import MemoryKind, PreferenceOrigin
+    def fake(text):
+        vec = [1.0,0.0] if "automobile" in text or "véhicule" in text else [0.0,1.0]
+        return EmbeddingResult(id=str(uuid4()), provider="local-semantic",
+                               model="pg-fixture-v1", embedding=vec, dims=2)
+    monkeypatch.setenv("DM_MEMORY_MODEL_PATH", "/test-double")
+    monkeypatch.setattr(module, "_local_semantic", fake)
+    dsn = require_database_url()
+    svc = compose_service(database_url=dsn, gateway=ProviderGateway(register_http=False))
+    profile, _ = svc.bootstrap_profile(email=f"memory-pg-{uuid4()}@ex.com", display_name="Memory")
+    item = svc.memory.write(actor=profile.id, profile_id=profile.id,
+        kind=MemoryKind.SEMANTIC, content="automobile électrique",
+        subject_key="transport", preference_origin=PreferenceOrigin.EXPLICIT).item
+    again = compose_service(database_url=dsn, gateway=ProviderGateway(register_http=False))
+    assert again.memory.search(actor=profile.id, profile_id=profile.id, query="véhicule")[0].id == item.id
+    again.memory.forget(item.id, actor=profile.id)
+    assert svc.memory.search(actor=profile.id, profile_id=profile.id, query="véhicule") == []
+    assert not svc.memory.historical_recall_allowed(profile.id)

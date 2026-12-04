@@ -565,13 +565,15 @@ def commit_extracted(
     run_id: UUID | None = None,
     user_message: str = "",
     user_message_id: UUID | None = None,
+    conversation_id: UUID | None = None,
+    source_message_created_at: str | None = None,
     policy: ResolvedMemoryPolicy | None = None,
 ) -> list[MemoryWriteResult]:
     results: list[MemoryWriteResult] = []
     proposals: list[MemoryProposal] = []
     user_text = user_message or ""
 
-    if policy is not None and not policy.allow_write:
+    if policy is not None and (not policy.allow_write or not policy.durable_persist):
         return results
 
     for item in items:
@@ -605,12 +607,19 @@ def commit_extracted(
             # Project mode without a project id → skip durable write.
             continue
 
+        if scope in {"thread", "temp"} and conversation_id is None:
+            continue
         confidence = 0.9 if item.confiance == "haute" else 0.6
+        typ = item.type.casefold().strip()
+        kind = (MemoryKind.EPISODIC if typ in {"decision", "décision", "event", "événement", "evenement"}
+                else MemoryKind.PROJECT if scope == "project"
+                else MemoryKind.SEMANTIC)
         write = memory.write(
             actor=actor,
             profile_id=profile_id,
             project_id=write_project,
-            kind=MemoryKind.SEMANTIC,
+            conversation_id=conversation_id,
+            kind=kind,
             content=f"[{item.type}] {item.contenu}",
             preference_origin=PreferenceOrigin.INFERRED,
             claim_type=item.claim or item.type or MemoryClaimType.ASSERTION,
@@ -623,6 +632,7 @@ def commit_extracted(
             source_span=proposal.quote[:240],
             provenance={
                 "source": "async_extract",
+                "source_message_created_at": source_message_created_at,
                 "run_id": str(run_id) if run_id else None,
                 "confiance": item.confiance,
                 "entity": item.entite,
@@ -636,14 +646,7 @@ def commit_extracted(
         if write.blocked:
             continue
         results.append(write)
-        # Model confidence alone never auto-resolves over an explicit prior —
-        # MemoryService.write already refuses inferred vs explicit overwrite.
-        # Only auto-resolve pending inferred↔inferred with haute confiance.
-        if (
-            write.pending_resolution
-            and item.confiance == "haute"
-            and write.contradicted is not None
-            and write.contradicted.preference_origin != PreferenceOrigin.EXPLICIT
-        ):
-            memory.resolve_contradiction(actor=actor, winner_id=write.item.id)
+        # Confidence is not evidence that a contradiction has been resolved.
+        # Explicit correction/negation follows the write state machine;
+        # unresolved conflicts remain pending and are excluded from chat recall.
     return results

@@ -9,7 +9,9 @@ from __future__ import annotations
 import hashlib
 import math
 import os
-import struct
+import re
+import threading
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Sequence
 from uuid import UUID, uuid4
@@ -36,25 +38,51 @@ def _l2_normalize(vec: list[float]) -> list[float]:
 
 
 def cosine(a: Sequence[float], b: Sequence[float]) -> float:
-    n = min(len(a), len(b))
-    if n == 0:
+    if not a or len(a) != len(b):
         return 0.0
-    return sum(a[i] * b[i] for i in range(n))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(x * x for x in b))
+    return sum(x * y for x, y in zip(a, b)) / (na * nb) if na and nb else 0.0
 
 
 def local_hash_embedding(text: str, *, dims: int = 64) -> list[float]:
-    """Deterministic local embedding (no network) — used as fallback / tests."""
-    seed = hashlib.sha256(text.encode("utf-8")).digest()
-    out: list[float] = []
-    block = seed
-    while len(out) < dims:
-        for i in range(0, len(block) - 3, 4):
-            (val,) = struct.unpack(">i", block[i : i + 4])
-            out.append((val % 10_000) / 10_000.0)
-            if len(out) >= dims:
-                break
-        block = hashlib.sha256(block).digest()
-    return _l2_normalize(out[:dims])
+    """Signed token feature hashing, not a semantic embedding model."""
+    from double_miroir.app.memory.retrieval import normalized
+    vec = [0.0] * dims
+    for term in set(re.findall(r"[^\W_]{3,}", normalized(text))):
+        digest = hashlib.sha256(term.encode()).digest()
+        idx = int.from_bytes(digest[:4], "big") % dims
+        vec[idx] += 1.0 if digest[4] & 1 else -1.0
+    return _l2_normalize(vec)
+
+
+_LOCAL_MODEL_LOCK = threading.RLock()
+_LOCAL_MODELS: dict[str, Any] = {}
+
+
+def memory_embedding_provider() -> str:
+    """Memory never selects an external provider implicitly."""
+    return "local-semantic" if os.environ.get("DM_MEMORY_MODEL_PATH", "").strip() else "local"
+
+
+def _local_semantic(text: str) -> EmbeddingResult:
+    path = Path(os.environ.get("DM_MEMORY_MODEL_PATH", "")).expanduser().resolve()
+    if not os.environ.get("DM_MEMORY_MODEL_PATH", "").strip() or not path.is_dir():
+        raise RuntimeError("local memory model directory not configured")
+    revision = os.environ.get("DM_MEMORY_MODEL_REVISION", "1")
+    model_id = hashlib.sha256(f"{path}:{revision}".encode()).hexdigest()[:24]
+    with _LOCAL_MODEL_LOCK:
+        if model_id not in _LOCAL_MODELS:
+            from sentence_transformers import SentenceTransformer
+            _LOCAL_MODELS[model_id] = SentenceTransformer(
+                str(path), device="cpu", local_files_only=True, trust_remote_code=False)
+        model = _LOCAL_MODELS[model_id]
+        values = model.encode(text, normalize_embeddings=True).tolist()
+    vec = _l2_normalize([float(x) for x in values])
+    if not vec or not all(math.isfinite(x) for x in vec):
+        raise RuntimeError("invalid local model vector")
+    return EmbeddingResult(id=str(uuid4()), provider="local-semantic", model=model_id,
+                           embedding=vec, dims=len(vec), stub=False)
 
 
 class EmbeddingService:
@@ -101,7 +129,12 @@ class EmbeddingService:
         import time
 
         name = (provider or self.default_provider or "local").strip()
-        cache_k = content_key(name, model or "", text, version="embed-v1")
+        model_key = model or ""
+        if name == "local-semantic":
+            model_key = (os.environ.get("DM_MEMORY_MODEL_PATH", "") + ":" +
+                         os.environ.get("DM_MEMORY_MODEL_REVISION", "1"))
+        # Scope query caches too; no cross-profile reuse of memory-derived data.
+        cache_k = content_key(name, model_key, str(profile_id or ""), text, version="embed-v2")
         cached = EMBED_CACHE.get(cache_k)
         if isinstance(cached, EmbeddingResult):
             return cached
@@ -111,12 +144,14 @@ class EmbeddingService:
         ok = True
         result: EmbeddingResult | None = None
         try:
-            if name in {"local", "mock", "hash"}:
+            if name == "local-semantic":
+                result = _local_semantic(text)
+            elif name in {"local", "mock", "hash"}:
                 emb = local_hash_embedding(text)
                 result = EmbeddingResult(
                     id=str(uuid4()),
                     provider="local",
-                    model=model or "hash-64",
+                    model=model or "token-hash-64-v2",
                     embedding=emb,
                     dims=len(emb),
                     stub=True,
@@ -187,12 +222,14 @@ class EmbeddingService:
         self.vectors.upsert(
             id=str(memory_id),
             embedding=result.embedding,
-            metadata={"text": text[:500], "provider": result.provider, **(metadata or {})},
+            metadata={"text": text[:500], "provider": result.provider, "model": result.model,
+                      "stub": result.stub, **(metadata or {})},
             tenant_id=tenant_id,
         )
         self._docs[str(memory_id)] = {
             "provider": result.provider,
             "model": result.model,
+            "stub": result.stub,
             "embedding": result.embedding,
             "tenant_id": tenant_id,
             "text": text,
@@ -224,11 +261,12 @@ class EmbeddingService:
         provider: str | None = None,
         limit: int = 8,
     ) -> list[dict[str, Any]]:
-        q = self.embed(query, provider=provider)
+        q = self.embed(query, provider=provider, profile_id=tenant_id)
         # Prefer real cosine over stub tenant filter when we have local docs.
         scored: list[tuple[float, dict[str, Any]]] = []
         for doc_id, doc in self._docs.items():
-            if doc["tenant_id"] != tenant_id:
+            if (doc["tenant_id"] != tenant_id or doc["provider"] != q.provider
+                    or doc["model"] != q.model or len(doc["embedding"]) != q.dims):
                 continue
             score = cosine(q.embedding, doc["embedding"])
             scored.append(
@@ -237,7 +275,8 @@ class EmbeddingService:
                     {
                         "id": doc_id,
                         "score": score,
-                        "metadata": {"text": doc["text"][:500], "provider": doc["provider"]},
+                        "metadata": {"text": doc["text"][:500], "provider": doc["provider"],
+                                     "model": doc["model"], "stub": doc.get("stub", True)},
                         "tenant_id": tenant_id,
                     },
                 )
@@ -246,7 +285,10 @@ class EmbeddingService:
             scored.sort(key=lambda x: x[0], reverse=True)
             return [row for _, row in scored[:limit]]
         # Fall back to vector store stub path.
-        return self.vectors.search(q.embedding, tenant_id=tenant_id, limit=limit)
+        return [row for row in self.vectors.search(q.embedding, tenant_id=tenant_id, limit=limit)
+                if (row.get("metadata") or {}).get("provider") == q.provider
+                and (row.get("metadata") or {}).get("model") == q.model
+                and len(row.get("embedding") or []) == q.dims]
 
     def _embed_gemini(self, text: str, *, model: str | None) -> EmbeddingResult:
         api_key = (
@@ -257,7 +299,7 @@ class EmbeddingService:
             return EmbeddingResult(
                 id=str(uuid4()),
                 provider="local",
-                model="hash-64",
+                model="token-hash-64-v2",
                 embedding=emb,
                 dims=len(emb),
                 stub=True,

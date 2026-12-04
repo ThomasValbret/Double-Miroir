@@ -17,6 +17,8 @@ Invariants:
 from __future__ import annotations
 
 import re
+import threading
+from functools import wraps
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Sequence
@@ -31,6 +33,8 @@ from double_miroir.domain.entities import (
     PreferenceOrigin,
 )
 from double_miroir.domain.errors import IsolationError, NotFoundError, PolicyDeniedError
+from double_miroir.app.memory.retrieval import expand_terms, concept_score
+from double_miroir.app.embeddings.service import memory_embedding_provider, cosine
 
 
 def _utcnow() -> datetime:
@@ -346,6 +350,14 @@ class MemoryOpResult:
     aliases: list[str] = field(default_factory=list)
 
 
+def _serialized(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapped
+
+
 class MemoryService:
     """Memory store with profile/project isolation.
 
@@ -360,6 +372,7 @@ class MemoryService:
         store: Any | None = None,
         relevance_min_overlap: float = 0.34,
     ) -> None:
+        self._lock = threading.RLock()
         self._items: dict[UUID, MemoryItem] = {}
         self._blocks: set[tuple[str, str, str]] = set()  # profile, project|-, subject
         self._alias_map: dict[str, set[str]] = {}  # identity → subject keys
@@ -371,6 +384,31 @@ class MemoryService:
         self.relevance_min_overlap = relevance_min_overlap
         # Hooks: ConversationService clears compaction checkpoints on forget.
         self._invalidation_hooks: list[Any] = []
+
+    def historical_recall_allowed(self, profile_id: UUID) -> bool:
+        """Conservative barrier until redaction of every archival source exists.
+
+        Archival recall must never silently recover a forgotten memory.
+        Ordinary memory retrieval continues to work after an exclusion.
+        """
+        with self._lock:
+            if any(key[0] == str(profile_id) for key in self._blocks):
+                return False
+            if self._store is not None:
+                if not hasattr(self._store, "has_memory_exclusions"):
+                    return False
+                try:
+                    if self._store.has_memory_exclusions(profile_id):
+                        return False
+                except Exception:
+                    return False
+            return not any(m.profile_id == profile_id and
+                           (m.purged or m.forgotten_at is not None)
+                           for m in self._items.values())
+
+    def bind_embeddings(self, embeddings: Any) -> None:
+        if self._embeddings is None:
+            self._embeddings = embeddings
 
     def add_invalidation_hook(self, hook: Any) -> None:
         """Register ``hook(profile_id)`` for forget / correct cache fan-out."""
@@ -386,6 +424,7 @@ class MemoryService:
 
     # --- write path ----------------------------------------------------------
 
+    @_serialized
     def write(
         self,
         *,
@@ -418,6 +457,10 @@ class MemoryService:
                 )
 
         scope_enum = self._coerce_scope(scope, project_id=project_id, conversation_id=conversation_id)
+        if scope_enum in {MemoryScope.THREAD, MemoryScope.TEMP} and conversation_id is None:
+            raise PolicyDeniedError("Thread/temporary memory requires conversation_id")
+        if scope_enum is MemoryScope.PROJECT and project_id is None:
+            raise PolicyDeniedError("Project memory requires project_id")
         claim_enum = self._coerce_claim(claim_type)
         if claim_enum is MemoryClaimType.CORRECTION:
             # Corrections are explicit by nature.
@@ -468,6 +511,7 @@ class MemoryService:
             profile_id=profile_id,
             project_id=project_id,
             subject_key=subject,
+            scope=scope_enum, conversation_id=conversation_id,
         )
 
         prov = dict(provenance or {})
@@ -512,8 +556,28 @@ class MemoryService:
             self._index_item(item)
             return MemoryWriteResult(item=item)
 
-        # Same content → idempotent return of active row (no silent mutate).
+        # An older async extraction must not undo a later user statement.
+        before = (active.provenance or {}).get("source_message_created_at")
+        incoming = prov.get("source_message_created_at")
+        if before and incoming and preference_origin == PreferenceOrigin.INFERRED:
+            try:
+                if datetime.fromisoformat(str(incoming)) < datetime.fromisoformat(str(before)):
+                    return MemoryWriteResult(item=active)
+            except (ValueError, TypeError):
+                pass
+
+        # Same content: keep the canonical identity, but record a newer
+        # confirmation so a late extraction cannot undo it.
         if active.content.strip() == content.strip() and active.kind == kind:
+            if incoming:
+                try:
+                    if not before or datetime.fromisoformat(str(incoming)) > datetime.fromisoformat(str(before)):
+                        active.provenance = {**(active.provenance or {}),
+                            "source_message_created_at": incoming,
+                            "last_confirmation_message_id": str(source_message_id) if source_message_id else None}
+                        self._put(active)
+                except (ValueError, TypeError):
+                    pass
             return MemoryWriteResult(item=active)
 
         # Explicit preference correction: one active value + supersede prior.
@@ -568,6 +632,8 @@ class MemoryService:
 
         active.status = MemoryStatus.CONTRADICTED
         self._put(active)
+        self._deindex_item(active.id, tenant_id=str(profile_id))
+        self._invalidate_caches(profile_id)
         item = MemoryItem(
             profile_id=profile_id,
             project_id=project_id,
@@ -639,6 +705,7 @@ class MemoryService:
         except ValueError:
             return MemoryClaimType.ASSERTION
 
+    @_serialized
     def correct(
         self,
         *,
@@ -660,10 +727,13 @@ class MemoryService:
         subject = subject_key.strip()
         if not subject:
             raise PolicyDeniedError("correct() requires a stable subject_key independent of value")
+        scope_enum = self._coerce_scope(scope, project_id=project_id, conversation_id=None)
+        if scope_enum in {MemoryScope.THREAD, MemoryScope.TEMP}:
+            raise PolicyDeniedError("Use scoped write with conversation_id for thread corrections")
         prior = self._active_for_subject(
             profile_id=profile_id,
             project_id=project_id,
-            subject_key=subject,
+            subject_key=subject, scope=scope_enum,
         )
         prov = dict(provenance or {})
         prov["correction"] = True
@@ -742,7 +812,7 @@ class MemoryService:
             conversation_id=conversation_id or (prior.conversation_id if prior else None),
             kind=kind,
             content=content,
-            explicit=True,
+            explicit=preference_origin == PreferenceOrigin.EXPLICIT,
             preference_origin=preference_origin,
             claim_type=claim_type if claim_type != MemoryClaimType.ASSERTION else MemoryClaimType.CORRECTION,
             scope=scope,
@@ -759,6 +829,7 @@ class MemoryService:
         )
         self._put(item)
         self._index_item(item)
+        self._invalidate_caches(profile_id)
         return MemoryWriteResult(
             item=item,
             contradicted=contradicted,
@@ -766,6 +837,7 @@ class MemoryService:
             corrected=prior is not None,
         )
 
+    @_serialized
     def resolve_contradiction(
         self,
         *,
@@ -774,12 +846,19 @@ class MemoryService:
         loser_ids: Sequence[UUID] | None = None,
     ) -> MemoryItem:
         winner = self._require(winner_id, actor=actor)
+        if winner.status not in {MemoryStatus.ACTIVE, MemoryStatus.PENDING_RESOLUTION} or winner.forgotten_at:
+            raise PolicyDeniedError("Inactive memory cannot be reactivated")
+        if self._is_blocked(winner.profile_id, winner.project_id, winner.subject_key):
+            raise PolicyDeniedError("Forgotten subject cannot be reactivated")
         losers = list(loser_ids) if loser_ids is not None else []
         if winner.contradiction_of and winner.contradiction_of not in losers:
             losers.append(winner.contradiction_of)
         for lid in losers:
             loser = self._require(lid, actor=actor)
-            if loser.subject_key != winner.subject_key:
+            if (loser.subject_key != winner.subject_key or loser.project_id != winner.project_id
+                    or loser.scope != winner.scope
+                    or (winner.scope in {MemoryScope.THREAD, MemoryScope.TEMP}
+                        and loser.conversation_id != winner.conversation_id)):
                 raise PolicyDeniedError("Contradiction resolution requires same subject_key")
             loser.status = MemoryStatus.SUPERSEDED
             self._put(loser)
@@ -787,10 +866,12 @@ class MemoryService:
         winner.status = MemoryStatus.ACTIVE
         self._put(winner)
         self._index_item(winner)
+        self._invalidate_caches(winner.profile_id)
         return winner
 
     # --- search / ACL --------------------------------------------------------
 
+    @_serialized
     def search(
         self,
         *,
@@ -808,6 +889,7 @@ class MemoryService:
         hybrid: bool = True,
         embedding_provider: str | None = None,
         statuses: Sequence[str] | None = None,
+        diagnostics: dict[str, Any] | None = None,
     ) -> list[MemoryItem]:
         """Hybrid retrieval (lexical + embeddings) with mandatory ACL filters.
 
@@ -819,6 +901,10 @@ class MemoryService:
             raise IsolationError("Memory search ACL: actor must equal profile_id")
 
         now = _utcnow()
+        if diagnostics is not None:
+            diagnostics.update(backend="local_concept" if hybrid else "lexical",
+                               neural_configured=memory_embedding_provider() == "local-semantic",
+                               neural_hits=0, candidates=0, results=0)
         q = query.strip().lower()
         kind_set = set(kinds) if kinds else None
         status_filter = {
@@ -833,7 +919,13 @@ class MemoryService:
         # Prefer filtered SQL when querying — avoid loading every row.
         # Chat path uses useful terms (not the whole natural phrase) under budget.
         sql_ids: list[UUID] | None = None
+        short_queries = derive_memory_queries(query) or [q]
         search_terms = useful_search_terms(query) if q else []
+        if hybrid:
+            # Preserve clause-specific concepts; retrieval is not restricted
+            # to the first eight words of a compound question.
+            search_terms = expand_terms(list(dict.fromkeys(
+                search_terms + [t for sq in short_queries for t in useful_search_terms(sq)])))
         sql_query = " ".join(search_terms) if search_terms else query
         if self._store is not None and q and hasattr(self._store, "lexical_search"):
             try:
@@ -849,6 +941,7 @@ class MemoryService:
                             include_profile_rows=include_profile,
                             include_project_rows=include_project,
                             terms=search_terms or None,
+                            conversation_id=conversation_id,
                         )
                     )
                 except TypeError:
@@ -865,11 +958,28 @@ class MemoryService:
                         )
                     )
                 self._sql_search_calls += 1
+                if hybrid:
+                    for sq in short_queries:
+                        terms = expand_terms(useful_search_terms(sq))
+                        if not terms:
+                            continue
+                        try:
+                            sql_ids.extend(self._store.lexical_search(
+                                profile_id=profile_id, query=" ".join(terms), terms=terms,
+                                project_id=project_id, statuses=status_values,
+                                limit=max(limit, 16), include_profile_rows=include_profile,
+                                include_project_rows=include_project,
+                                conversation_id=conversation_id))
+                        except TypeError:
+                            break
+                    sql_ids = list(dict.fromkeys(sql_ids))
                 for mid in sql_ids:
-                    if mid not in self._items:
-                        got = self._store.get_item(mid)
-                        if got is not None:
-                            self._items[got.id] = got
+                    # Re-read canonical row even if it is in process cache.
+                    got = self._store.get_item(mid)
+                    if got is not None:
+                        self._items[got.id] = got
+                    else:
+                        self._items.pop(mid, None)
             except TypeError:
                 # Older store signature — fall through to hydrate.
                 sql_ids = None
@@ -882,12 +992,65 @@ class MemoryService:
         source_items: list[MemoryItem]
         if sql_ids is not None:
             source_items = [self._items[i] for i in sql_ids if i in self._items]
+            source_items.extend(m for m in self._items.values() if m.scope is MemoryScope.TEMP
+                                and m.profile_id == profile_id and m.conversation_id == conversation_id)
         else:
             source_items = list(self._iter_items(profile_id))
 
+        semantic_scores: dict[UUID, float] = {}
+        # A true local neural model may retrieve items missed by SQL entirely.
+        # The hash fallback is never considered a semantic signal.
+        if hybrid and q and self._embeddings is not None and not include_history:
+            provider = memory_embedding_provider()
+            if provider == "local-semantic":
+                try:
+                    query_vec = self._embeddings.embed(query, provider=provider, profile_id=profile_id)
+                    if not query_vec.stub and query_vec.provider == provider:
+                        if self._store is not None and hasattr(self._store, "search_memory_embeddings"):
+                            if hasattr(self._store, "unindexed_memories"):
+                                # Bounded migration of preexisting rows, never a full re-encode.
+                                for row in self._store.unindexed_memories(
+                                        profile_id=profile_id, project_id=project_id,
+                                        conversation_id=conversation_id, include_profile=include_profile,
+                                        include_project=include_project, model=query_vec.model, limit=16):
+                                    self._index_item(row)
+                            vector_hits = self._store.search_memory_embeddings(
+                                profile_id=profile_id, project_id=project_id,
+                                conversation_id=conversation_id, include_profile=include_profile,
+                                include_project=include_project, query=query_vec, limit=max(32, limit*4))
+                        else:
+                            vector_hits = self._embeddings.search(
+                                query, tenant_id=str(profile_id), provider=provider, limit=max(32, limit*4))
+                        if diagnostics is not None:
+                            diagnostics.update(backend="local_neural_hybrid",
+                                               neural_model=query_vec.model, neural_dims=query_vec.dims)
+                        for hit in vector_hits:
+                            if not isinstance(hit, dict) or not hit.get("id"):
+                                continue
+                            mid = UUID(str(hit["id"]))
+                            score = float(hit.get("score") or 0)
+                            if score < 0.72:
+                                continue
+                            row = (self._store.get_item(mid) if self._store is not None
+                                   else self._items.get(mid))
+                            if row is not None:
+                                semantic_scores[mid] = score
+                                source_items = [x for x in source_items if x.id != mid]
+                                source_items.append(row)
+                except Exception:
+                    # Local model missing or incompatible: transparent lexical/concept path.
+                    semantic_scores.clear()
+                    if diagnostics is not None:
+                        diagnostics.update(backend="local_concept", neural_status="unavailable")
         candidates: list[MemoryItem] = []
+        seen_candidates: set[UUID] = set()
         for item in source_items:
+            if item.id in seen_candidates:
+                continue
+            seen_candidates.add(item.id)
             if item.purged:
+                continue
+            if item.forgotten_at is not None and not include_history and MemoryStatus.FORGOTTEN not in status_filter:
                 continue
             if item.profile_id != profile_id:
                 continue
@@ -905,10 +1068,10 @@ class MemoryService:
             # Scope gates: thread rows only in their conversation; temp always
             # checked via expires_at below.
             scope = getattr(item, "scope", MemoryScope.PROFILE) or MemoryScope.PROFILE
-            if scope is MemoryScope.THREAD:
+            if scope in {MemoryScope.THREAD, MemoryScope.TEMP}:
                 if conversation_id is None or item.conversation_id != conversation_id:
                     continue
-            if scope is MemoryScope.PROJECT and project_id is None:
+            if scope is MemoryScope.PROJECT and (project_id is None or item.project_id != project_id):
                 continue
 
             if item.status not in status_filter:
@@ -931,87 +1094,37 @@ class MemoryService:
                 continue
             candidates.append(item)
 
+        if diagnostics is not None:
+            diagnostics.update(candidates=len(candidates),
+                               neural_hits=sum(m.id in semantic_scores for m in candidates))
         if not q:
-            # Empty query: hydrate + list recent actives (bounded).
-            if sql_ids is None and self._store is not None:
-                self._hydrate(profile_id)
-                candidates = []
-                for item in self._iter_items(profile_id):
-                    if item.purged or item.profile_id != profile_id:
-                        continue
-                    if item.project_id is not None:
-                        if not include_project:
-                            continue
-                        if project_id is not None and item.project_id != project_id:
-                            continue
-                    elif not include_profile:
-                        continue
-                    if item.status not in status_filter:
-                        continue
-                    candidates.append(item)
+            # Same ACL/status/expiry filters as a nonempty query.
             candidates.sort(key=lambda m: (m.version, m.created_at), reverse=True)
-            return candidates[: max(0, limit)]
+            result = candidates[: max(0, limit)]
+            if diagnostics is not None:
+                diagnostics["results"] = len(result)
+            return result
 
-        # SQL / lexical first. Vectors only when they add unseen hits.
-        # Chat defaults to lexical; hybrid/pgvector is opt-in after a proven gap.
-        # Score against short derived queries so compound turns keep preference hits.
-        short_queries = derive_memory_queries(query) or [q]
-        lexical = [
-            m
-            for m in candidates
-            if any(self._is_relevant(sq, m) for sq in short_queries)
-        ]
-        # Bounded lexical rank, then recent corrections (higher version).
-        lexical.sort(
-            key=lambda m: (
-                max(self._lexical_score(sq, m) for sq in short_queries),
-                m.version,
-                m.created_at,
-            ),
-            reverse=True,
-        )
-        if not hybrid or self._embeddings is None or len(lexical) >= limit:
-            return lexical[: max(0, limit)]
-
-        # Vector hits from the write-time index only (no re-encode of candidates).
-        try:
-            vector_hits = self._embeddings.search(
-                query,
-                tenant_id=str(profile_id),
-                provider=embedding_provider,
-                limit=max(limit, 8),
-            )
-        except Exception:
-            vector_hits = []
-
-        by_id = {m.id: m for m in candidates}
         ranked: list[tuple[float, MemoryItem]] = []
-        seen: set[UUID] = set()
-        for m in lexical:
-            ranked.append((1.0, m))
-            seen.add(m.id)
-        gained = 0
-        for hit in vector_hits:
-            try:
-                mid = UUID(str(hit["id"]))
-            except ValueError:
+        for item in candidates:
+            exact = max((self._lexical_score(sq, item) for sq in short_queries), default=0.0)
+            relevant = any(self._is_relevant(sq, item) for sq in short_queries)
+            concept = (max((concept_score(sq, f"{item.content} {item.subject_key}")
+                            for sq in short_queries), default=0.0) if hybrid else 0.0)
+            neural = semantic_scores.get(item.id, 0.0)
+            if not relevant and concept < 0.67 and neural < 0.72:
                 continue
-            if mid in seen or mid not in by_id:
-                continue
-            mem = by_id[mid]
-            # Hash/vector fallback alone is not enough without lexical relevance.
-            score = float(hit.get("score") or 0.0)
-            if not self._is_relevant(q, mem) and score < 0.85:
-                continue
-            if not self._is_relevant(q, mem):
-                continue
-            ranked.append((score, mem))
-            seen.add(mid)
-            gained += 1
-        if gained == 0:
-            return lexical[: max(0, limit)]
-        ranked.sort(key=lambda x: x[0], reverse=True)
-        return [m for _, m in ranked[: max(0, limit)]]
+            # Comparable, bounded scores. An exact match wins ties over a
+            # dictionary expansion; semantic-only candidates remain eligible.
+            score = max(exact if relevant else 0.0, concept * 0.82, neural * 0.95)
+            ranked.append((score, item))
+        ranked.sort(key=lambda x: (x[0], x[1].preference_origin == PreferenceOrigin.EXPLICIT,
+                                   x[1].version, x[1].created_at), reverse=True)
+        result = [item for _, item in ranked[:max(0, limit)]]
+        if diagnostics is not None:
+            diagnostics["results"] = len(result)
+            diagnostics["neural_admitted"] = sum(m.id in semantic_scores for m in result)
+        return result
 
     def get(self, memory_id: UUID, *, actor: UUID) -> MemoryItem:
         return self._require(memory_id, actor=actor)
@@ -1038,6 +1151,7 @@ class MemoryService:
 
     # --- lifecycle -----------------------------------------------------------
 
+    @_serialized
     def expire_due(self, *, now: datetime | None = None) -> list[MemoryItem]:
         stamp = now or _utcnow()
         expired: list[MemoryItem] = []
@@ -1052,6 +1166,7 @@ class MemoryService:
                     expired.append(item)
         return expired
 
+    @_serialized
     def forget(self, memory_id: UUID, *, actor: UUID) -> MemoryItem:
         item = self._require(memory_id, actor=actor)
         item.status = MemoryStatus.FORGOTTEN
@@ -1069,6 +1184,7 @@ class MemoryService:
         self._invalidate_caches(item.profile_id)
         return item
 
+    @_serialized
     def forget_subject(
         self,
         *,
@@ -1190,6 +1306,7 @@ class MemoryService:
             except Exception:
                 pass
 
+    @_serialized
     def purge(self, memory_id: UUID, *, actor: UUID) -> None:
         """Hard suppression for isolation / deletion demos."""
         item = self._require(memory_id, actor=actor)
@@ -1200,6 +1317,7 @@ class MemoryService:
         self._put(item)
         self._deindex_item(item.id, tenant_id=str(item.profile_id))
         self._block(item.profile_id, item.project_id, item.subject_key, reason="purge")
+        self._invalidate_caches(item.profile_id)
 
     def export(
         self,
@@ -1257,24 +1375,35 @@ class MemoryService:
     def _index_item(self, item: MemoryItem) -> None:
         if self._embeddings is None:
             return
-        if item.status not in {MemoryStatus.ACTIVE, MemoryStatus.PENDING_RESOLUTION}:
+        if item.status is not MemoryStatus.ACTIVE or item.scope is MemoryScope.TEMP:
             return
         try:
-            self._embeddings.upsert_memory_vector(
+            result = self._embeddings.upsert_memory_vector(
                 memory_id=item.id,
                 text=item.content,
                 tenant_id=str(item.profile_id),
+                provider=memory_embedding_provider(),
                 metadata={
                     "subject_key": item.subject_key,
                     "status": item.status.value,
                     "kind": item.kind.value,
                 },
             )
+            if (self._store is not None and hasattr(self._store, "upsert_memory_embedding")
+                    and result.provider == "local-semantic" and not result.stub):
+                self._store.upsert_memory_embedding(item, result)
             self._index_ops += 1
         except Exception:
             pass
 
     def _deindex_item(self, memory_id: UUID, *, tenant_id: str) -> None:
+        if self._store is not None and hasattr(self._store, "delete_memory_embedding"):
+            try:
+                self._store.delete_memory_embedding(memory_id, profile_id=UUID(tenant_id))
+            except Exception:
+                # The canonical row is already inactive; scoped SQL joins fail
+                # closed even if cleanup failed. Surface cleanup on next audit.
+                pass
         if self._embeddings is None:
             return
         try:
@@ -1286,7 +1415,7 @@ class MemoryService:
 
     def _require(self, memory_id: UUID, *, actor: UUID) -> MemoryItem:
         item = self._items.get(memory_id)
-        if item is None and self._store is not None:
+        if self._store is not None and (item is None or item.scope is not MemoryScope.TEMP):
             item = self._store.get_item(memory_id)
             if item is not None:
                 self._items[item.id] = item
@@ -1304,6 +1433,8 @@ class MemoryService:
         profile_id: UUID,
         project_id: UUID | None,
         subject_key: str,
+        scope: MemoryScope = MemoryScope.PROFILE,
+        conversation_id: UUID | None = None,
     ) -> MemoryItem | None:
         self._hydrate(profile_id)
         candidates: list[MemoryItem] = []
@@ -1314,7 +1445,9 @@ class MemoryService:
                 continue
             if item.project_id != project_id:
                 continue
-            if item.subject_key != subject_key:
+            if item.subject_key != subject_key or item.scope != scope:
+                continue
+            if scope in {MemoryScope.THREAD, MemoryScope.TEMP} and item.conversation_id != conversation_id:
                 continue
             if item.status == MemoryStatus.ACTIVE:
                 candidates.append(item)
@@ -1325,12 +1458,16 @@ class MemoryService:
 
     def _put(self, item: MemoryItem) -> None:
         self._items[item.id] = item
-        if self._store is not None:
+        if self._store is not None and item.scope is not MemoryScope.TEMP:
             self._store.upsert_item(item)
 
     def _hydrate(self, profile_id: UUID) -> None:
         if self._store is None:
             return
+        # Drop stale rows in this process; keep only genuinely volatile temp rows.
+        for key in [k for k, item in self._items.items()
+                    if item.profile_id == profile_id and item.scope is not MemoryScope.TEMP]:
+            self._items.pop(key, None)
         for item in self._store.list_for_profile(profile_id=profile_id):
             self._items[item.id] = item
 
