@@ -16,7 +16,7 @@ from uuid import UUID, uuid4
 
 from double_miroir.adapters.persistence.chat_store import InMemoryCommandStore
 from double_miroir.adapters.persistence.workspace import WorkspaceStore
-from double_miroir.adapters.providers.base import ToolCallDelta
+from double_miroir.adapters.providers.base import CompletionRequest, ToolCallDelta
 from double_miroir.adapters.providers.gateway import ProviderGateway
 from double_miroir.adapters.providers.request_body import prepare_request_body
 from double_miroir.adapters.providers.tool_dialect import (
@@ -58,6 +58,11 @@ from double_miroir.app.effort import resolve_effort
 from double_miroir.app.conversation.debate import DebateTurn, moderate_debate
 from double_miroir.app.conversation.inference import ChatInferenceConfig, config_from_env
 from double_miroir.app.conversation.intake import IntentRoute, run_intake
+from double_miroir.app.conversation.cognition import (
+    choose_method, method_card, observe as cognitive_observe,
+    PLAN_PROMPT, CRITIC_PROMPT, parse_advice, advice_message,
+    insert_before_current, feedback_messages,
+)
 from double_miroir.app.conversation.memory_async import (
     commit_extracted,
     extract_memories,
@@ -1549,6 +1554,7 @@ class ConversationService:
         working["locked_inference"] = {
             "enable_rewrite": self.inference.enable_rewrite,
             "enable_intake_aux": self.inference.enable_intake_aux,
+            "enable_cognitive_aux": self.inference.enable_cognitive_aux,
             "enable_compaction": self.inference.enable_compaction,
             "enable_async_memory": self.inference.enable_async_memory
             and mem_policy.allow_write,
@@ -1911,6 +1917,11 @@ class ConversationService:
             "announced_tools": intent.announced_tool_names(),
         }
         working["rewritten_query"] = rewritten
+        working["cognitive"] = choose_method(
+            message, intent, str(locked.get("effort") or working.get("effort") or "auto"),
+            enabled=bool(locked.get("enable_cognitive_aux", self.inference.enable_cognitive_aux)))
+        self.orchestrator.journal.append(run_id, "cognition.selected", state=RunState.INTAKE,
+            payload={k: working["cognitive"][k] for k in ("method", "aux_requested", "reason")})
         working["aux_provider"] = aux_name
         # Aux call count comes from the central CallPort for this run.
         run_recs = [r for r in self.call_port.records() if r.run_id == str(run_id)]
@@ -2161,6 +2172,13 @@ class ConversationService:
             budget_note=str(locked_inf.get("ceiling_source") or ""),
         )
         working["system_prompt_meta"] = system_prompt_meta()
+        cognitive = working.get("cognitive") or choose_method(
+            str(working.get("raw_user_message") or run.goal), intent,
+            str(locked_inf.get("effort") or "auto"), enabled=False)
+        working["cognitive"] = cognitive
+        card = method_card(cognitive)
+        if card:
+            system += "\n\n" + card
         if summary:
             system = system + "\n\n[COMPACTION]\n" + summary
         working["system_skeleton"] = system
@@ -2489,6 +2507,8 @@ class ConversationService:
             prepared_body=prepared.as_public_dict(),
         )
         manifest["call_index"] = 0
+        manifest["cognition"] = {"method": cognitive["method"], "aux_requested": cognitive["aux_requested"],
+                                  "aux_status": cognitive["aux_status"]}
         manifest["body_chars"] = body_chars
         manifest["body_tokens_est"] = input_est
         working["context_manifest"] = manifest
@@ -2678,8 +2698,12 @@ class ConversationService:
         working["provider_prepared"] = prepared.as_public_dict()
         working["provider_request_hash"] = prepared.body_hash
         prev = dict(working.get("context_manifest") or {})
+        cognitive = working.get("cognitive") or {}
         manifest = {
             **prev,
+            "cognition": {k: cognitive[k] for k in
+                          ("method", "current_method", "aux_requested", "aux_status", "aux_attempts")
+                          if k in cognitive},
             "generation": gen_budget.as_dict(),
             "provider_request_hash": working["provider_request_hash"],
             "call_index": call_index,
@@ -3037,6 +3061,155 @@ class ConversationService:
             messages.append(sourced_preload_message(obs))
         working["provider_messages"] = messages
         working["tool_preloads_sourced"] = bool(observations)
+        cognitive = working.get("cognitive")
+        if cognitive is not None and observations:
+            feedback = cognitive_observe(cognitive, observations, stage="preload")
+            if feedback:
+                working["provider_messages"] = feedback_messages(messages, feedback)
+            self.orchestrator.journal.append(run_id, "cognition.observed", state=RunState.VERIFY,
+                payload=cognitive["observations"][-1])
+
+    def _cognitive_pass(self, run_id: UUID, provider: Any, messages: list[dict[str, Any]],
+                        phase: str, prior: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """One bounded advisory call on the locked provider, with no executable tools."""
+        run = self.orchestrator.get(run_id)
+        working = self.orchestrator.working_memory(run_id)
+        state = working["cognitive"]
+        if run.cancel_requested or state["aux_attempts"] >= state["aux_limit"]:
+            return None
+        # The advisory view must be limited to the already admitted text. Never
+        # serialize native image/audio bodies or fetch new sources here.
+        if any(not isinstance(m.get("content"), str) for m in messages):
+            state["aux_status"] = "skipped_multimodal"
+            return None
+        blob = json.dumps([{"role": m.get("role"), "layer": m.get("layer"),
+                            "content": m.get("content")} for m in messages],
+                          ensure_ascii=False)
+        if len(blob) > 24000:
+            state["aux_status"] = "skipped_context_size"
+            return None
+        prompt = PLAN_PROMPT if phase == "plan" else CRITIC_PROMPT
+        data = {"request": str(working.get("raw_user_message") or run.goal),
+                "method": state["method"], "admitted_context": blob}
+        if prior is not None:
+            data["proposal"] = prior
+        aux_messages = [{"role": "system", "content": prompt},
+                        {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
+        locked = working.get("locked_inference") or {}
+        pack = provider.pack
+        max_tokens = min(512, int(getattr(pack.capabilities, "max_output_tokens", None) or 512))
+        try:
+            prepared = prepare_request_body(
+                dialect=pack.tool_dialect, provider=pack.provider, model=pack.model,
+                messages=aux_messages, tools=None, max_tokens=max_tokens, temperature=0.0,
+                options={}, stream=False)
+        except Exception:
+            state["aux_status"] = "skipped_prepare_failed"
+            return None
+        window = int(locked.get("window") or pack.capabilities.context_tokens)
+        if prepared.tokens_est + max_tokens + 256 > window:
+            state["aux_status"] = "skipped_context_budget"
+            return None
+        elapsed = (datetime.now(timezone.utc) - run.budget.started_at).total_seconds() if run.budget.started_at else 0
+        rate = float(getattr(pack, "cost_per_1k_tokens_usd", 0.0) or 0.0)
+        # Keep a conservative estimate for the final synthesis. Actual prices
+        # remain adapter estimates; account measured usage immediately.
+        reserve = (int(locked.get("input_tokens") or 0) +
+                   int(locked.get("main_max_tokens") or 0)) * rate / 1000
+        extra = (prepared.tokens_est + max_tokens) * rate / 1000
+        if (run.budget.remaining_steps() < 4 or
+                run.budget.would_exceed(extra_cost=extra + reserve) or
+                elapsed + 5 >= run.budget.max_duration_seconds):
+            state["aux_status"] = "skipped_run_budget"
+            return None
+        state["aux_attempts"] += 1
+        state["aux_status"] = phase + "_attempted"
+        self.orchestrator.journal.append(run_id, "cognition.pass_started", state=run.state,
+            payload={"phase": phase, "attempt": state["aux_attempts"], "input_tokens_est": prepared.tokens_est})
+        try:
+            result, record = self.call_port.complete(
+                provider, CompletionRequest(messages=aux_messages, temperature=0.0,
+                    max_tokens=max_tokens,
+                    response_format={"type": "json_object"} if pack.capabilities.structured_json else None),
+                phase="cognition." + phase, kind="aux", run_id=run_id,
+                prompt_meta={"prompt_id": "cognition." + phase, "prompt_version": "1",
+                             "prompt_fingerprint": hashlib.sha256(prompt.encode()).hexdigest()})
+            self._record_usage(run_id, raw=result.usage, kind="cognition." + phase,
+                transmitted_chars=prepared.body_chars, latency_ms=record.latency_ms)
+            if (self.orchestrator.get(run_id).cancel_requested or result.tool_calls or
+                    result.finish_reason not in {"stop", "STOP"}):
+                parsed = None
+            else:
+                parsed = parse_advice(result.text, phase)
+            state["aux_status"] = phase + ("_accepted" if parsed is not None else "_invalid")
+            self.orchestrator.journal.append(run_id, "cognition.pass_finished", state=run.state,
+                payload={"phase": phase, "accepted": parsed is not None,
+                         "status": state["aux_status"]})
+            return parsed
+        except Exception as exc:
+            state["aux_status"] = phase + "_unavailable"
+            self.orchestrator.journal.append(run_id, "cognition.pass_finished", state=run.state,
+                payload={"phase": phase, "accepted": False, "error_type": type(exc).__name__})
+            return None
+
+    def _cognitive_admission(self, run_id: UUID, provider: Any,
+                             messages: list[dict[str, Any]], *, include_tools: bool) -> list[dict[str, Any]]:
+        working = self.orchestrator.working_memory(run_id)
+        state = working.get("cognitive") or {}
+        if not state.get("aux_requested") or state.get("aux_status") != "pending":
+            return messages
+        if not any(m.get("layer") == "current" for m in messages):
+            state["aux_status"] = "skipped_no_current_boundary"
+            return messages
+        plan = self._cognitive_pass(run_id, provider, messages, "plan")
+        state.setdefault("pass_statuses", {})["plan"] = state["aux_status"]
+        if plan is None:
+            # Even a failed/skipped optional pass is visible in the main manifest.
+            self._rebudget_after_body_change(run_id, call_index=0, include_tools=include_tools)
+            return messages
+        state["proposal"] = plan
+        critic = None
+        if include_tools and not working.get("tool_observations"):
+            # No evidence yet: use the second pass on the first real native result.
+            state["aux_status"] = "awaiting_observation_review"
+        else:
+            critic = self._cognitive_pass(run_id, provider, messages, "critic", prior=plan)
+            state["pass_statuses"]["critic"] = state["aux_status"]
+            state["aux_status"] = "reviewed" if critic is not None else "plan_only"
+        state["review"] = critic
+        trial = insert_before_current(messages, advice_message(plan, critic))
+        working["provider_messages"] = trial
+        budget = self._rebudget_after_body_change(run_id, call_index=0, include_tools=include_tools)
+        if budget is not None and budget.fits:
+            state["advice_admitted"] = True
+            return trial
+        # Advisory material is optional: never drop the original user or proof
+        # or refuse a previously admissible turn to accommodate the proposal.
+        state["aux_status"] = "advice_dropped_context_budget"
+        state["advice_admitted"] = False
+        working["provider_messages"] = messages
+        self._rebudget_after_body_change(run_id, call_index=0, include_tools=include_tools)
+        return messages
+
+    def _cognitive_after_observation(self, run_id: UUID, provider: Any,
+                                     base: list[dict[str, Any]],
+                                     observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        working = self.orchestrator.working_memory(run_id)
+        state = working.get("cognitive") or {}
+        if state.get("aux_status") != "awaiting_observation_review" or not observations:
+            return base
+        # The same observation projection as the ordinary native continuation;
+        # no new fetch, new identity or permission. Avoid leaking opaque vendor
+        # signatures into the advisory request.
+        evidence = [sourced_preload_message(o) for o in observations]
+        critic = self._cognitive_pass(run_id, provider, base + evidence,
+                                      "critic", prior=state["proposal"])
+        state.setdefault("pass_statuses", {})["critic"] = state["aux_status"]
+        state["review"] = critic
+        state["aux_status"] = "reviewed_after_observation" if critic is not None else "plan_only"
+        if critic is None:
+            return base
+        return insert_before_current(base, advice_message(state["proposal"], critic))
 
     def _synthesize_stream(
         self, run_id: UUID, package: PromptPackage, provider: Any
@@ -3058,7 +3231,10 @@ class ConversationService:
 
         # Optional light debate: collect peer replies then moderate (§9).
         debate_providers = list(working.get("debate_providers") or [])
-        if self.inference.enable_debate and debate_providers:
+        # Legacy debate must not bypass an outilled task or replace its receipts.
+        if (self.inference.enable_debate and debate_providers
+                and not self._intent_from_working(working).needs_tools
+                and not (working.get("cognitive") or {}).get("aux_requested")):
             turns: list[DebateTurn] = []
             for name in debate_providers:
                 if not self.gateway.is_available(name):
@@ -3135,6 +3311,10 @@ class ConversationService:
 
         # Seed uploaded attachments into files.read before any tool cycle.
         self._seed_attachment_files(run_id)
+        messages = self._cognitive_admission(run_id, provider, messages,
+                                              include_tools=bool(tools_payload))
+        # Admission can update the locked effective output ceiling.
+        main_max_tokens = int((working.get("locked_inference") or {}).get("main_max_tokens", main_max_tokens))
         base_messages = list(messages)
         batches: list[dict[str, Any]] = []
         working["native_tool_batch_count"] = 0
@@ -3167,6 +3347,10 @@ class ConversationService:
                 (datetime.now(timezone.utc) - budget.started_at).total_seconds()
                 if budget.started_at is not None else 0.0
             )
+            if self.orchestrator.get(run_id).cancel_requested:
+                finish_reason = "interrupted"
+                got_terminal_chunk = True
+                break
             if budget.would_exceed() or elapsed >= budget.max_duration_seconds:
                 finish_reason = "budget_exceeded"
                 got_terminal_chunk = True
@@ -3226,6 +3410,19 @@ class ConversationService:
                         payload={"reason": working["tool_stop_reason"],
                                  "fits": bool(rebudget and rebudget.fits)},
                     )
+                if rebudget is not None and not rebudget.fits and any(
+                        m.get("layer") in {"cognitive_feedback", "cognitive_advice"} for m in base_messages):
+                    # Optional cognitive annotations are the first sacrifice under pressure.
+                    base_messages = [m for m in base_messages
+                                     if m.get("layer") not in {"cognitive_feedback", "cognitive_advice"}]
+                    messages, refs = reconstruct(pack, base_messages, batches, query=run.goal,
+                        target_chars=0, allow_references=bool(working.get("observation_refs_admitted")),
+                        permitted_refs=set(working.get("observation_refs_admitted") or []))
+                    working["active_observation_refs"] = refs
+                    working["provider_messages"] = messages
+                    working.get("cognitive", {})["advice_admitted"] = False
+                    rebudget = self._rebudget_after_body_change(
+                        run_id, call_index=tool_round, include_tools=bool(stream_tools))
                 if rebudget is not None and not rebudget.fits:
                     finish_reason = "context_overflow"
                     got_terminal_chunk = True
@@ -3548,6 +3745,19 @@ class ConversationService:
                 "observations": observations,
             })
             working["native_tool_batch_count"] = len(batches)
+            cognitive = working.get("cognitive")
+            if cognitive is not None and observations:
+                feedback = cognitive_observe(cognitive, observations, stamped)
+                base_messages = feedback_messages(base_messages, feedback)
+                base_messages = self._cognitive_after_observation(
+                    run_id, provider, base_messages, observations)
+                report = cognitive["observations"][-1]
+                self.orchestrator.journal.append(run_id, "cognition.observed",
+                    state=RunState.SYNTHESIZE, payload=report)
+                if report["repeat_count"] >= 3:
+                    allow_tools = False
+                    stop_no_progress = True
+                    working["tool_stop_reason"] = "repeated_read_no_progress"
             # Detect repeated read-only calls with identical arguments/results.
             # Do not assume that a repeated effect is safe to replay.
             if all(o.get("tool") in {"workspace.read", "workspace.list", READ_TOOL}
@@ -3576,6 +3786,9 @@ class ConversationService:
                 }
             )
 
+        cognitive = working.get("cognitive") or {}
+        if cognitive.get("aux_status") == "awaiting_observation_review":
+            cognitive["aux_status"] = "plan_only_no_native_observation"
         self._stream_buffers[run_id] = "".join(parts)
         run = self.orchestrator.get(run_id)
         if run.cancel_requested and not got_terminal_chunk:

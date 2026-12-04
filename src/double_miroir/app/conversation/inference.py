@@ -66,6 +66,8 @@ class ChatInferenceConfig:
     enable_async_postprocess: bool = False  # legacy umbrella; prefer enable_suggestions
     enable_suggestions: bool = False  # on-demand only (étape 8)
     enable_debate: bool = False
+    # Additional plan/review passes only on explicit deliberation or deep complex turns.
+    enable_cognitive_aux: bool = True
     # When False, INTAKE uses heuristics only — no aux complete() calls.
     enable_intake_aux: bool = False
     # When True, compaction LLM runs after commit (delta), not before synthesize.
@@ -131,6 +133,8 @@ def config_from_env() -> ChatInferenceConfig:
         enable_async_postprocess=enable_async_postprocess,
         enable_suggestions=enable_suggestions,
         enable_debate=_env_flag("DM_ENABLE_DEBATE", False),
+        enable_cognitive_aux=False if simple else _env_flag(
+            "DM_ENABLE_COGNITIVE_AUX", base.enable_cognitive_aux),
         enable_intake_aux=enable_intake_aux,
         compaction_after_commit=_env_flag(
             "DM_COMPACTION_AFTER_COMMIT", base.compaction_after_commit

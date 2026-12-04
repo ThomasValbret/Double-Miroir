@@ -187,6 +187,7 @@ def apply_usage_to_budget(budget: Budget, usage: NormalizedUsage) -> Budget:
     return budget.model_copy(
         update={
             "cost_usd_used": float(budget.cost_usd_used) + extra,
-            "steps_used": int(budget.steps_used) + (1 if usage.kind in {"main", "retry", "main_after_tools"} else 0),
+            "steps_used": int(budget.steps_used) + (1 if usage.kind in {"main", "retry", "main_after_tools",
+                                                   "cognition.plan", "cognition.critic"} else 0),
         }
     )
