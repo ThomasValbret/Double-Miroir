@@ -948,6 +948,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
 
     async def inspect_chat_run(request: Request) -> Response:
         """Owner-only read of recorded run metrics; no executor or prompt retrieval."""
+        if not _bearer(request):
+            return _json_error(IsolationError("authentication required"), 401)
         try:
             sess = _require_session(request, svc)
             rid = UUID(request.path_params["run_id"])
