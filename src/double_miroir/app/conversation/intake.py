@@ -154,6 +154,11 @@ def _web_negated(message: str) -> bool:
 
 def _sanitize_intent_from_message(message: str, intent: IntentRoute) -> IntentRoute:
     """Host-side bound: explicit negative instructions override model JSON."""
+    from double_miroir.app.memory.retrieval import history_requested
+    if history_requested(message):
+        intent = replace(intent, memoire=True, conversationnelle=False)
+        if not any(k in message.lower() for k in ("web", "internet", "actualité", "news", "recherche approfondie")):
+            intent = replace(intent, recherche_web=False, freshness_needed=False)
     if _web_negated(message):
         intent = replace(intent, recherche_web=False, freshness_needed=False,
                          urgence_outils="haute" if (intent.code or intent.memoire or intent.fichiers) else "aucune",

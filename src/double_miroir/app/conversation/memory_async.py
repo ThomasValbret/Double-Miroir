@@ -610,12 +610,16 @@ def commit_extracted(
         if scope in {"thread", "temp"} and conversation_id is None:
             continue
         confidence = 0.9 if item.confiance == "haute" else 0.6
+        typ = item.type.casefold().strip()
+        kind = (MemoryKind.EPISODIC if typ in {"decision", "décision", "event", "événement", "evenement"}
+                else MemoryKind.PROJECT if scope == "project"
+                else MemoryKind.SEMANTIC)
         write = memory.write(
             actor=actor,
             profile_id=profile_id,
             project_id=write_project,
             conversation_id=conversation_id,
-            kind=MemoryKind.SEMANTIC,
+            kind=kind,
             content=f"[{item.type}] {item.contenu}",
             preference_origin=PreferenceOrigin.INFERRED,
             claim_type=item.claim or item.type or MemoryClaimType.ASSERTION,
@@ -642,14 +646,7 @@ def commit_extracted(
         if write.blocked:
             continue
         results.append(write)
-        # Model confidence alone never auto-resolves over an explicit prior —
-        # MemoryService.write already refuses inferred vs explicit overwrite.
-        # Only auto-resolve pending inferred↔inferred with haute confiance.
-        if (
-            write.pending_resolution
-            and item.confiance == "haute"
-            and write.contradicted is not None
-            and write.contradicted.preference_origin != PreferenceOrigin.EXPLICIT
-        ):
-            memory.resolve_contradiction(actor=actor, winner_id=write.item.id)
+        # Confidence is not evidence that a contradiction has been resolved.
+        # Explicit correction/negation follows the write state machine;
+        # unresolved conflicts remain pending and are excluded from chat recall.
     return results

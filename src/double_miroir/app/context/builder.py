@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime, timezone
 from typing import Any, Sequence
 from uuid import UUID
 
@@ -281,13 +282,14 @@ class ContextBuilder:
                 log.append(f"memory: thread ACL drop {mem.id}")
                 continue
             if (mem.purged or mem.forgotten_at is not None
-                    or mem.status.value != "active"):
+                    or mem.status.value != "active"
+                    or (mem.expires_at is not None and mem.expires_at <= datetime.now(timezone.utc))):
                 log.append(f"memory: inactive drop {mem.id}")
                 continue
             origin = mem.preference_origin.value
             content = (
                 f"[MEMORY {mem.kind.value} origin={origin} v{mem.version} "
-                f"status={mem.status.value}]\n{mem.content}"
+                f"status={mem.status.value} claim={mem.claim_type.value} scope={mem.scope.value}]\n{mem.content}"
             )
             memory_blocks.append(
                 ContextBlock(
@@ -301,6 +303,10 @@ class ContextBuilder:
                         "status": mem.status.value,
                         "subject_key": mem.subject_key,
                         "version": mem.version,
+                        "claim_type": mem.claim_type.value,
+                        "scope": mem.scope.value,
+                        "source_message_id": (mem.provenance or {}).get("source_message_id"),
+                        "source_span": mem.passage,
                     },
                     # Retrieved / inferred memories are not platform policy.
                     untrusted=mem.preference_origin.value == "inferred",

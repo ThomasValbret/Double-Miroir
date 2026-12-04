@@ -164,6 +164,7 @@ class PostgresMemoryStore:
         include_profile_rows: bool = True,
         include_project_rows: bool = True,
         terms: list[str] | None = None,
+        conversation_id: UUID | None = None,
     ) -> list[UUID]:
         """Filtered lexical SQL — actor/project/status/limit, no full scan.
 
@@ -200,6 +201,11 @@ class PostgresMemoryStore:
         else:
             return []
 
+        if conversation_id is None:
+            clauses.append("scope NOT IN ('thread','temp')")
+        else:
+            clauses.append("(scope NOT IN ('thread','temp') OR conversation_id = %s)")
+            params.append(str(conversation_id))
         where = " AND ".join(clauses)
         # Sanitize tokens for to_tsquery (alphanumeric / underscore only).
         safe_terms = [re.sub(r"[^a-z0-9à-ÿ_]", "", t) for t in term_list]

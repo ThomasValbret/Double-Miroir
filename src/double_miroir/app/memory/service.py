@@ -566,8 +566,18 @@ class MemoryService:
             except (ValueError, TypeError):
                 pass
 
-        # Same content → idempotent return of active row (no silent mutate).
+        # Same content: keep the canonical identity, but record a newer
+        # confirmation so a late extraction cannot undo it.
         if active.content.strip() == content.strip() and active.kind == kind:
+            if incoming:
+                try:
+                    if not before or datetime.fromisoformat(str(incoming)) > datetime.fromisoformat(str(before)):
+                        active.provenance = {**(active.provenance or {}),
+                            "source_message_created_at": incoming,
+                            "last_confirmation_message_id": str(source_message_id) if source_message_id else None}
+                        self._put(active)
+                except (ValueError, TypeError):
+                    pass
             return MemoryWriteResult(item=active)
 
         # Explicit preference correction: one active value + supersede prior.
@@ -802,7 +812,7 @@ class MemoryService:
             conversation_id=conversation_id or (prior.conversation_id if prior else None),
             kind=kind,
             content=content,
-            explicit=True,
+            explicit=preference_origin == PreferenceOrigin.EXPLICIT,
             preference_origin=preference_origin,
             claim_type=claim_type if claim_type != MemoryClaimType.ASSERTION else MemoryClaimType.CORRECTION,
             scope=scope,
@@ -879,6 +889,7 @@ class MemoryService:
         hybrid: bool = True,
         embedding_provider: str | None = None,
         statuses: Sequence[str] | None = None,
+        diagnostics: dict[str, Any] | None = None,
     ) -> list[MemoryItem]:
         """Hybrid retrieval (lexical + embeddings) with mandatory ACL filters.
 
@@ -890,6 +901,10 @@ class MemoryService:
             raise IsolationError("Memory search ACL: actor must equal profile_id")
 
         now = _utcnow()
+        if diagnostics is not None:
+            diagnostics.update(backend="local_concept" if hybrid else "lexical",
+                               neural_configured=memory_embedding_provider() == "local-semantic",
+                               neural_hits=0, candidates=0, results=0)
         q = query.strip().lower()
         kind_set = set(kinds) if kinds else None
         status_filter = {
@@ -926,6 +941,7 @@ class MemoryService:
                             include_profile_rows=include_profile,
                             include_project_rows=include_project,
                             terms=search_terms or None,
+                            conversation_id=conversation_id,
                         )
                     )
                 except TypeError:
@@ -952,7 +968,8 @@ class MemoryService:
                                 profile_id=profile_id, query=" ".join(terms), terms=terms,
                                 project_id=project_id, statuses=status_values,
                                 limit=max(limit, 16), include_profile_rows=include_profile,
-                                include_project_rows=include_project))
+                                include_project_rows=include_project,
+                                conversation_id=conversation_id))
                         except TypeError:
                             break
                     sql_ids = list(dict.fromkeys(sql_ids))
@@ -975,6 +992,8 @@ class MemoryService:
         source_items: list[MemoryItem]
         if sql_ids is not None:
             source_items = [self._items[i] for i in sql_ids if i in self._items]
+            source_items.extend(m for m in self._items.values() if m.scope is MemoryScope.TEMP
+                                and m.profile_id == profile_id and m.conversation_id == conversation_id)
         else:
             source_items = list(self._iter_items(profile_id))
 
@@ -1002,6 +1021,9 @@ class MemoryService:
                         else:
                             vector_hits = self._embeddings.search(
                                 query, tenant_id=str(profile_id), provider=provider, limit=max(32, limit*4))
+                        if diagnostics is not None:
+                            diagnostics.update(backend="local_neural_hybrid",
+                                               neural_model=query_vec.model, neural_dims=query_vec.dims)
                         for hit in vector_hits:
                             if not isinstance(hit, dict) or not hit.get("id"):
                                 continue
@@ -1018,6 +1040,8 @@ class MemoryService:
                 except Exception:
                     # Local model missing or incompatible: transparent lexical/concept path.
                     semantic_scores.clear()
+                    if diagnostics is not None:
+                        diagnostics.update(backend="local_concept", neural_status="unavailable")
         candidates: list[MemoryItem] = []
         seen_candidates: set[UUID] = set()
         for item in source_items:
@@ -1070,10 +1094,16 @@ class MemoryService:
                 continue
             candidates.append(item)
 
+        if diagnostics is not None:
+            diagnostics.update(candidates=len(candidates),
+                               neural_hits=sum(m.id in semantic_scores for m in candidates))
         if not q:
             # Same ACL/status/expiry filters as a nonempty query.
             candidates.sort(key=lambda m: (m.version, m.created_at), reverse=True)
-            return candidates[: max(0, limit)]
+            result = candidates[: max(0, limit)]
+            if diagnostics is not None:
+                diagnostics["results"] = len(result)
+            return result
 
         ranked: list[tuple[float, MemoryItem]] = []
         for item in candidates:
@@ -1090,7 +1120,11 @@ class MemoryService:
             ranked.append((score, item))
         ranked.sort(key=lambda x: (x[0], x[1].preference_origin == PreferenceOrigin.EXPLICIT,
                                    x[1].version, x[1].created_at), reverse=True)
-        return [item for _, item in ranked[:max(0, limit)]]
+        result = [item for _, item in ranked[:max(0, limit)]]
+        if diagnostics is not None:
+            diagnostics["results"] = len(result)
+            diagnostics["neural_admitted"] = sum(m.id in semantic_scores for m in result)
+        return result
 
     def get(self, memory_id: UUID, *, actor: UUID) -> MemoryItem:
         return self._require(memory_id, actor=actor)

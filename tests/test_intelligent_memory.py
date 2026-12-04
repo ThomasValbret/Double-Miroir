@@ -110,7 +110,35 @@ def test_corpus_window_finds_tail_not_head():
     corpus = CorpusService()
     owner = uuid4()
     corpus.ingest_texts(actor=owner, profile_id=owner, project_id=None,
-        rows=[{"source_id":"doc", "title":"long", "text":"filler "*3000+" ZEBRA742 conclusion"}])
+        items=[{"source_id":"doc", "title":"long", "text":"filler "*3000+" ZEBRA742 conclusion"}])
     hits = corpus.retrieve(actor=owner, profile_id=owner, project_id=None,
         query="ZEBRA742", budget_chars=1000)
     assert hits and "ZEBRA742" in hits[0].text and hits[0].char_start > 0
+
+
+
+def test_chat_admits_semantic_concept_into_context_without_network():
+    svc = ConversationService(inference=ChatInferenceConfig(
+        enable_async_memory=False, enable_compaction=False, enable_intake_aux=False))
+    owner, _ = svc.bootstrap_profile(email=f"hybrid-{uuid4()}@test.local", display_name="Test")
+    item = write(svc.memory, owner.id, "couleur : bleu", subject_key="pref:couleur")
+    conv = svc.create_conversation(profile_id=owner.id)
+    run, _ = svc.send_message(conversation_id=conv.id, actor=owner.id,
+        content="Quelle teinte dois-je choisir ?", provider="mock-alpha", start_executor=False)
+    list(svc.stream_run(run.id))
+    work = svc.orchestrator.working_memory(run.id)
+    assert any(r["id"] == str(item.id) for r in work["memory_recalled"])
+    assert work["memory_retrieval"]["backend"] == "local_concept"
+    assert any(str(item.id) == str(b.get("memory_id")) for b in work["context_manifest"]["blocks"])
+
+
+def test_temporary_policy_does_not_commit_extracted_memory():
+    from double_miroir.app.conversation.memory_async import MemoryExtractItem, commit_extracted
+    owner = uuid4()
+    mem = MemoryService()
+    text = "Je préfère le bleu."
+    writes = commit_extracted(mem, actor=owner, profile_id=owner, project_id=None,
+        conversation_id=uuid4(), items=[MemoryExtractItem(type="preference", contenu="bleu",
+        citation=text, attribut="couleur", entite="profil")], user_message=text,
+        user_message_id=uuid4(), policy=resolve_memory_policy(temporary=True))
+    assert writes == [] and mem.search(actor=owner, profile_id=owner) == []

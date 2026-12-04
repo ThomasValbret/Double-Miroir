@@ -2112,6 +2112,7 @@ class ConversationService:
             memory_policy=str(mem_pol_raw.get("mode") or "") or None,
             temporary=bool(mem_pol_raw.get("temporary", False)),
         )
+        working["memory_retrieval"] = {"backend": "disabled", "results": 0}
         if mem_policy.allow_read:
             # Local hybrid recall: lexical clauses, concept expansion and
             # optional explicitly configured offline neural embeddings.
@@ -2125,6 +2126,7 @@ class ConversationService:
                 hybrid=True,
                 embedding_provider=None,
                 statuses=["active"],
+                diagnostics=working["memory_retrieval"],
                 include_profile=mem_policy.include_profile,
                 include_project=mem_policy.include_project,
             )
