@@ -6,10 +6,12 @@ allowlist and check it again at the actual invocation boundary.
 """
 from __future__ import annotations
 
+from uuid import UUID
+
 from double_miroir.domain.errors import PolicyDeniedError
 from double_miroir.domain.receipts import EffectClass
 
-WORKER_TOOLS = {"text": frozenset(), "public_research": frozenset({"search.cited"})}
+WORKER_TOOLS = {"text": frozenset(), "public_research": frozenset({"search.cited", "research.evidence", "evidence.cite"})}
 
 
 def mode_from_route(route: str) -> str | None:
@@ -37,7 +39,7 @@ def allowed_worker_tools(working, names, registry):
     return result
 
 
-def authorize_worker_tool(working, run, definition, payload):
+def authorize_worker_tool(working, run, definition, payload, evidence=None):
     mode = mode_from_route(str(working.get("command_route") or ""))
     if mode is None:
         return
@@ -53,3 +55,19 @@ def authorize_worker_tool(working, run, definition, payload):
         if (payload.get("source") != "web_public" or not isinstance(query, str)
                 or not query.strip() or len(query) > 1000):
             raise PolicyDeniedError("mission_worker_public_search_only")
+
+    if definition.name in {"research.evidence", "evidence.cite"}:
+        # Even same-project sources from other runs are outside this worker.
+        # Require a same-run public-search span (or its same-run reread).
+        try:
+            sid = UUID(str(payload.get("span_id")))
+            span = evidence.get_span(sid)
+            source = evidence.get_source(span.source_id)
+            required = "search.cited" if definition.name == "research.evidence" else "research.evidence"
+            if (source.metadata.get("family") != "web_public"
+                    or payload.get("source_id") not in {None, str(source.id)}
+                    or not any(e.span_id == sid and e.tool_name == required
+                               for e in evidence.list_entries(run_id=run.id))):
+                raise ValueError("span scope")
+        except Exception as exc:
+            raise PolicyDeniedError("mission_worker_evidence_not_admitted") from exc

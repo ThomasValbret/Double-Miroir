@@ -1259,6 +1259,9 @@ class ConversationService:
                     or not parent_job.working_memory.get("documentary_v1")):
                 raise IsolationError("Documentary resume scope or mandate mismatch")
         pack = resolved["pack"]
+        if worker_mode == "public_research" and (not pack.capabilities.tools or
+                (pack.supported_tools and "search.cited" not in pack.supported_tools)):
+            raise DomainError("Selected worker does not support public search")
         conn = resolved["conn"]
         prov = resolved["prov"]
         bind_key = resolved["bind_key"]
@@ -1787,7 +1790,7 @@ class ConversationService:
         # cannot broaden a restricted run's authority by supplying a new list.
         run = self.orchestrator.get(run_id)
         working = self.orchestrator.working_memory(run_id)
-        authorize_worker_tool(working, run, definition, payload)
+        authorize_worker_tool(working, run, definition, payload, self.tools.evidence)
 
     def _restore_stream_text(self,run_id):
         events=self.orchestrator.journal.list_events(run_id)
@@ -2681,7 +2684,7 @@ class ConversationService:
             strict_ceilings=True,
             measure_quality=prepared.measure_quality,
         )
-        if not gen_budget.fits and any(m.get("layer") == "mission_advice" for m in provider_messages):
+        if not worker_mode and not gen_budget.fits and any(m.get("layer") == "mission_advice" for m in provider_messages):
             provider_messages = [m for m in provider_messages if m.get("layer") != "mission_advice"]
             working["provider_messages"] = provider_messages
             working["mission_advice_admitted"] = False
@@ -2700,7 +2703,7 @@ class ConversationService:
                 reserve=int(locked.get("reserve") or 256), provider_max_output=pack_max,
                 strict_ceilings=True, measure_quality=prepared.measure_quality)
         elif working.get("mission_advice"):
-            working["mission_advice_admitted"] = True
+            working["mission_advice_admitted"] = bool(gen_budget.fits)
         # Re-prepare with the effective max_tokens so send hash matches measure,
         # then lock budget on that final prepared body.
         prepared = prepare_request_body(
@@ -3698,7 +3701,7 @@ class ConversationService:
         # Reserve a final synthesis without tools when the limit is reached.
         max_tool_rounds = max(1, min(32, int(self.inference.max_tool_iterations)))
         if worker_mode:
-            max_tool_rounds = min(3, max_tool_rounds)
+            max_tool_rounds = min(6, max_tool_rounds)
         max_tool_calls = max_tool_rounds
         executed_tool_calls = 0
         working["tool_policy_max_rounds"] = max_tool_rounds
