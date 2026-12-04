@@ -123,16 +123,23 @@ def test_v1_turns_bearer_api_token_no_cookie_sse_and_result():
 
 def test_vision_native_pixel_digest_on_mock_alpha():
     client, svc, session = _client()
-    headers = {"Authorization": f"Bearer {session}"}
-    # Upload pixel
+    sess_headers = {"Authorization": f"Bearer {session}"}
+    # Upload pixel (SPA/session)
     r = client.post(
         "/attachments",
-        headers=headers,
+        headers=sess_headers,
         files={"file": ("pixel.png", PNG_1X1, "image/png")},
     )
     assert r.status_code == 201
     att_id = (r.json().get("attachment") or r.json())["id"]
     digest12 = hashlib.sha256(PNG_1X1).hexdigest()[:12]
+    r = client.post(
+        "/api/tokens",
+        headers=sess_headers,
+        json={"name": "vision", "scopes": {"providers": ["mock-alpha"]}},
+    )
+    assert r.status_code == 201
+    headers = {"Authorization": f"Bearer {r.json()['secret']}"}
 
     r = client.post(
         "/v1/turns",
@@ -210,8 +217,15 @@ def test_audio_transcript_editable(monkeypatch):
     assert r.json()["transcript_edited"] is True
 
     r = client.post(
-        "/v1/turns",
+        "/api/tokens",
         headers=headers,
+        json={"name": "audio", "scopes": {"providers": ["mock-alpha"]}},
+    )
+    assert r.status_code == 201
+    api_headers = {"Authorization": f"Bearer {r.json()['secret']}"}
+    r = client.post(
+        "/v1/turns",
+        headers=api_headers,
         json={
             "parts": [
                 {"type": "text", "text": "résume l'audio"},

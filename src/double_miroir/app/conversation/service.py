@@ -971,6 +971,7 @@ class ConversationService:
 
         # Persist user message + run together (same admission unit).
         # Content is verbatim user text — pièces stay linked typed, not inlined.
+        # If create_run fails after the message write, hide the orphan bubble.
         user_msg = self.workspace.append_message(
             conversation_id=conversation_id,
             actor=actor,
@@ -978,21 +979,33 @@ class ConversationService:
             content=content,
             untrusted=False,
         )
-        if att_ids:
-            self.attachments.link_message(
-                actor=actor,
-                message_id=user_msg.id,
-                attachment_ids=att_ids,
-                conversation_id=conversation_id,
+        try:
+            if att_ids:
+                self.attachments.link_message(
+                    actor=actor,
+                    message_id=user_msg.id,
+                    attachment_ids=att_ids,
+                    conversation_id=conversation_id,
+                )
+                self._pending_attachments[user_msg.id] = att_ids
+            run = self.orchestrator.create_run(
+                conversation_id=conv.id,
+                profile_id=conv.profile_id,
+                project_id=conv.project_id,
+                goal=content,
+                budget=budget,
             )
-            self._pending_attachments[user_msg.id] = att_ids
-        run = self.orchestrator.create_run(
-            conversation_id=conv.id,
-            profile_id=conv.profile_id,
-            project_id=conv.project_id,
-            goal=content,
-            budget=budget,
-        )
+        except Exception:
+            try:
+                self.workspace.update_message(
+                    conversation_id,
+                    user_msg.id,
+                    actor=actor,
+                    hidden=True,
+                )
+            except Exception:
+                pass
+            raise
         self.gateway.bind_run(run.id, bind_key)
         versions = {layer.layer.value: layer.version for layer in package.layers}
         run = run.model_copy(
@@ -3474,6 +3487,7 @@ class ConversationService:
         max_output_tokens: int | str | None = None,
         attachment_ids: list[UUID] | None = None,
         source_ids: list[UUID | str] | None = None,
+        idempotency_key: str | None = None,
         start_executor: bool = True,
     ) -> tuple[Run, Message]:
         """Edit a user message: hide it and later turns, resend with lineage."""
@@ -3536,6 +3550,7 @@ class ConversationService:
             attachment_ids=use_attachments,
             source_ids=use_sources,
             parent_run_id=parent_run,
+            idempotency_key=idempotency_key,
             start_executor=start_executor,
             route="edit",
         )

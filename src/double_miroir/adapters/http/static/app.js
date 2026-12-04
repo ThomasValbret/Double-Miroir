@@ -47,6 +47,33 @@
     }
   }
 
+  function draftKey(conversationId) {
+    return `dm_composer_draft_${conversationId || "none"}`;
+  }
+
+  function saveComposerDraft() {
+    const input = $("#chat-input");
+    if (!input || !state.conversationId) return;
+    const text = String(input.value || "");
+    if (text.trim()) localStorage.setItem(draftKey(state.conversationId), text);
+    else localStorage.removeItem(draftKey(state.conversationId));
+  }
+
+  function restoreComposerDraft() {
+    const input = $("#chat-input");
+    if (!input) return;
+    if (!state.conversationId) {
+      input.value = "";
+      return;
+    }
+    input.value = localStorage.getItem(draftKey(state.conversationId)) || "";
+    if (typeof autosizeChatInput === "function") autosizeChatInput();
+  }
+
+  function clearComposerDraft(conversationId) {
+    localStorage.removeItem(draftKey(conversationId || state.conversationId));
+  }
+
   function clearPendingAttachments() {
     state.pendingAttachmentIds = [];
     state.pendingAttachments = {};
@@ -281,6 +308,7 @@
         setChatStatus(`Fil ${state.conversationId.slice(0, 8)} · modèle sélectionné ci-dessous`);
         await reattachActiveRun();
         persistWorkspace();
+        restoreComposerDraft();
         await refreshProjectsRail();
         updateComposerProjectLabel();
         return;
@@ -307,6 +335,7 @@
         setChatStatus(`Fil ${state.conversationId.slice(0, 8)}`);
         await reattachActiveRun();
         persistWorkspace();
+        restoreComposerDraft();
         await refreshThreads();
         return;
       }
@@ -320,6 +349,7 @@
     state.activeRunId = null;
     state.lastEventSeq = 0;
     persistWorkspace();
+    restoreComposerDraft();
     $("#chat-log").innerHTML = "";
     setChatStatus(`Nouveau fil ${state.conversationId.slice(0, 8)} · ${project.name || ""}`);
     await refreshThreads();
@@ -1452,7 +1482,10 @@
     input.style.height = `${Math.min(input.scrollHeight, 192)}px`;
   }
 
-  $("#chat-input")?.addEventListener("input", autosizeChatInput);
+  $("#chat-input")?.addEventListener("input", () => {
+    autosizeChatInput();
+    saveComposerDraft();
+  });
   $("#chat-input")?.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
       ev.preventDefault();
@@ -1488,6 +1521,7 @@
     assistant.appendChild(aBody);
     log.appendChild(assistant);
     input.value = "";
+    clearComposerDraft(state.conversationId);
     autosizeChatInput();
     let posted;
     try {
@@ -1516,6 +1550,7 @@
       await refreshComposerSources();
     } catch (ex) {
       input.value = content;
+      saveComposerDraft();
       autosizeChatInput();
       assistant.remove();
       userEl.remove();
@@ -1798,12 +1833,14 @@
             try { state.activeEs.close(); } catch {}
             state.activeEs = null;
           }
+          saveComposerDraft();
           state.conversationId = id;
           if (c.project_id) state.projectId = c.project_id;
           clearPendingAttachments();
           persistWorkspace();
           const msgs = await api(`/conversations/${id}/messages`);
           renderThread(msgs.messages || []);
+          restoreComposerDraft();
           setChatStatus(`Fil ${String(id).slice(0, 8)}`);
           updateComposerProjectLabel();
           await reattachActiveRun();

@@ -224,6 +224,9 @@ class TurnService:
                         "content_type": rec.content_type,
                         "byte_size": rec.byte_size,
                         "content_hash": rec.content_hash,
+                        "download_url": (
+                            f"/v1/turns/{run.id}/files/{rec.id}/download"
+                        ),
                     }
                 )
                 seen_files.add(str(rec.id))
@@ -246,6 +249,9 @@ class TurnService:
                         "byte_size": rec.byte_size,
                         "content_hash": rec.content_hash,
                         "produced_by_run": True,
+                        "download_url": (
+                            f"/v1/turns/{run.id}/files/{rec.id}/download"
+                        ),
                     }
                 )
         except Exception:

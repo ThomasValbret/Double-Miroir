@@ -108,11 +108,18 @@ def test_spa_and_api_share_vision_staging(monkeypatch):
     assert r.status_code == 201
     att_id = (r.json().get("attachment") or r.json())["id"]
     digest12 = hashlib.sha256(PNG_1X1).hexdigest()[:12]
+    r = client.post(
+        "/api/tokens",
+        headers=headers,
+        json={"name": "vision", "scopes": {"providers": ["mock-alpha"]}},
+    )
+    assert r.status_code == 201
+    api_headers = {"Authorization": f"Bearer {r.json()['secret']}"}
 
-    # API path
+    # API path (dedicated dm_live_ token)
     r = client.post(
         "/v1/turns",
-        headers=headers,
+        headers=api_headers,
         json={
             "parts": [
                 {"type": "text", "text": "what do you see"},
@@ -124,7 +131,7 @@ def test_spa_and_api_share_vision_staging(monkeypatch):
     assert r.status_code == 201
     assert r.json()["modalities"]["vision"] == "native"
     turn_id = r.json()["turn_id"]
-    r = client.get(f"/v1/turns/{turn_id}?wait=1", headers=headers)
+    r = client.get(f"/v1/turns/{turn_id}?wait=1", headers=api_headers)
     assert f"vision:{digest12}" in ((r.json().get("result") or {}).get("text") or "")
 
     # SPA chat path — same attachment_ids planning
