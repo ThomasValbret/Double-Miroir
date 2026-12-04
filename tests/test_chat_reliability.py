@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import time
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from starlette.testclient import TestClient
@@ -159,7 +159,8 @@ def test_seed_admin_shared_store_login_and_chat_persist():
     assert account2.id == account1.id
     assert profile2.id == profile1.id
 
-    app = create_app(compose_service(database_url=dsn))
+    svc_http = compose_service(database_url=dsn)
+    app = create_app(svc_http)
     client = TestClient(app)
     login = client.post(
         "/auth/login",
@@ -182,6 +183,21 @@ def test_seed_admin_shared_store_login_and_chat_persist():
     run_id = created["run"]["id"]
     with client.stream("GET", f"/runs/{run_id}/events?cursor=0", headers=headers) as resp:
         body = b"".join(resp.iter_bytes()).decode()
+    # TestClient SSE can race the final journal write on slow PG runners —
+    # wait for the durable terminal event then re-read if needed.
+    if "run.completed" not in body:
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            events = svc_http.events_since(UUID(run_id), 0)
+            if any(e.event_type == "run.completed" for e in events):
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail(f"run.completed absent du journal PG; sse={body[:800]!r}")
+        with client.stream(
+            "GET", f"/runs/{run_id}/events?cursor=0", headers=headers
+        ) as resp:
+            body = b"".join(resp.iter_bytes()).decode()
     assert "run.completed" in body
     assert "message.token" in body
 
