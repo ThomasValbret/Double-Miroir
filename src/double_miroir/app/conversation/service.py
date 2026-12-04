@@ -1144,7 +1144,9 @@ class ConversationService:
             "history_count": len(history),
             "attachment_ids": [str(a) for a in att_ids],
             "prompt_package_id": str(package.id),
+            "prompt_hash": package.prompt_hash,
             "instruction_versions": versions,
+            "instruction_prefix": list(versions),
             "provider": pack.provider,
             "model": pack.model,
             "effort": effort_norm,
@@ -1155,6 +1157,12 @@ class ConversationService:
             "wire_id": f"{pack.provider}::{pack.model}",
             "context_tokens": int(pack.capabilities.context_tokens or 8192),
             "effective_capabilities": working.get("effective_capabilities"),
+            "rights": {
+                "memory_policy": resolved["memory_policy"].as_dict(),
+                "project_id": str(run.project_id) if run.project_id else None,
+                "profile_id": str(run.profile_id),
+                "capabilities": working.get("effective_capabilities") or {},
+            },
         }
         if parent_run_id:
             working["parent_run_id"] = str(parent_run_id)

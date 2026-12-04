@@ -23,6 +23,7 @@ from double_miroir.adapters.providers.errors import (
 )
 from double_miroir.adapters.providers.finish import normalize_finish_reason
 from double_miroir.adapters.providers.packs import gemini_pack
+from double_miroir.adapters.providers.request_body import prepare_request_body
 from double_miroir.adapters.providers.wire_options import filter_request_options
 
 
@@ -152,6 +153,8 @@ class GeminiProvider:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.last_body_hash: str = ""
+        self.last_prepared_chars: int = 0
 
     @property
     def pack(self) -> CompatibilityPack:
@@ -174,12 +177,24 @@ class GeminiProvider:
         tools: list[dict[str, Any]] | None,
         options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        system, contents = _to_gemini_contents(messages)
-        body: dict[str, Any] = {"contents": contents}
-        if system:
-            body["systemInstruction"] = {"parts": system}
-        gen: dict[str, Any] = {}
         opts = filter_request_options(self._pack, options)
+        prepared = prepare_request_body(
+            dialect=self._pack.tool_dialect,
+            provider=self._pack.provider,
+            model=self._pack.model,
+            messages=messages,
+            tools=tools,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            options=opts,
+            stream=False,
+        )
+        self.last_body_hash = prepared.body_hash
+        self.last_prepared_chars = prepared.body_chars
+        body: dict[str, Any] = {"contents": prepared.messages_wire}
+        if prepared.native_system:
+            body["systemInstruction"] = {"parts": prepared.native_system}
+        gen: dict[str, Any] = {}
         temp = temperature
         if temp is None and "temperature_hint" in opts:
             temp = float(opts["temperature_hint"])
@@ -187,12 +202,15 @@ class GeminiProvider:
             gen["temperature"] = temp
         if max_tokens is not None:
             gen["maxOutputTokens"] = max_tokens
-        # Lot 4: thinkingConfig from resolved effort.
+        # Lot 4: thinkingConfig from resolved effort (never mixed into answer text).
         thinking = opts.get("thinkingConfig")
         if isinstance(thinking, dict):
             gen["thinkingConfig"] = thinking
         if gen:
             body["generationConfig"] = gen
+        if prepared.tools_wire:
+            body["tools"] = [{"functionDeclarations": prepared.tools_wire}]
+            return body
         if tools:
             decls = []
             for tool in tools:

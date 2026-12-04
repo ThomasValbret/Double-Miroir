@@ -22,6 +22,7 @@ from double_miroir.adapters.providers.errors import (
     map_http_error,
 )
 from double_miroir.adapters.providers.finish import normalize_finish_reason
+from double_miroir.adapters.providers.request_body import prepare_request_body
 from double_miroir.adapters.providers.wire_options import (
     filter_request_options,
     should_send_temperature,
@@ -193,6 +194,8 @@ class AnthropicProvider:
         self.api_version = api_version
         self.timeout = timeout
         self._client = client
+        self.last_body_hash: str = ""
+        self.last_prepared_chars: int = 0
 
     @property
     def pack(self) -> CompatibilityPack:
@@ -219,17 +222,30 @@ class AnthropicProvider:
         use_cache = bool(
             opts.get("cache_prefix", self._pack.capabilities.cache_prefix)
         )
-        system, anth_messages = _to_anthropic_messages(
-            messages, cache_prefix=use_cache
+        measure_opts = dict(opts)
+        measure_opts["cache_prefix"] = use_cache
+        prepared = prepare_request_body(
+            dialect=self._pack.tool_dialect,
+            provider=self._pack.provider,
+            model=self._pack.model,
+            messages=messages,
+            tools=tools,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            options=measure_opts,
+            stream=stream,
         )
+        self.last_body_hash = prepared.body_hash
+        self.last_prepared_chars = prepared.body_chars
+        # Send the same native system/messages/tools that were measured.
         body: dict[str, Any] = {
             "model": self._pack.model,
-            "messages": anth_messages,
+            "messages": prepared.messages_wire,
             "max_tokens": max_tokens,
             "stream": stream,
         }
-        if system:
-            body["system"] = system
+        if prepared.native_system:
+            body["system"] = prepared.native_system
         thinking = opts.get("thinking")
         has_thinking = isinstance(thinking, dict)
         temp = temperature
@@ -247,9 +263,8 @@ class AnthropicProvider:
             body["thinking"] = thinking
             # Thinking models require temperature unset or 1 — drop conflicting hints.
             body.pop("temperature", None)
-        anth_tools = _normalize_anthropic_tools(tools)
-        if anth_tools:
-            body["tools"] = anth_tools
+        if prepared.tools_wire:
+            body["tools"] = prepared.tools_wire
         return body
 
     def _client_or_new(self) -> tuple[httpx.Client, bool]:
