@@ -21,6 +21,7 @@ from double_miroir.domain.entities import (
     ContextBucket,
     EvidenceEntry,
     MemoryItem,
+    MemoryScope,
     Message,
     Profile,
     Project,
@@ -261,6 +262,7 @@ class ContextBuilder:
                 actor=profile.id,
                 profile_id=profile.id,
                 project_id=project.id if project else None,
+                conversation_id=conversation_id,
                 query=memory_query,
                 limit=32,
             )
@@ -275,7 +277,7 @@ class ContextBuilder:
             ):
                 log.append(f"memory: project ACL drop {mem.id}")
                 continue
-            if mem.conversation_id is not None and mem.conversation_id != conversation_id:
+            if mem.scope is MemoryScope.THREAD and (conversation_id is None or mem.conversation_id != conversation_id):
                 log.append(f"memory: thread ACL drop {mem.id}")
                 continue
             origin = mem.preference_origin.value

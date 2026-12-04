@@ -1977,6 +1977,7 @@ class ConversationService:
         # No summary or incomplete prefix: admit the uncovered original turns.
         uncovered_history = [m for m in old if str(m.id) not in summary_covered_ids]
         context_history = uncovered_history + list(recent)
+        working["compaction_old_ids"] = [str(m.id) for m in old]
         working["compaction_covered_ids"] = sorted(summary_covered_ids)
         working["compaction_uncovered_ids"] = [str(m.id) for m in uncovered_history]
         working["compaction_summary"] = summary
@@ -3631,8 +3632,12 @@ class ConversationService:
                             compact_msgs = list(covered) + [
                                 m for m in old if m not in covered
                             ]
-                            if not compact_msgs:
-                                compact_msgs = old
+                            if not covered:
+                                # A formerly valid prefix can become invalid
+                                # between admission and the background task.
+                                # Rebuild from the complete frozen old segment.
+                                admitted_old = set(working.get("compaction_old_ids") or [])
+                                compact_msgs = [m for m in history if str(m.id) in admitted_old] or old
                             compact_meta: dict[str, Any] = {}
                             summary = compact_history(
                                 aux,

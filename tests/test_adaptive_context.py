@@ -61,3 +61,18 @@ def test_project_evidence_cannot_enter_unscoped_context():
     assembly = svc.context_builder.build(profile=profile, project=None,
         evidence_entries=[entry], elastic=True)
     assert not any("SECRET" in block.content for block in assembly.blocks)
+
+
+def test_profile_memory_origin_thread_does_not_restrict_profile_scope():
+    from double_miroir.domain.entities import MemoryItem, MemoryKind, MemoryScope
+    svc = ConversationService()
+    profile, _ = svc.bootstrap_profile(email="memory-origin@example.test", display_name="Test")
+    current, other = uuid4(), uuid4()
+    global_memory = MemoryItem(profile_id=profile.id, conversation_id=other,
+        scope=MemoryScope.PROFILE, kind=MemoryKind.PREFERENCE, content="GLOBAL-WITNESS")
+    thread_memory = global_memory.model_copy(update={
+        "id": uuid4(), "scope": MemoryScope.THREAD, "content": "THREAD-SECRET"})
+    assembly = svc.context_builder.build(profile=profile, project=None,
+        conversation_id=current, memories=[global_memory, thread_memory], elastic=True)
+    assert global_memory.id in {b.memory_id for b in assembly.blocks}
+    assert thread_memory.id not in {b.memory_id for b in assembly.blocks}
