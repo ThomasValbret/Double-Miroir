@@ -361,6 +361,15 @@ class PostgresMemoryStore:
         hits.sort(key=lambda hit: hit["score"], reverse=True)
         return hits[:max(0,int(limit))]
 
+    def has_memory_exclusions(self, profile_id: UUID) -> bool:
+        return bool(self.pg.fetchall("""
+            SELECT 1 FROM memory_subject_blocks WHERE profile_id=%s
+            UNION ALL
+            SELECT 1 FROM memory_items WHERE profile_id=%s
+              AND (purged=true OR forgotten_at IS NOT NULL)
+            LIMIT 1
+            """, (str(profile_id), str(profile_id))))
+
     def block_subject(
         self,
         *,

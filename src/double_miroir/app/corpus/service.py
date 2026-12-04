@@ -415,7 +415,7 @@ class CorpusService:
             raise IsolationError("Corpus retrieve ACL: actor must equal profile_id")
         q_tokens = tokenize(query)
         candidates = self._candidates(profile_id, project_id)
-        if selected_source_ids:
+        if selected_source_ids is not None:
             allow = {str(x) for x in selected_source_ids}
             candidates = [
                 e
@@ -445,12 +445,25 @@ class CorpusService:
             if remaining <= 0:
                 break
             text = entry.text
-            truncated = False
-            if len(text) > remaining:
-                text = text[:remaining]
-                truncated = True
+            truncated = len(text) > remaining
+            offset = 0
+            if truncated:
+                # Locate an actual relevant window, not simply the document head.
+                width = min(remaining, 2400)
+                step = max(1, width // 2)
+                terms = set(q_tokens)
+                if terms:
+                    best = (-1, 0)
+                    for start in range(0, len(text), step):
+                        candidate = text[start:start+width]
+                        rank = len(terms & set(tokenize(candidate)))
+                        if rank > best[0]:
+                            best = (rank, start)
+                    offset = best[1]
+                text = text[offset:offset+width]
             used += len(text)
-            hits.append(self._hit_from_entry(entry, text=text, score=score, truncated=truncated))
+            hits.append(self._hit_from_entry(entry, text=text, score=score,
+                                             truncated=truncated, char_start=offset))
         return hits
 
     def passages_for_sources(
@@ -1180,7 +1193,7 @@ class CorpusService:
                 continue
             if entry.profile_id != profile_id:
                 continue
-            if project_id is not None and entry.project_id not in {None, project_id}:
+            if entry.project_id not in {None, project_id}:
                 continue
             out.append(entry)
         return out
@@ -1227,10 +1240,13 @@ class CorpusService:
         text: str,
         score: float,
         truncated: bool,
+        char_start: int = 0,
     ) -> CorpusHit:
         """Build a hit with localized offsets / page / locator when available."""
-        char_end = len(text)
+        char_end = char_start + len(text)
         page, locator = self._localize_passage(entry, text)
+        if page is None:
+            locator = f"{entry.path}#chars={char_start}-{char_end}"
         return CorpusHit(
             entry_id=entry.id,
             title=entry.title,
@@ -1242,7 +1258,7 @@ class CorpusService:
             source_kind=entry.source_kind,
             source_id=entry.source_id,
             truncated=truncated,
-            char_start=0,
+            char_start=char_start,
             char_end=char_end,
             page=page,
             locator=locator or entry.path,

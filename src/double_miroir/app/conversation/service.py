@@ -75,6 +75,9 @@ from double_miroir.app.conversation.system_prompt import (
     system_prompt_meta,
 )
 from double_miroir.app.memory.service import MemoryService, derive_memory_queries
+from double_miroir.app.memory.retrieval import (
+    history_requested, documents_requested, historical_excerpt,
+)
 from double_miroir.app.prompt.compiler import PromptCompiler
 from double_miroir.app.run.orchestrator import RunOrchestrator
 from double_miroir.app.telemetry.call_port import CallPort
@@ -164,7 +167,8 @@ class ConversationService:
                     pass
         self.embeddings = embeddings
         self.memory = memory or MemoryService(embeddings=self.embeddings)
-        self.memory.bind_embeddings(self.embeddings)
+        if hasattr(self.memory, "bind_embeddings"):
+            self.memory.bind_embeddings(self.embeddings)
         self.tools = tools or build_read_tool_stack()
         # Share one ArtifactManager across tools, context, and the code canvas.
         if artifacts is not None:
@@ -348,6 +352,10 @@ class ConversationService:
             policy: ResolvedMemoryPolicy | None = None
             if run_id_raw:
                 try:
+                    active_run = service.orchestrator.get(UUID(str(run_id_raw)))
+                    if (active_run.profile_id != profile_id or active_run.project_id != project_id):
+                        return {"ok": False, "refused": True, "untrusted": True,
+                                "error": "memory_scope_mismatch"}
                     working = service.orchestrator.working_memory(UUID(str(run_id_raw)))
                     locked = working.get("locked_inference") or {}
                     mp = locked.get("memory_policy") or {}
@@ -368,7 +376,11 @@ class ConversationService:
                             durable_persist=bool(mp.get("durable_persist", True)),
                         )
                 except Exception:
-                    policy = None
+                    return {"ok": False, "refused": True, "untrusted": True,
+                            "error": "memory_scope_unavailable"}
+                if policy is None:
+                    return {"ok": False, "refused": True, "untrusted": True,
+                            "error": "memory_policy_unavailable"}
             if policy is not None and not policy.allow_read:
                 return {"ok": True, "untrusted": True, "hits": [], "memory_policy": "off"}
             rows = memory.search(
@@ -385,19 +397,48 @@ class ConversationService:
             )
             if policy is not None:
                 rows = filter_memories_for_policy(rows, policy)
-            return {
+            result = {
                 "ok": True,
                 "untrusted": True,
                 "hits": [
                     {
-                        "id": str(r.id),
-                        "kind": r.kind.value,
-                        "content": r.content,
-                        "subject_key": r.subject_key,
+                        "id": str(r.id), "kind": r.kind.value, "content": r.content,
+                        "subject_key": r.subject_key, "scope": r.scope.value,
+                        "status": r.status.value, "claim_type": r.claim_type.value,
+                        "origin": r.preference_origin.value, "version": r.version,
+                        "source_message_id": (r.provenance or {}).get("source_message_id"),
                     }
                     for r in rows
                 ],
             }
+            if run_id_raw and policy is not None and not policy.temporary:
+                raw_user = str(working.get("raw_user_message") or active_run.goal)
+                if history_requested(raw_user):
+                    if memory.historical_recall_allowed(profile_id):
+                        result["history_hits"] = service._recall_history(
+                            active_run, policy, str(payload.get("query") or ""), limit=4)
+                    else:
+                        result["history_hits"] = []
+                        result["history_status"] = "excluded_after_forget"
+                if documents_requested(raw_user):
+                    # Only the source selection frozen at admission, never an
+                    # arbitrary model-supplied source ID. Recheck revocation.
+                    try:
+                        source_ids = list(working.get("source_ids") or [])
+                        plan = service.project_sources.resolve_for_admission(
+                            actor=profile_id, project_id=project_id, source_ids=source_ids)
+                        admitted = plan.get("admitted_source_ids") or []
+                        if admitted:
+                            result["document_hits"] = service.corpus.passages_for_sources(
+                                actor=profile_id, profile_id=profile_id, project_id=project_id,
+                                source_ids=admitted, query=str(payload.get("query") or ""),
+                                budget_chars=4000)
+                        else:
+                            result["document_hits"] = []
+                    except Exception:
+                        result["document_hits"] = []
+                        result["document_status"] = "source_access_unavailable"
+            return result
 
         self.tools.registry.register(
             ToolDefinition(
@@ -419,6 +460,40 @@ class ConversationService:
             ),
             handler=_handler,
         )
+
+    def _recall_history(self, run: Run, policy: ResolvedMemoryPolicy, query: str,
+                        *, limit: int = 4) -> list[dict[str, Any]]:
+        # Archive excerpts are evidence, not durable memories or new instructions.
+        candidates = []
+        conversations = self.workspace.list_conversations(actor=run.profile_id)
+        conversations.sort(key=lambda c: c.updated_at if hasattr(c, "updated_at") else c.created_at,
+                           reverse=True)
+        allowed = [c for c in conversations if c.profile_id == run.profile_id
+                   and c.id != run.conversation_id and not c.temporary
+                   and ((c.project_id is None and policy.include_profile)
+                        or (c.project_id is not None and policy.include_project
+                            and c.project_id == run.project_id))]
+        for conv in allowed[:32]:
+            try:
+                messages = self.workspace.list_messages(conv.id, actor=run.profile_id)
+            except DomainError:
+                continue
+            for msg in messages[-100:]:
+                if (msg.hidden or msg.profile_id != run.profile_id or
+                        msg.role not in {MessageRole.USER, MessageRole.ASSISTANT}
+                        or msg.created_at > run.created_at):
+                    continue
+                score, offset, excerpt = historical_excerpt(query, msg.content)
+                if score < 0.34:
+                    continue
+                candidates.append((score, msg.created_at, {
+                    "conversation_id": str(conv.id), "message_id": str(msg.id),
+                    "role": msg.role.value, "created_at": msg.created_at.isoformat(),
+                    "offset": offset, "end": offset+len(excerpt), "text": excerpt,
+                    "historical": True, "untrusted": True,
+                }))
+        candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        return [row for _, _, row in candidates[:limit]]
 
     def _ensure_observation_read_tool(self) -> None:
         def handler(payload: dict[str, Any]) -> dict[str, Any]:

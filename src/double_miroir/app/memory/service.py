@@ -385,6 +385,27 @@ class MemoryService:
         # Hooks: ConversationService clears compaction checkpoints on forget.
         self._invalidation_hooks: list[Any] = []
 
+    def historical_recall_allowed(self, profile_id: UUID) -> bool:
+        """Conservative barrier until redaction of every archival source exists.
+
+        Archival recall must never silently recover a forgotten memory.
+        Ordinary memory retrieval continues to work after an exclusion.
+        """
+        with self._lock:
+            if any(key[0] == str(profile_id) for key in self._blocks):
+                return False
+            if self._store is not None:
+                if not hasattr(self._store, "has_memory_exclusions"):
+                    return False
+                try:
+                    if self._store.has_memory_exclusions(profile_id):
+                        return False
+                except Exception:
+                    return False
+            return not any(m.profile_id == profile_id and
+                           (m.purged or m.forgotten_at is not None)
+                           for m in self._items.values())
+
     def bind_embeddings(self, embeddings: Any) -> None:
         if self._embeddings is None:
             self._embeddings = embeddings
@@ -815,6 +836,10 @@ class MemoryService:
         loser_ids: Sequence[UUID] | None = None,
     ) -> MemoryItem:
         winner = self._require(winner_id, actor=actor)
+        if winner.status not in {MemoryStatus.ACTIVE, MemoryStatus.PENDING_RESOLUTION} or winner.forgotten_at:
+            raise PolicyDeniedError("Inactive memory cannot be reactivated")
+        if self._is_blocked(winner.profile_id, winner.project_id, winner.subject_key):
+            raise PolicyDeniedError("Forgotten subject cannot be reactivated")
         losers = list(loser_ids) if loser_ids is not None else []
         if winner.contradiction_of and winner.contradiction_of not in losers:
             losers.append(winner.contradiction_of)
@@ -1258,6 +1283,7 @@ class MemoryService:
         self._put(item)
         self._deindex_item(item.id, tenant_id=str(item.profile_id))
         self._block(item.profile_id, item.project_id, item.subject_key, reason="purge")
+        self._invalidate_caches(item.profile_id)
 
     def export(
         self,

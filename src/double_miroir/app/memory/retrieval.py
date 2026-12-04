@@ -62,3 +62,44 @@ def concept_score(query: str, text: str) -> float:
     if hits == 1 and _matches(_GROUPS[6], query) and _matches(_GROUPS[6], text):
         return 0.0
     return hits / len(groups) if hits else 0.0
+
+
+def history_requested(text: str) -> bool:
+    q = normalized(text)
+    if any(x in q for x in ("sans historique", "sans memoire", "ne consulte pas",
+                            "do not recall", "without history")):
+        return False
+    return any(x in q for x in (
+        "conversation precedente", "conversations precedentes", "ancienne conversation",
+        "anciennes conversations", "nos conversations", "nos discussions",
+        "notre discussion", "on en a parle", "nous en avons parle", "dernier echange",
+        "previous conversation", "past conversations", "earlier conversation",
+        "our previous discussion", "what did we discuss"))
+
+
+def documents_requested(text: str) -> bool:
+    q = normalized(text)
+    return any(x in q for x in ("mes documents", "mon dossier", "ce dossier",
+                                "documents du projet", "corpus", "my documents",
+                                "project documents"))
+
+
+def historical_excerpt(query: str, text: str, *, size: int = 1200) -> tuple[float, int, str]:
+    from double_miroir.app.memory.service import useful_search_terms
+    boilerplate = {"retrouve", "retrouver", "cherche", "recherche", "conversation",
+                   "conversations", "precedente", "precedentes", "ancienne", "anciennes",
+                   "discussion", "discussions", "echange", "echange", "previous",
+                   "earlier", "past", "discuss", "recall", "rappelle", "parle"}
+    terms = set(normalized(t) for t in useful_search_terms(query, max_terms=32)) - boilerplate
+    if not terms:
+        return 0.0, 0, ""
+    best = (0.0, 0, "")
+    # Exact windows, with overlap to retain context at a boundary.
+    for offset in range(0, len(text), max(1, size // 2)):
+        part = text[offset:offset+size]
+        overlap = len(terms & tokens(part))
+        semantic = concept_score(" ".join(terms), part)
+        score = max(overlap / len(terms), semantic * 0.82)
+        if score > best[0]:
+            best = (score, offset, part)
+    return best
