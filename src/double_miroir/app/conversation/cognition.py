@@ -83,6 +83,7 @@ def choose_method(message: str, intent: Any, effort: str, *, enabled: bool = Tru
     return {"version": 1, "method": name, "current_method": name,
             "aux_requested": aux, "aux_limit": 2 if aux else 0,
             "aux_attempts": 0, "aux_status": "pending" if aux else "not_requested",
+            "pass_statuses": {},
             "observations": [], "switches": [], "read_signatures": {},
             "reason": "explicit_deliberation" if explicit else
                       "deep_complex_task" if aux else "task_method"}
@@ -207,7 +208,7 @@ def advice_message(plan: dict[str, Any], critic: dict[str, Any] | None) -> dict[
 
 
 def insert_before_current(messages: list[dict[str, Any]], item: dict[str, Any]) -> list[dict[str, Any]]:
-    result = list(messages)
+    result = [m for m in messages if m.get("layer") != item.get("layer")]
     for index, msg in enumerate(result):
         if msg.get("layer") == "current":
             result.insert(index, item)

@@ -3098,10 +3098,14 @@ class ConversationService:
         locked = working.get("locked_inference") or {}
         pack = provider.pack
         max_tokens = min(512, int(getattr(pack.capabilities, "max_output_tokens", None) or 512))
-        prepared = prepare_request_body(
-            dialect=pack.tool_dialect, provider=pack.provider, model=pack.model,
-            messages=aux_messages, tools=None, max_tokens=max_tokens, temperature=0.0,
-            options={}, stream=False)
+        try:
+            prepared = prepare_request_body(
+                dialect=pack.tool_dialect, provider=pack.provider, model=pack.model,
+                messages=aux_messages, tools=None, max_tokens=max_tokens, temperature=0.0,
+                options={}, stream=False)
+        except Exception:
+            state["aux_status"] = "skipped_prepare_failed"
+            return None
         window = int(locked.get("window") or pack.capabilities.context_tokens)
         if prepared.tokens_est + max_tokens + 256 > window:
             state["aux_status"] = "skipped_context_budget"
@@ -3158,12 +3162,21 @@ class ConversationService:
             state["aux_status"] = "skipped_no_current_boundary"
             return messages
         plan = self._cognitive_pass(run_id, provider, messages, "plan")
+        state.setdefault("pass_statuses", {})["plan"] = state["aux_status"]
         if plan is None:
+            # Even a failed/skipped optional pass is visible in the main manifest.
+            self._rebudget_after_body_change(run_id, call_index=0, include_tools=include_tools)
             return messages
-        critic = self._cognitive_pass(run_id, provider, messages, "critic", prior=plan)
         state["proposal"] = plan
+        critic = None
+        if include_tools and not working.get("tool_observations"):
+            # No evidence yet: use the second pass on the first real native result.
+            state["aux_status"] = "awaiting_observation_review"
+        else:
+            critic = self._cognitive_pass(run_id, provider, messages, "critic", prior=plan)
+            state["pass_statuses"]["critic"] = state["aux_status"]
+            state["aux_status"] = "reviewed" if critic is not None else "plan_only"
         state["review"] = critic
-        state["aux_status"] = "reviewed" if critic is not None else "plan_only"
         trial = insert_before_current(messages, advice_message(plan, critic))
         working["provider_messages"] = trial
         budget = self._rebudget_after_body_change(run_id, call_index=0, include_tools=include_tools)
@@ -3177,6 +3190,26 @@ class ConversationService:
         working["provider_messages"] = messages
         self._rebudget_after_body_change(run_id, call_index=0, include_tools=include_tools)
         return messages
+
+    def _cognitive_after_observation(self, run_id: UUID, provider: Any,
+                                     base: list[dict[str, Any]],
+                                     observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        working = self.orchestrator.working_memory(run_id)
+        state = working.get("cognitive") or {}
+        if state.get("aux_status") != "awaiting_observation_review" or not observations:
+            return base
+        # The same observation projection as the ordinary native continuation;
+        # no new fetch, new identity or permission. Avoid leaking opaque vendor
+        # signatures into the advisory request.
+        evidence = [sourced_preload_message(o) for o in observations]
+        critic = self._cognitive_pass(run_id, provider, base + evidence,
+                                      "critic", prior=state["proposal"])
+        state.setdefault("pass_statuses", {})["critic"] = state["aux_status"]
+        state["review"] = critic
+        state["aux_status"] = "reviewed_after_observation" if critic is not None else "plan_only"
+        if critic is None:
+            return base
+        return insert_before_current(base, advice_message(state["proposal"], critic))
 
     def _synthesize_stream(
         self, run_id: UUID, package: PromptPackage, provider: Any
@@ -3716,6 +3749,8 @@ class ConversationService:
             if cognitive is not None and observations:
                 feedback = cognitive_observe(cognitive, observations, stamped)
                 base_messages = feedback_messages(base_messages, feedback)
+                base_messages = self._cognitive_after_observation(
+                    run_id, provider, base_messages, observations)
                 report = cognitive["observations"][-1]
                 self.orchestrator.journal.append(run_id, "cognition.observed",
                     state=RunState.SYNTHESIZE, payload=report)
@@ -3751,6 +3786,9 @@ class ConversationService:
                 }
             )
 
+        cognitive = working.get("cognitive") or {}
+        if cognitive.get("aux_status") == "awaiting_observation_review":
+            cognitive["aux_status"] = "plan_only_no_native_observation"
         self._stream_buffers[run_id] = "".join(parts)
         run = self.orchestrator.get(run_id)
         if run.cancel_requested and not got_terminal_chunk:

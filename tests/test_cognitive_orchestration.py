@@ -95,3 +95,40 @@ def test_invalid_plan_does_not_trigger_critic_or_break_chat(monkeypatch):
     assert work["cognitive"]["aux_status"] == "plan_invalid"
     assert not any(m.get("layer") == "cognitive_advice" for m in work["provider_messages"])
     assert any(r.phase == "main" for r in svc.call_port.records())
+
+
+
+def test_cognitive_usage_counts_against_step_budget():
+    from double_miroir.app.usage import apply_usage_to_budget, normalize_usage
+    from double_miroir.domain.entities import Budget
+    budget = Budget()
+    budget = apply_usage_to_budget(budget, normalize_usage(
+        {"input_tokens": 10, "output_tokens": 5}, kind="cognition.plan", cost_per_1k=0.01))
+    budget = apply_usage_to_budget(budget, normalize_usage(
+        {"input_tokens": 10, "output_tokens": 5}, kind="cognition.critic", cost_per_1k=0.01))
+    assert budget.steps_used == 2 and budget.cost_usd_used > 0
+
+
+def test_post_observation_review_replaces_advice_without_reordering():
+    svc, run, work = run_chat("Bonjour")
+    state = choose_method("Analyse contradictoire", IntentRoute(code=True), "auto")
+    state["proposal"] = {"assessment": "candidate", "steps": [], "checks": [], "uncertainties": []}
+    state["aux_status"] = "awaiting_observation_review"
+    state["aux_attempts"] = 1
+    work["cognitive"] = state
+    from double_miroir.app.conversation.cognition import advice_message, insert_before_current
+    base = [{"role": "system", "content": "policy"},
+            {"role": "user", "layer": "current", "content": "mandate"}]
+    base = insert_before_current(base, advice_message(state["proposal"], None))
+    observed = [{"tool": "workspace.read", "call_id": "read-1", "ok": True,
+                 "output": {"text": "COUNTEREXAMPLE"}, "untrusted": True}]
+    def review(run_id, provider, messages, phase, prior=None):
+        assert phase == "critic" and prior == state["proposal"]
+        assert any("COUNTEREXAMPLE" in m["content"] for m in messages)
+        return {"issues": ["candidate wrong"], "corrections": ["revise"], "missing_evidence": []}
+    svc._cognitive_pass = review
+    updated = svc._cognitive_after_observation(run.id, None, base, observed)
+    assert state["aux_status"] == "reviewed_after_observation"
+    assert updated[-1] == base[-1]
+    assert sum(m.get("layer") == "cognitive_advice" for m in updated) == 1
+    assert "candidate wrong" in updated[-2]["content"]

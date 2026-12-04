@@ -13,13 +13,16 @@ not simple questions; Rapide never does. DM_ENABLE_COGNITIVE_AUX=0 disables
 additional completions, DM_SIMPLE_CHAT disables them too. The setting is locked
 at admission. No second provider is required or selected. The two passes produce
 a provisional work proposal and a contradictory review against the admitted
-text and any preloaded observations. Structured output is strictly parsed,
+text and any preloaded observations. If native tools are announced and no
+preload exists, the review waits for the first native observation; if no
+native tool is called, the run keeps the plan only. Structured output is strictly parsed,
 bounded, and admitted as untrusted data before the original current user turn.
 Neither pass has tools, writes memories, grants permissions, or serves as
 evidence. Invalid plan falls back to main; invalid review leaves plan only.
 Multimodal and oversized auxiliary views are skipped. The auxiliary body is
 measured and budget checked, reserving an estimated final synthesis; usage goes
-through CallPort and run accounting. Optional advice is dropped if it would
+through CallPort and run accounting, including the step count for both
+advisory passes. Optional advice is dropped if it would
 make the actual frontier request overflow. Auxiliary calls use the synchronous
 provider complete interface; cancellation is checked before and after each call.
 
