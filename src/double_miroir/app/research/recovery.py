@@ -94,7 +94,7 @@ def overlap_score(query_tokens: set[str], text: str) -> float:
 
 @dataclass
 class ResolvedFact:
-    """Fact settled deterministically — no LLM needed to 'find' it again."""
+    """Lexically selected evidence candidate, not an established fact."""
 
     uri: str
     title: str
@@ -163,8 +163,8 @@ class RecoveryBundle:
             "covered_aspects": self.covered_aspects,
             "sources_index": self.sources_index,
             "note": (
-                "Faits extraits sans LLM (chevauchement lexical / aspects). "
-                "Ne pas renvoyer ces passages bruts au modèle."
+                "Passages candidats sélectionnés lexicalement, pas des faits vérifiés. "
+                "Relire les spans et vérifier chaque affirmation."
             ),
         }
 
@@ -480,8 +480,8 @@ def recover_from_sources(
             ResidualItem(
                 kind="synthesis",
                 hint=(
-                    "Répondre à la question en s’appuyant sur deterministic.resolved_facts "
-                    "et sur le résidu ci-dessus ; ne pas retravailler le crawl brut."
+                    "Les resolved_facts sont seulement des passages candidats. "
+                    "Vérifier les affirmations, limites et contradictions sur les spans."
                 ),
                 passages=[],
                 aspect_keys=open_aspects,

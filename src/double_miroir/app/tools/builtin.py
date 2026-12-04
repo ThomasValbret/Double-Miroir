@@ -143,12 +143,13 @@ def build_read_tool_stack(
         if not question.strip():
             return {"ok": False, "untrusted": True, "error": "question required"}
         budget_raw = payload.get("budget") or {}
+        defaults = research.default_budget
         budget = ResearchBudget(
-            max_queries=int(budget_raw.get("max_queries", 8)),
-            max_steps=int(budget_raw.get("max_steps", 12)),
-            max_cost_usd=float(budget_raw.get("max_cost_usd", 0.5)),
-            min_coverage=float(budget_raw.get("min_coverage", 0.6)),
-            max_no_progress_steps=int(budget_raw.get("max_no_progress_steps", 3)),
+            max_queries=max(0, min(defaults.max_queries, int(budget_raw.get("max_queries", 8)))),
+            max_steps=max(0, min(defaults.max_steps, int(budget_raw.get("max_steps", 12)))),
+            max_cost_usd=max(0.0, min(defaults.max_cost_usd, float(budget_raw.get("max_cost_usd", 0.5)))),
+            min_coverage=max(0.5, min(1.0, float(budget_raw.get("min_coverage", 0.6)))),
+            max_no_progress_steps=max(1, min(defaults.max_no_progress_steps, int(budget_raw.get("max_no_progress_steps", 3)))),
         )
         families = payload.get("families")
         job_id = _uuid(payload.get("job_id"))
@@ -200,7 +201,7 @@ def build_read_tool_stack(
         return research.evidence_payload(
             span_id=_uuid(payload.get("span_id")),
             source_id=_uuid(payload.get("source_id")),
-            max_chars=int(payload.get("max_chars") or 2000),
+            max_chars=max(1, min(8000, int(payload.get("max_chars") or 2000))),
         )
 
     def _research_cancel(payload: dict[str, Any]) -> dict[str, Any]:
