@@ -27,6 +27,7 @@ class MultiChatRuntime:
         self.svc=svc
         self.pg=getattr(svc.chat_store,"pg",None)
         self._threads=set()
+        self._relaunch=set()
         self._guard=threading.Lock()
 
     def is_multi(self,thread):
@@ -188,6 +189,12 @@ class MultiChatRuntime:
             raise DomainError("Missing real user anchor")
         return anchor,out
 
+    def assert_run_link(self,run,turn):
+        row=self._row(run.profile_id,run.conversation_id,UUID(turn["cycle_id"]))
+        index=turn["step_index"]
+        if index>=len(row["steps"]) or row["steps"][index].get("run_id")!=str(run.id):
+            raise DomainError("Multi-chat run has no committed step receipt")
+
     def _usage(self,run_id):
         records=[e.payload for e in self.svc.events_since(run_id,0) if e.event_type=="run.call_record"]
         keys=("input_tokens","output_tokens","reflection_tokens","cache_read_tokens","cache_write_tokens","cost_usd")
@@ -253,6 +260,7 @@ class MultiChatRuntime:
     def launch(self,actor,thread,cycle):
         with self._guard:
             if cycle in self._threads:
+                self._relaunch.add(cycle)
                 return
             self._threads.add(cycle)
         def drive():
@@ -261,6 +269,10 @@ class MultiChatRuntime:
             finally:
                 with self._guard:
                     self._threads.discard(cycle)
+                    again=cycle in self._relaunch
+                    self._relaunch.discard(cycle)
+                if again:
+                    self.launch(actor,thread,cycle)
         threading.Thread(target=drive,name=f"multi-cycle-{cycle}",daemon=True).start()
 
     def drive(self,actor,thread,cycle):
@@ -273,7 +285,9 @@ class MultiChatRuntime:
                     row=self._row(actor,thread,cycle)
                     if row["status"] in ACTIVE:
                         row["reason"]="driver_error:"+type(exc).__name__
-                        self._save(actor,thread,row,"FAILED")
+                        step=row["steps"][row["cursor"]] if row["cursor"]<len(row["steps"]) else {}
+                        # Keep a linked, possibly live run reconcilable; do not start a later speaker.
+                        self._save(actor,thread,row,row["status"] if step.get("run_id") else "FAILED")
 
     def _drive(self,actor,thread,cycle):
         while True:
@@ -304,7 +318,9 @@ class MultiChatRuntime:
                     tr=self._participant_transport(actor,participant)
                     self.assert_transport({"transport":row["transports"][participant["id"]]},tr)
                     anchor,transcript=self._transcript(actor,thread,row["anchor_id"])
-                    remaining=row["max_cost_usd"]-row["cost_usd"]
+                    participant_spent=sum((s.get("usage") or {}).get("cost_usd") or 0 for s in row["steps"][:index]
+                                          if s["participant_id"]==participant["id"])
+                    remaining=min(row["max_cost_usd"]-row["cost_usd"],participant["max_cost_usd"]-participant_spent)
                     if remaining<=0:
                         row["reason"]="cycle_budget_exhausted"
                         self._save(actor,thread,row,"FAILED");return
@@ -356,7 +372,10 @@ class MultiChatRuntime:
                 if run.state.value!="COMPLETE" or terminal.event_type!="run.completed" or usage["cost_usd"] is None:
                     row["reason"]="speaker_failed_or_usage_uncertain"
                     self._save(actor,thread,row,"FAILED");return
-                if row["cost_usd"]>row["max_cost_usd"]:
+                participant=next(p for p in row["config"]["participants"] if p["id"]==step["participant_id"])
+                spent=sum((s.get("usage") or {}).get("cost_usd") or 0 for s in row["steps"][:row["cursor"]]
+                          if s["participant_id"]==participant["id"])
+                if row["cost_usd"]>row["max_cost_usd"] or spent>participant["max_cost_usd"]:
                     row["reason"]="cycle_cost_ceiling_exceeded"
                     self._save(actor,thread,row,"FAILED");return
                 if row["cursor"]==len(row["steps"]):

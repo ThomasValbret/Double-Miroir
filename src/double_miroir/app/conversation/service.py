@@ -1097,6 +1097,8 @@ class ConversationService:
             raise DomainError("Restore the archived conversation before sending")
         if multi_turn is None and self.multi_runtime.is_multi(conversation_id):
             raise DomainError("Use multi-chat cycle admission for this conversation")
+        if multi_turn is not None and (route != "multi_chat" or attachment_ids or source_ids != [] or conv.profile_id != actor):
+            raise IsolationError("Multi-chat requires an owner-authorized text-only cycle")
         if not content or not str(content).strip():
             raise DomainError("content required")
         # Verbatim user text — never concatenate composer/attachment notes here.
@@ -1732,6 +1734,9 @@ class ConversationService:
     def ensure_executor(self, run_id: UUID) -> bool:
         """Start at most one background executor for the run (bail / lease)."""
         run = self.orchestrator.get(run_id)
+        multi_turn=self.orchestrator.working_memory(run_id).get("multi_turn")
+        if multi_turn:
+            self.multi_runtime.assert_run_link(run,multi_turn)
         if run.state in TERMINAL_STATES and run.assistant_message_id is not None:
             if any(e.event_type in {"run.completed","run.failed","run.cancelled","run.budget_exceeded",
                                     "run.output_limited","run.refused"}
@@ -1765,6 +1770,8 @@ class ConversationService:
         run = self.orchestrator.get(run_id)
         if run.profile_id == actor:
             return run
+        if self.multi_runtime.is_multi(run.conversation_id):
+            raise IsolationError("Multi-chat runs are owner-only")
         if run.project_id is not None:
             self.workspace.get_project(run.project_id, actor=actor)
             return run
@@ -1872,6 +1879,9 @@ class ConversationService:
         # cannot broaden a restricted run's authority by supplying a new list.
         run = self.orchestrator.get(run_id)
         working = self.orchestrator.working_memory(run_id)
+        if working.get("multi_turn"):
+            from double_miroir.domain.errors import PolicyDeniedError
+            raise PolicyDeniedError("multi_chat_text_only")
         authorize_worker_tool(working, run, definition, payload, self.tools.evidence)
         if definition.name == agentic.TOOL:
             agentic.authorize(working, run, payload)
@@ -3018,6 +3028,8 @@ class ConversationService:
         self, working: dict[str, Any], *, pack: Any | None = None
     ) -> list[dict[str, Any]] | None:
         """Dialect tool schemas for the current announced set (measure + send)."""
+        if working.get("multi_turn"):
+            return None
         announced = allowed_worker_tools(working, working.get("announced_tools") or [], self.tools.registry)
         if not announced:
             return None
@@ -3283,6 +3295,8 @@ class ConversationService:
     def _admitted_attachment_ids(self, run_id: UUID) -> list[UUID]:
         run = self.orchestrator.get(run_id)
         working = self.orchestrator.working_memory(run_id)
+        if working.get("multi_turn"):
+            return []
         raw_ids = list(working.get("attachment_ids") or [])
         if not raw_ids and run.user_message_id:
             raw_ids = list(self._pending_attachments.get(run.user_message_id) or [])
@@ -3759,7 +3773,7 @@ class ConversationService:
         # Optional light debate: collect peer replies then moderate (§9).
         debate_providers = list(working.get("debate_providers") or [])
         # Legacy debate must not bypass an outilled task or replace its receipts.
-        if (self.inference.enable_debate and debate_providers
+        if (not working.get("multi_turn") and self.inference.enable_debate and debate_providers
                 and not self._intent_from_working(working).needs_tools
                 and not working.get("documentary_report")
                 and not (working.get("cognitive") or {}).get("aux_requested")
@@ -3823,6 +3837,10 @@ class ConversationService:
         announced = allowed_worker_tools(working, agentic.announced(working, self._resolve_announced_tools(intent, pack=pack), pack), self.tools.registry)
         working["announced_tools"] = announced
         allowed = frozenset(announced)
+        if working.get("multi_turn"):
+            announced=[]
+            allowed=frozenset()
+            working["announced_tools"]=[]
         if announced and pack.capabilities.tools and not working.get("resume_final_only"):
             tool_defs: list[tuple[str, str, dict[str, Any]]] = []
             for name in announced:
@@ -3842,7 +3860,7 @@ class ConversationService:
 
         # Seed uploaded attachments into files.read before any tool cycle.
         self._seed_attachment_files(run_id)
-        if not working.get("resume_final_only"):
+        if not working.get("resume_final_only") and not working.get("multi_turn"):
             messages = self._cognitive_admission(run_id, provider, messages,
                                                   include_tools=bool(tools_payload))
         # Admission can update the locked effective output ceiling.
@@ -3986,6 +4004,11 @@ class ConversationService:
                     working["tool_stop_reason"] = "worker_call_budget" if worker_mode else "delegated_turn_call_budget"
                     break
             self._execution_guard(run_id)
+            if working.get("multi_turn"):
+                turn=working["multi_turn"]
+                participant=turn["participant"]
+                transport=self.multi_runtime._participant_transport(run.profile_id,participant)
+                self.multi_runtime.assert_transport(turn,transport)
             working["recovery_boundary"]="provider_inflight"
             self.orchestrator.save_checkpoint(run_id)
             for chunk, call_rec in self.call_port.stream(
@@ -4845,6 +4868,8 @@ class ConversationService:
         actor: UUID,
         include_hidden: bool = False,
     ) -> list[Message]:
+        if self.multi_runtime.is_multi(conversation_id):
+            self.multi_runtime._owner(actor,conversation_id)
         return self.workspace.list_messages(
             conversation_id, actor=actor, include_hidden=include_hidden
         )
