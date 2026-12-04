@@ -486,3 +486,6 @@ button:disabled { opacity:.5; cursor:not-allowed; }
 .chat-layout.multi-mode .composer-and-usage {grid-template-columns:minmax(0,1fr);}
 .chat-layout.multi-mode .chat-usage {display:none;}
 @media(max-width:900px){#multi-config {max-height:none;}.chat-layout.multi-mode .projects-rail{max-height:45vh;}}
+
+#multi-source-list {display:grid;gap:.3rem;max-height:12rem;overflow:auto;}
+#multi-source-list label {overflow-wrap:anywhere;}

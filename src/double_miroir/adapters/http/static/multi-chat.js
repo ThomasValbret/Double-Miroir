@@ -42,21 +42,23 @@
   function reset(){
     epoch++;settingsSeq++;if(ctx){clearTimeout(ctx.timer);closeStream(ctx);}
     ctx=null;creating=false;setMode(false);$("#multi-participants").replaceChildren();$("#multi-order").replaceChildren();$("#multi-cycle-order").replaceChildren();
-    $("#multi-consent-transcript").checked=false;$("#multi-consent-memory").checked=false;
+    $("#multi-consent-transcript").checked=false;$("#multi-consent-memory").checked=false;$("#multi-consent-sources").checked=false;
+    $("#multi-source-list").replaceChildren();$("#multi-source-wrap").hidden=true;
   }
   async function threadChanged(force=false){
     if(!host?.state.token||!host.state.conversationId){reset();return;}
     const thread=host.state.conversationId,token=host.state.token;
     if(ctx&&ctx.thread===thread&&ctx.token===token){if(force&&ctx.config)renderConfig(ctx);return ctx.ready;}
     if(ctx){const old=ctx;closeStream(old);if(old.dirty&&!old.busy)save(old).catch(()=>{});}
-    const c={thread,token,config:null,revision:0,dirty:false,busy:null,error:null,latest:null,totals:{},selected:null,es:null,streamRun:null,serial:++epoch,ready:null,action:false,polling:false,requestId:null};
-    ctx=c;setMode(false);$("#multi-consent-transcript").checked=false;$("#multi-consent-memory").checked=false;
+    hidePanel();
+    const c={thread,token,config:null,revision:0,dirty:false,busy:null,error:null,latest:null,totals:{},selected:null,es:null,streamRun:null,serial:++epoch,ready:null,action:false,polling:false,requestId:null,sources:[],selectedSources:new Set(),sourceSeq:0};
+    ctx=c;setMode(false);consentReset();$("#multi-source-list").replaceChildren();$("#multi-source-wrap").hidden=true;
     c.ready=(async()=>{
       try{
         const r=await host.api(path(c));
         if(!current(c))return;
         c.revision=r.revision;c.config=r.config;
-        if(c.config){setMode(true);renderConfig(c);status(c,"Enregistré · révision "+c.revision);await poll(c);}
+        if(c.config){setMode(true);renderConfig(c);status(c,"Enregistré · révision "+c.revision);await Promise.all([poll(c),refreshSources(c)]);}
       }catch(ex){
         // Normal in-memory and non-owner conversations do not have a multi-chat surface.
         if(!current(c))return;
@@ -65,7 +67,7 @@
     })();
     return c.ready;
   }
-  function consentReset(){ $("#multi-consent-transcript").checked=false;$("#multi-consent-memory").checked=false; }
+  function consentReset(){ $("#multi-consent-transcript").checked=false;$("#multi-consent-memory").checked=false;$("#multi-consent-sources").checked=false; }
   async function create(){
     if(creating||host.state.sending||host.state.switching||host.state.activeRunId)return;
     creating=true;$("#btn-new-multi-chat").disabled=true;
@@ -110,7 +112,7 @@
     if(c.dirty&&!c.error)return save(c);
   }
   async function flush(){if(ctx?.config)await save(ctx);}
-  function controls(c){return !c.action;}
+
   function renderConfig(c){
     if(!current(c)||!c.config)return;
     const {participants,order,memory}=c.config;
@@ -269,9 +271,9 @@
     if(!current(c)||!c.config||c.polling||c.action)return;
     c.polling=true;
     try{
-      const d=await host.api(path(c)+"/cycles?summary=1");if(!current(c))return;
+      const d=await host.api(path(c)+"/cycles?summary=1");if(!current(c)||c.action)return;
       c.latest=d.latest;c.totals=d.participant_usage||{};renderUsage(c);renderCycle(c);
-      await reloadMessages(c);if(!current(c))return;
+      await reloadMessages(c);if(!current(c)||c.action)return;
       const r=c.latest,s=r?.steps?.[r.cursor];
       if(r&&ACTIVE.has(r.status)&&s?.run_id&&s.status==="RUNNING"){
         const p=r.config.participants.find(x=>x.id===s.participant_id);
@@ -283,7 +285,7 @@
   }
   async function action(c,verb,intervention){
     if(!current(c)||!c.latest||c.action)return;
-    c.action=true;renderCycle(c);
+    c.action=true;host.state.sending=true;renderCycle(c);host.setChatError("");
     try{
       const body={action:verb,revision:c.latest.revision};
       if(intervention!==undefined)body.intervention=intervention;
@@ -291,31 +293,57 @@
       if(!current(c))return;
       if(intervention!==undefined){$("#chat-input").value="";host.clearComposerDraft(c.thread);host.autosizeChatInput();}
     }catch(ex){host.setChatError(ex.message);}
-    finally{c.action=false;if(current(c)){renderCycle(c);await poll(c);}}
+    finally{c.action=false;host.state.sending=false;if(current(c)){renderCycle(c);await poll(c);}}
   }
   async function handleSend(content){
+    const thread=host.state.conversationId,token=host.state.token;
     await threadChanged();const c=ctx;
-    if(!current(c))throw Error("Le fil a changé.");
+    if(!current(c)||thread!==c.thread||token!==c.token)throw Error("Le fil a changé.");
     if(c.error&&!c.config)throw c.error;
     if(!c.config)return false;
     if(c.action)return true;
     if(c.latest?.status==="PAUSED"){await action(c,"resume",content);return true;}
     if(c.latest&&ACTIVE.has(c.latest.status))throw Error("Mettez le cycle en pause avant d’intervenir.");
     if(host.state.pendingAttachmentIds.length)throw Error("Les pièces jointes ne sont pas prises en charge en multi-chat.");
-    const transcript=$("#multi-consent-transcript").checked,memory=$("#multi-consent-memory").checked;
+    const transcript=$("#multi-consent-transcript").checked,memory=$("#multi-consent-memory").checked,sourceConsent=$("#multi-consent-sources").checked;
+    const sourceIds=[...c.selectedSources];
+    if(sourceIds.length&&!sourceConsent)throw Error("Confirmez le partage des documents cochés.");
     if(!transcript||(c.config.memory!=="fresh"&&!memory))throw Error("Confirmez les transferts de données avant de lancer le cycle.");
     const budget=$("#multi-budget");if(!budget.checkValidity()||!budget.value)throw Error("Budget du cycle invalide.");
+    const confirmedConfig=JSON.stringify(c.config);
     c.action=true;host.state.sending=true;renderCycle(c);host.setChatError("");
     try{
       await flush();if(!current(c))return true;
-      const command={content,config_revision:c.revision,max_cost_usd:Number(budget.value),consent_share_transcript:transcript,consent_share_memory:memory};
+      if(JSON.stringify(c.config)!==confirmedConfig||JSON.stringify([...c.selectedSources])!==JSON.stringify(sourceIds))throw Error("Configuration modifiée : confirmez de nouveau les transferts.");
+      const command={content,config_revision:c.revision,max_cost_usd:Number(budget.value),consent_share_transcript:transcript,consent_share_memory:memory,source_ids:sourceIds,consent_share_sources:sourceConsent};
       const fingerprint=JSON.stringify(command);
       if(!c.requestId||c.requestId.fingerprint!==fingerprint)c.requestId={id:crypto.randomUUID(),fingerprint};
       c.latest=await host.api(path(c)+"/cycles",{method:"POST",json:{...command,cycle_id:c.requestId.id}});
       if(!current(c))return true;
-      c.requestId=null;$("#chat-input").value="";host.clearComposerDraft(c.thread);host.autosizeChatInput();consentReset();
+      c.requestId=null;$("#chat-input").value="";host.clearComposerDraft(c.thread);host.autosizeChatInput();c.selectedSources.clear();renderSources(c);consentReset();
     }finally{host.state.sending=false;c.action=false;if(current(c)){renderCycle(c);await poll(c);}}
     return true;
+  }
+  function renderSources(c){
+    if(!current(c))return;
+    const box=$("#multi-source-list");box.replaceChildren();$("#multi-source-wrap").hidden=!c.sources.length;
+    for(const s of c.sources){
+      const label=element("label",null,"row"),cb=element("input");cb.type="checkbox";cb.checked=c.selectedSources.has(s.id);
+      cb.onchange=()=>{if(cb.checked)c.selectedSources.add(s.id);else c.selectedSources.delete(s.id);$("#multi-consent-sources").checked=false;};
+      label.append(cb,element("span",s.label||s.ref_id));box.append(label);
+    }
+  }
+  async function refreshSources(c=ctx){
+    if(!current(c)||!c.config)return;
+    const project=host.state.projectId,seq=++c.sourceSeq;
+    try{
+      const data=project?await host.api("/projects/"+project+"/sources?selected=1"):{sources:[]};
+      if(!current(c)||seq!==c.sourceSeq||project!==host.state.projectId)return;
+      c.sources=(data.sources||[]).filter(s=>s.kind==="attachment"&&s.ref_id);
+      const allowed=new Set(c.sources.map(s=>s.id));
+      for(const id of c.selectedSources)if(!allowed.has(id)){c.selectedSources.delete(id);$("#multi-consent-sources").checked=false;}
+      renderSources(c);
+    }catch(ex){if(current(c)){c.sources=[];c.selectedSources.clear();renderSources(c);$("#multi-consent-sources").checked=false;}}
   }
   function catalogChanged(){if(current(ctx)&&ctx.config)renderConfig(ctx);}
   function init(args){
@@ -331,5 +359,5 @@
     $("#multi-pause").onclick=()=>action(ctx,"pause");$("#multi-resume").onclick=()=>action(ctx,"resume");$("#multi-stop").onclick=()=>action(ctx,"stop");
     setInterval(()=>{if(current(ctx)&&ctx.config&&!document.hidden)poll(ctx);},900);
   }
-  window.DMMulti={init,threadChanged,catalogChanged,handleSend,flush,reset,decorate};
+  window.DMMulti={init,threadChanged,catalogChanged,handleSend,flush,reset,decorate,refreshSources};
 })();

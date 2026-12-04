@@ -156,7 +156,8 @@
                   <label class="row"><input type="checkbox" id="multi-consent-transcript" /> J’autorise le partage du texte du fil avec les participants de ce cycle.</label>
                   <label class="row" id="multi-consent-memory-wrap"><input type="checkbox" id="multi-consent-memory" /> J’autorise la transmission des mémoires permises par le mode sélectionné.</label>
                   <label>Budget du cycle ($)<input type="number" id="multi-budget" min="0.000001" max="100" step="any" value="1" /></label>
-                  <p class="hint">Les réponses peuvent contenir des informations rappelées puis partagées dans le transcript. Les outils et fichiers ne sont pas encore autorisés dans ce moteur.</p>
+                  <details id="multi-source-wrap" hidden><summary>Documents de projet pour ce cycle</summary><div id="multi-source-list"></div><label class="row"><input type="checkbox" id="multi-consent-sources"/> J’autorise l’envoi des passages des documents cochés aux participants.</label></details>
+                  <p class="hint">Le transcript peut contenir des informations rappelées ou tirées de documents lors de cycles précédents. Les outils, fichiers nouveaux et actions externes ne sont pas autorisés.</p>
                 </div>
                 <div class="row composer-modes" aria-label="Type de demande">
                   <button type="button" class="ghost" data-research-prefix="Recherche sur le web : ">Recherche web</button>
