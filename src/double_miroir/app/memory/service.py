@@ -369,6 +369,13 @@ class MemoryService:
         self._index_ops: int = 0  # observability for "no re-encode on search"
         self._sql_search_calls: int = 0
         self.relevance_min_overlap = relevance_min_overlap
+        # Hooks: ConversationService clears compaction checkpoints on forget.
+        self._invalidation_hooks: list[Any] = []
+
+    def add_invalidation_hook(self, hook: Any) -> None:
+        """Register ``hook(profile_id)`` for forget / correct cache fan-out."""
+        if hook is not None and hook not in self._invalidation_hooks:
+            self._invalidation_hooks.append(hook)
 
     def record_proposal(self, proposal: Any) -> None:
         """Keep non-active / doubtful candidates traceable outside ACTIVE memory."""
@@ -1169,8 +1176,7 @@ class MemoryService:
             )
         raise PolicyDeniedError(f"Unknown memory op '{op}'")
 
-    @staticmethod
-    def _invalidate_caches(profile_id: UUID) -> None:
+    def _invalidate_caches(self, profile_id: UUID) -> None:
         try:
             from double_miroir.app.cache.local import EMBED_CACHE, SUMMARY_CACHE
 
@@ -1178,6 +1184,11 @@ class MemoryService:
             EMBED_CACHE.invalidate_profile(str(profile_id))
         except Exception:
             pass
+        for hook in list(self._invalidation_hooks):
+            try:
+                hook(profile_id)
+            except Exception:
+                pass
 
     def purge(self, memory_id: UUID, *, actor: UUID) -> None:
         """Hard suppression for isolation / deletion demos."""

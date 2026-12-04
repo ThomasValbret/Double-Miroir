@@ -45,6 +45,22 @@ class InMemoryCompactionStore:
     def list_versions(self, conversation_id: UUID) -> list[CompactionVersion]:
         return list(self._by_conv.get(conversation_id) or [])
 
+    def invalidate_profile(self, profile_id: UUID) -> int:
+        """Drop durable checkpoints for a profile (forget / revocation)."""
+        drop = [
+            cid
+            for cid, rows in self._by_conv.items()
+            if any(r.profile_id == profile_id for r in rows)
+        ]
+        for cid in drop:
+            self._by_conv.pop(cid, None)
+        return len(drop)
+
+    def invalidate_conversation(self, conversation_id: UUID) -> int:
+        existed = 1 if conversation_id in self._by_conv else 0
+        self._by_conv.pop(conversation_id, None)
+        return existed
+
 
 class PostgresCompactionStore:
     """Persists compaction versions so restart keeps the working summary."""
@@ -124,6 +140,35 @@ class PostgresCompactionStore:
             (str(conversation_id),),
         )
         return [self._row(r) for r in rows]
+
+    def invalidate_profile(self, profile_id: UUID) -> int:
+        """Drop durable checkpoints for a profile (forget / revocation)."""
+        rows = self.pg.fetchall(
+            """
+            SELECT COUNT(*) FROM conversation_compactions WHERE profile_id = %s
+            """,
+            (str(profile_id),),
+        )
+        n = int(rows[0][0]) if rows else 0
+        self.pg.execute(
+            "DELETE FROM conversation_compactions WHERE profile_id = %s",
+            (str(profile_id),),
+        )
+        return n
+
+    def invalidate_conversation(self, conversation_id: UUID) -> int:
+        rows = self.pg.fetchall(
+            """
+            SELECT COUNT(*) FROM conversation_compactions WHERE conversation_id = %s
+            """,
+            (str(conversation_id),),
+        )
+        n = int(rows[0][0]) if rows else 0
+        self.pg.execute(
+            "DELETE FROM conversation_compactions WHERE conversation_id = %s",
+            (str(conversation_id),),
+        )
+        return n
 
     @staticmethod
     def _row(r: tuple[Any, ...]) -> CompactionVersion:

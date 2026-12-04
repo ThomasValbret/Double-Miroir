@@ -177,6 +177,7 @@ jobs:
           pytest -q \
             tests/test_realign_lot_cout.py \
             tests/test_contre_audit_lot7_9_api_cout_prompts.py \
+            tests/test_post_129fac8_cout.py \
             tests/test_realign_lot_memoire.py \
             tests/test_realign_lot_corpus.py \
             tests/test_lot3_usage_cache.py

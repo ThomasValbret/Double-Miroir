@@ -48,9 +48,10 @@ class PostgresJournalStore:
         return int(self._store.next_event_seq(run_id))
 
     def append(self, event: RunEvent) -> RunEvent:
-        self._store.append_event(event)
-        self._cache.setdefault(event.run_id, []).append(event)
-        return event
+        # Chat store reallocates seq inside the same INSERT transaction.
+        stored = self._store.append_event(event)
+        self._cache.setdefault(stored.run_id, []).append(stored)
+        return stored
 
     def list_events(self, run_id: UUID) -> list[RunEvent]:
         events = self._store.list_events(run_id)
@@ -72,7 +73,12 @@ class EventJournal:
         state: RunState | None = None,
         payload: dict | None = None,
     ) -> RunEvent:
-        seq = self._store.next_seq(run_id)
+        # Provisional seq=0 — durable stores assign the real seq atomically
+        # inside append (avoids next_seq→insert races across processes).
+        if isinstance(self._store, InMemoryJournalStore):
+            seq = self._store.next_seq(run_id)
+        else:
+            seq = 0
         event = RunEvent(
             run_id=run_id,
             seq=seq,

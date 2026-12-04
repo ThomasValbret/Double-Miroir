@@ -31,3 +31,7 @@ class IsolationError(DomainError):
 
 class NotFoundError(DomainError):
     """Requested entity does not exist (or is invisible under current ACL)."""
+
+
+class VersionConflictError(DomainError):
+    """Optimistic concurrency conflict on a versioned canvas artifact."""

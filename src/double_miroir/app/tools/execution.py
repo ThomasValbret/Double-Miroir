@@ -133,31 +133,47 @@ def build_execution_tool_stack(
                 blob = ws.resolve(meta["path"]).read_bytes()
             except Exception:  # noqa: BLE001
                 continue
-            try:
-                rec = asset_registrar(
-                    actor=UUID(str(payload.get("profile_id") or ws.profile_id)),
-                    profile_id=UUID(str(payload.get("profile_id") or ws.profile_id)),
-                    filename=meta.get("name") or Path(meta["path"]).name,
-                    content=blob,
-                    content_type=meta.get("mime") or "application/octet-stream",
-                    project_id=(
-                        UUID(str(payload["project_id"]))
-                        if payload.get("project_id")
-                        else ws.project_id
-                    ),
-                    provenance={
-                        "origin": "code.exec",
-                        "run_id": str(ws.run_id),
-                        "workspace_path": meta["path"],
+            last_err: Exception | None = None
+            for attempt in range(3):
+                try:
+                    rec = asset_registrar(
+                        actor=UUID(str(payload.get("profile_id") or ws.profile_id)),
+                        profile_id=UUID(str(payload.get("profile_id") or ws.profile_id)),
+                        filename=meta.get("name") or Path(meta["path"]).name,
+                        content=blob,
+                        content_type=meta.get("mime") or "application/octet-stream",
+                        project_id=(
+                            UUID(str(payload["project_id"]))
+                            if payload.get("project_id")
+                            else ws.project_id
+                        ),
+                        provenance={
+                            "origin": "code.exec",
+                            "run_id": str(ws.run_id),
+                            "workspace_path": meta["path"],
+                            "digest": meta.get("digest"),
+                            "publish_attempt": attempt + 1,
+                        },
+                    )
+                    if hasattr(rec, "to_dict"):
+                        registered.append(rec.to_dict())
+                    elif isinstance(rec, dict):
+                        registered.append(rec)
+                    last_err = None
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_err = exc
+                    continue
+            if last_err is not None:
+                registered.append(
+                    {
+                        "ok": False,
+                        "error": str(last_err),
+                        "path": meta.get("path"),
                         "digest": meta.get("digest"),
-                    },
+                        "publish_failed": True,
+                    }
                 )
-                if hasattr(rec, "to_dict"):
-                    registered.append(rec.to_dict())
-                elif isinstance(rec, dict):
-                    registered.append(rec)
-            except Exception:  # noqa: BLE001
-                continue
         return registered
 
     def _code_exec(payload: dict[str, Any]) -> dict[str, Any]:

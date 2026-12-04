@@ -11,6 +11,8 @@
     pendingAttachments: {}, // id → {filename, parse_status, origin}
     artifacts: [],
     activeArtifactId: null,
+    activeArtifactVersion: null,
+    activeArtifactHash: null,
     railArtifactId: null,
     // Restore before any persist that would wipe the resume key.
     activeRunId: localStorage.getItem("dm_active_run_id") || null,
@@ -45,6 +47,33 @@
       localStorage.removeItem("dm_active_run_id");
       localStorage.removeItem("dm_last_event_seq");
     }
+  }
+
+  function draftKey(conversationId) {
+    return `dm_composer_draft_${conversationId || "none"}`;
+  }
+
+  function saveComposerDraft() {
+    const input = $("#chat-input");
+    if (!input || !state.conversationId) return;
+    const text = String(input.value || "");
+    if (text.trim()) localStorage.setItem(draftKey(state.conversationId), text);
+    else localStorage.removeItem(draftKey(state.conversationId));
+  }
+
+  function restoreComposerDraft() {
+    const input = $("#chat-input");
+    if (!input) return;
+    if (!state.conversationId) {
+      input.value = "";
+      return;
+    }
+    input.value = localStorage.getItem(draftKey(state.conversationId)) || "";
+    if (typeof autosizeChatInput === "function") autosizeChatInput();
+  }
+
+  function clearComposerDraft(conversationId) {
+    localStorage.removeItem(draftKey(conversationId || state.conversationId));
   }
 
   function clearPendingAttachments() {
@@ -281,6 +310,7 @@
         setChatStatus(`Fil ${state.conversationId.slice(0, 8)} · modèle sélectionné ci-dessous`);
         await reattachActiveRun();
         persistWorkspace();
+        restoreComposerDraft();
         await refreshProjectsRail();
         updateComposerProjectLabel();
         return;
@@ -307,6 +337,7 @@
         setChatStatus(`Fil ${state.conversationId.slice(0, 8)}`);
         await reattachActiveRun();
         persistWorkspace();
+        restoreComposerDraft();
         await refreshThreads();
         return;
       }
@@ -320,6 +351,7 @@
     state.activeRunId = null;
     state.lastEventSeq = 0;
     persistWorkspace();
+    restoreComposerDraft();
     $("#chat-log").innerHTML = "";
     setChatStatus(`Nouveau fil ${state.conversationId.slice(0, 8)} · ${project.name || ""}`);
     await refreshThreads();
@@ -925,6 +957,7 @@
       const opt = document.createElement("option");
       opt.value = v.version;
       opt.textContent = `v${v.version} — ${v.summary || ""}`;
+      opt.dataset.hash = v.content_hash || "";
       verSelect.appendChild(opt);
     }
     const target = version || meta.artifact.latest_version;
@@ -933,9 +966,15 @@
     $("#artifact-language").value = meta.artifact.language || "";
     const content = await api(`/artifacts/${id}/content?version=${target}`);
     $("#artifact-editor").value = content.content || "";
+    state.activeArtifactVersion = Number(content.version || target);
+    state.activeArtifactHash = content.content_hash || "";
     $("#artifact-diff").hidden = true;
     $("#artifact-preview").hidden = true;
-    $("#canvas-status").textContent = `Chargé ${meta.artifact.title} v${target}`;
+    const execOut = $("#artifact-exec-out");
+    if (execOut) execOut.hidden = true;
+    const digest = (state.activeArtifactHash || "").slice(0, 12);
+    $("#canvas-status").textContent =
+      `Chargé ${meta.artifact.title} v${target}` + (digest ? ` · ${digest}` : "");
     await refreshArtifacts();
   }
 
@@ -1452,7 +1491,10 @@
     input.style.height = `${Math.min(input.scrollHeight, 192)}px`;
   }
 
-  $("#chat-input")?.addEventListener("input", autosizeChatInput);
+  $("#chat-input")?.addEventListener("input", () => {
+    autosizeChatInput();
+    saveComposerDraft();
+  });
   $("#chat-input")?.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
       ev.preventDefault();
@@ -1488,6 +1530,7 @@
     assistant.appendChild(aBody);
     log.appendChild(assistant);
     input.value = "";
+    clearComposerDraft(state.conversationId);
     autosizeChatInput();
     let posted;
     try {
@@ -1516,6 +1559,7 @@
       await refreshComposerSources();
     } catch (ex) {
       input.value = content;
+      saveComposerDraft();
       autosizeChatInput();
       assistant.remove();
       userEl.remove();
@@ -1587,21 +1631,82 @@
   });
   $("#btn-save-artifact")?.addEventListener("click", async () => {
     if (!state.activeArtifactId) return;
-    await api(`/artifacts/${state.activeArtifactId}/versions`, {
-      method: "POST",
-      json: {
-        content: $("#artifact-editor").value,
-        title: $("#artifact-title").value,
-        language: $("#artifact-language").value,
-        summary: "Edited in canvas",
-      },
-    });
-    await loadArtifact(state.activeArtifactId);
-    $("#canvas-status").textContent = "Nouvelle version enregistrée";
+    try {
+      await api(`/artifacts/${state.activeArtifactId}/versions`, {
+        method: "POST",
+        json: {
+          content: $("#artifact-editor").value,
+          title: $("#artifact-title").value,
+          language: $("#artifact-language").value,
+          summary: "Edited in canvas",
+          base_version: state.activeArtifactVersion,
+          expected_content_hash: state.activeArtifactHash,
+        },
+      });
+      await loadArtifact(state.activeArtifactId);
+      $("#canvas-status").textContent = "Nouvelle version enregistrée";
+    } catch (err) {
+      const msg = String(err && err.message || err);
+      if (/conflict|VersionConflict/i.test(msg)) {
+        $("#canvas-status").textContent =
+          `Conflit de version — rechargez puis réessayez (${msg})`;
+        return;
+      }
+      throw err;
+    }
   });
   $("#artifact-version")?.addEventListener("change", () => {
     if (state.activeArtifactId) {
       loadArtifact(state.activeArtifactId, Number($("#artifact-version").value));
+    }
+  });
+  $("#btn-exec-artifact")?.addEventListener("click", async () => {
+    if (!state.activeArtifactId) return;
+    const ver = Number(state.activeArtifactVersion || $("#artifact-version").value);
+    const hash = state.activeArtifactHash;
+    if (!hash) {
+      $("#canvas-status").textContent = "Digest manquant — rechargez l'artefact";
+      return;
+    }
+    $("#canvas-status").textContent = `Exécution v${ver} (${hash.slice(0, 12)})…`;
+    const data = await api(`/artifacts/${state.activeArtifactId}/exec`, {
+      method: "POST",
+      json: { version: ver, content_hash: hash },
+    });
+    const box = $("#artifact-exec-out");
+    $("#artifact-diff").hidden = true;
+    $("#artifact-preview").hidden = true;
+    if (box) {
+      box.hidden = false;
+      const lines = [
+        `status=${data.status || (data.ok ? "ok" : "failed")}`,
+        `exit=${data.exit_code}`,
+        `version=${data.version} digest=${(data.content_hash || "").slice(0, 12)}`,
+        "--- stdout ---",
+        data.stdout || "",
+        "--- stderr ---",
+        data.stderr || "",
+      ];
+      if (data.error) lines.push(`error: ${data.error}`);
+      if (Array.isArray(data.assets) && data.assets.length) {
+        lines.push("--- assets ---");
+        for (const a of data.assets) {
+          lines.push(
+            `${a.id || a.path || "?"} size=${a.byte_size ?? a.size ?? "?"} digest=${(a.content_hash || a.digest || "").slice(0, 12)}${a.publish_failed ? " PUBLISH_FAILED" : ""}`
+          );
+        }
+      }
+      box.textContent = lines.join("\n");
+    }
+    if (data.status === "unavailable") {
+      $("#canvas-status").textContent =
+        `Indisponible — ${data.error || "backend OS non prouvé"}`;
+    } else if (data.demo_limited) {
+      $("#canvas-status").textContent =
+        `Exécuté (démo limitée) exit=${data.exit_code}`;
+    } else {
+      $("#canvas-status").textContent =
+        `Exécuté v${ver} exit=${data.exit_code}`;
     }
   });
   $("#btn-diff-artifact")?.addEventListener("click", async () => {
@@ -1613,6 +1718,8 @@
     box.hidden = false;
     box.textContent = data.unified || "(aucune différence)";
     $("#artifact-preview").hidden = true;
+    const execOut = $("#artifact-exec-out");
+    if (execOut) execOut.hidden = true;
   });
   $("#btn-preview-artifact")?.addEventListener("click", async () => {
     if (!state.activeArtifactId) return;
@@ -1620,6 +1727,8 @@
     const data = await api(`/artifacts/${state.activeArtifactId}/preview?version=${ver}`);
     const frame = $("#artifact-preview");
     $("#artifact-diff").hidden = true;
+    const execOut = $("#artifact-exec-out");
+    if (execOut) execOut.hidden = true;
     if (data.preview_kind === "html") {
       frame.hidden = false;
       frame.srcdoc = data.content || "";
@@ -1638,10 +1747,13 @@
     const blob = new Blob([data.content || ""], { type: "text/plain;charset=utf-8" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = ($("#artifact-title").value || "artifact") + `.v${ver}.txt`;
+    a.download =
+      data.download_filename ||
+      (($("#artifact-title").value || "artifact") + `.v${ver}.txt`);
     a.click();
     URL.revokeObjectURL(a.href);
-    $("#canvas-status").textContent = `Téléchargé v${ver} (${(data.content || "").length} car.)`;
+    $("#canvas-status").textContent =
+      `Téléchargé ${a.download} (${(data.content || "").length} car.)`;
   });
   $("#btn-restore-artifact")?.addEventListener("click", async () => {
     if (!state.activeArtifactId) return;
@@ -1798,12 +1910,14 @@
             try { state.activeEs.close(); } catch {}
             state.activeEs = null;
           }
+          saveComposerDraft();
           state.conversationId = id;
           if (c.project_id) state.projectId = c.project_id;
           clearPendingAttachments();
           persistWorkspace();
           const msgs = await api(`/conversations/${id}/messages`);
           renderThread(msgs.messages || []);
+          restoreComposerDraft();
           setChatStatus(`Fil ${String(id).slice(0, 8)}`);
           updateComposerProjectLabel();
           await reattachActiveRun();

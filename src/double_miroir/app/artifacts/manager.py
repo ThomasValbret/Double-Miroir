@@ -14,7 +14,7 @@ from double_miroir.adapters.persistence.artifact_store import (
 )
 from double_miroir.adapters.persistence.object_store import ObjectStoreStub
 from double_miroir.domain.entities import Artifact, ArtifactKind, ArtifactVersion
-from double_miroir.domain.errors import IsolationError, NotFoundError
+from double_miroir.domain.errors import IsolationError, NotFoundError, VersionConflictError
 
 
 def _utcnow() -> datetime:
@@ -85,8 +85,23 @@ class ArtifactManager:
         content: str | bytes,
         summary: str = "",
         created_by_run_id: UUID | None = None,
+        base_version: int | None = None,
+        expected_content_hash: str | None = None,
     ) -> ArtifactVersion:
         artifact = self._require(artifact_id, actor)
+        if base_version is not None or expected_content_hash:
+            latest = self.latest(artifact_id, actor=actor)
+            if base_version is not None and int(base_version) != int(latest.version):
+                raise VersionConflictError(
+                    f"canvas version conflict: base={base_version} latest={latest.version}"
+                )
+            if (
+                expected_content_hash
+                and str(expected_content_hash) != str(latest.content_hash)
+            ):
+                raise VersionConflictError(
+                    "canvas content_hash conflict against latest version"
+                )
         data = content.encode("utf-8") if isinstance(content, str) else content
         digest = hashlib.sha256(data).hexdigest()
         next_version = artifact.latest_version + 1

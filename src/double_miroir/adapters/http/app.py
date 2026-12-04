@@ -27,12 +27,23 @@ from double_miroir.domain.errors import (
     IsolationError,
     NotFoundError,
     PolicyDeniedError,
+    VersionConflictError,
 )
 from double_miroir.domain.states import TERMINAL_STATES
 
 
 def _json_error(exc: Exception, status: int) -> JSONResponse:
     return JSONResponse({"error": str(exc), "type": type(exc).__name__}, status_code=status)
+
+
+def _optional_source_ids(body: dict[str, Any]) -> list[str] | None:
+    """Tri-state selection: absent → defaults; ``[]`` → none; list → explicit.
+
+    Empty list must not collapse to ``None`` (that would re-apply project defaults).
+    """
+    if "source_ids" not in body:
+        return None
+    return [str(x) for x in (body.get("source_ids") or [])]
 
 
 def _bearer(request: Request) -> str | None:
@@ -385,7 +396,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
 
             sync_connection_to_gateway(svc.gateway, svc.connections, conn)
         except (KeyError, ValueError, DomainError) as exc:
-            status = 400
+            status = 403 if isinstance(exc, IsolationError) else 400
             return _json_error(exc, status)
         return JSONResponse({"connection": conn.public_dict()}, status_code=201)
 
@@ -672,7 +683,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             sess = _require_session(request, svc)
             rows = svc.workspace.list_conversations(actor=sess.profile_id)
         except DomainError as exc:
-            return _json_error(exc, 401)
+            status = 403 if isinstance(exc, IsolationError) else 401
+            return _json_error(exc, status)
         return JSONResponse(
             {"conversations": [c.model_dump(mode="json") for c in rows]}
         )
@@ -716,12 +728,19 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             attachment_ids = [
                 UUID(str(x)) for x in (body.get("attachment_ids") or [])
             ]
-            source_ids: list[str] = [str(x) for x in (body.get("source_ids") or [])]
-            # Merge selected project attachment sources into the turn (Lot 3/5).
+            # Tri-state: absent → defaults; [] → none; list → explicit.
+            source_ids = _optional_source_ids(body)
+            explicit_sources = source_ids is not None
+            # Merge selected project attachment sources only in defaults mode.
             conv = svc.workspace.get_conversation(conversation_id, actor=sess.profile_id)
-            if conv.project_id is not None and body.get("include_project_sources", True):
+            if (
+                not explicit_sources
+                and conv.project_id is not None
+                and body.get("include_project_sources", True)
+            ):
+                source_ids = []
                 seen = {str(a) for a in attachment_ids}
-                seen_src = set(source_ids)
+                seen_src: set[str] = set()
                 for src in svc.project_sources.list_for_project(
                     actor=sess.profile_id,
                     project_id=conv.project_id,
@@ -739,6 +758,9 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                         seen.add(src.ref_id)
                     except ValueError:
                         continue
+                # Empty project selection → None so service applies selected_ref_ids.
+                if not source_ids:
+                    source_ids = None
             # Texte utilisateur verbatim — pièces typées à part (pas dans le contenu).
             content = body["content"]
             composer_note = None
@@ -760,7 +782,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 parent_run_id=UUID(str(parent_raw)) if parent_raw else None,
                 start_executor=True,
                 attachment_ids=attachment_ids or None,
-                source_ids=source_ids or None,
+                source_ids=source_ids,
                 max_output_tokens=body.get("max_output_tokens"),
             )
         except (KeyError, ValueError, DomainError) as exc:
@@ -817,6 +839,10 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             sess = _require_session(request, svc)
             body = await request.json()
             conn_raw = body.get("connection_id")
+            attachment_ids = [
+                UUID(str(x)) for x in (body.get("attachment_ids") or [])
+            ] or None
+            source_ids = _optional_source_ids(body)
             run, user_msg = svc.edit_and_resend(
                 conversation_id=conversation_id,
                 actor=sess.profile_id,
@@ -827,6 +853,10 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 effort=str(body.get("effort") or "auto"),
                 connection_id=UUID(str(conn_raw)) if conn_raw else None,
                 max_output_tokens=body.get("max_output_tokens"),
+                attachment_ids=attachment_ids,
+                source_ids=source_ids,
+                idempotency_key=body.get("idempotency_key")
+                or request.headers.get("Idempotency-Key"),
                 start_executor=True,
             )
         except (KeyError, ValueError, DomainError) as exc:
@@ -1277,13 +1307,13 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             project_id = UUID(body["project_id"]) if body.get("project_id") else None
             if project_id is not None:
                 svc.workspace.get_project(project_id, actor=sess.profile_id)
-            selected = None
-            if project_id is not None and body.get("use_selected_sources", True):
+            selected = _optional_source_ids(body)
+            if selected is None and project_id is not None and body.get(
+                "use_selected_sources", True
+            ):
                 selected = svc.project_sources.selected_ref_ids(
                     actor=sess.profile_id, project_id=project_id
                 ) or None
-            if body.get("source_ids"):
-                selected = [str(x) for x in body["source_ids"]]
             batch_size = body.get("batch_size")
             report = svc.corpus.synthesize(
                 actor=sess.profile_id,
@@ -2008,6 +2038,9 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         except (ValueError, DomainError) as exc:
             status = 403 if isinstance(exc, IsolationError) else 404
             return _json_error(exc, status)
+        from double_miroir.app.artifacts.code_canvas import download_filename
+
+        fname = download_filename(art.title, art.language, version=ver.version)
         return JSONResponse(
             {
                 "artifact_id": str(artifact_id),
@@ -2017,6 +2050,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 "version": ver.version,
                 "content": blob.decode("utf-8", errors="replace"),
                 "content_hash": ver.content_hash,
+                "download_filename": fname,
             }
         )
 
@@ -2027,11 +2061,19 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             body = await request.json()
             art_before = svc.artifacts.get(artifact_id, actor=sess.profile_id)
             from_version = art_before.latest_version
+            base_raw = body.get("base_version")
+            base_version = int(base_raw) if base_raw is not None else None
+            expected_hash = (
+                str(body.get("expected_content_hash") or body.get("content_hash") or "")
+                or None
+            )
             ver = svc.artifacts.add_version(
                 artifact_id=artifact_id,
                 actor=sess.profile_id,
                 content=str(body.get("content") or ""),
                 summary=str(body.get("summary") or "Edited in canvas"),
+                base_version=base_version,
+                expected_content_hash=expected_hash,
             )
             if body.get("title") or body.get("language") is not None:
                 svc.artifacts.update_meta(
@@ -2056,6 +2098,21 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                         UUID(str(body["message_id"])) if body.get("message_id") else None
                     ),
                 )
+        except VersionConflictError as exc:
+            latest = None
+            try:
+                latest = svc.artifacts.latest(artifact_id, actor=sess.profile_id)
+            except Exception:
+                pass
+            return JSONResponse(
+                {
+                    "error": str(exc),
+                    "type": "VersionConflictError",
+                    "latest_version": latest.version if latest else None,
+                    "latest_content_hash": latest.content_hash if latest else None,
+                },
+                status_code=409,
+            )
         except (ValueError, DomainError) as exc:
             status = 403 if isinstance(exc, IsolationError) else 400
             return _json_error(exc, status)
@@ -2142,6 +2199,34 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             return _json_error(exc, status)
         return JSONResponse(payload)
 
+    async def exec_artifact(request: Request) -> Response:
+        """Execute the frozen displayed canvas version (voluntary, same sandbox as chat)."""
+        artifact_id = UUID(request.path_params["artifact_id"])
+        try:
+            sess = _require_session(request, svc)
+            body = await request.json()
+            version = int(body.get("version") or 0)
+            content_hash = str(body.get("content_hash") or "")
+            out = svc.exec_canvas_version(
+                artifact_id=artifact_id,
+                actor=sess.profile_id,
+                version=version,
+                content_hash=content_hash,
+                network_enabled=bool(body.get("network_enabled", False)),
+            )
+        except VersionConflictError as exc:
+            return JSONResponse(
+                {"error": str(exc), "type": "VersionConflictError"},
+                status_code=409,
+            )
+        except (KeyError, ValueError, DomainError) as exc:
+            status = 403 if isinstance(exc, IsolationError) else 400
+            if isinstance(exc, NotFoundError):
+                status = 404
+            return _json_error(exc, status)
+        code = 200 if out.get("ok") or out.get("status") == "unavailable" else 200
+        return JSONResponse(out, status_code=code)
+
     async def ui_index(_: Request) -> Response:
         # Prefer Vite build; fall back to embedded static SPA.
         dist_index = web_dist / "index.html"
@@ -2159,7 +2244,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
 
     async def create_api_token(request: Request) -> Response:
         try:
-            actor = _require_actor(request, svc)
+            # Minting tokens is a session (SPA settings) action.
+            actor = _require_session(request, svc)
             if actor.kind != "session":
                 return _json_error(
                     DomainError("create api token requires a user session"), 403
@@ -2184,7 +2270,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
 
     async def list_api_tokens(request: Request) -> Response:
         try:
-            actor = _require_actor(request, svc)
+            actor = _require_session(request, svc)
             rows = svc.api_tokens.list_for_profile(actor.profile_id)
         except DomainError as exc:
             return _json_error(exc, 401)
@@ -2193,7 +2279,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
     async def revoke_api_token(request: Request) -> Response:
         token_id = UUID(request.path_params["token_id"])
         try:
-            actor = _require_actor(request, svc)
+            actor = _require_session(request, svc)
             rec = svc.api_tokens.revoke(token_id, actor=actor.profile_id)
         except DomainError as exc:
             status = 403 if isinstance(exc, IsolationError) else 404
@@ -2202,15 +2288,20 @@ def create_app(service: ConversationService | None = None) -> Starlette:
 
     async def v1_create_turn(request: Request) -> Response:
         try:
-            actor = _require_actor(request, svc)
+            actor = _require_api_token(request, svc)
             body = await request.json()
             attachment_ids = [UUID(str(a)) for a in (body.get("attachment_ids") or [])]
-            source_ids: list[UUID | str] = []
-            for raw in body.get("source_ids") or []:
-                try:
-                    source_ids.append(UUID(str(raw)))
-                except ValueError:
-                    source_ids.append(str(raw))
+            # Preserve explicit empty list (none ≠ defaults).
+            source_ids: list[UUID | str] | None
+            if "source_ids" not in body:
+                source_ids = None
+            else:
+                source_ids = []
+                for raw in body.get("source_ids") or []:
+                    try:
+                        source_ids.append(UUID(str(raw)))
+                    except ValueError:
+                        source_ids.append(str(raw))
             conn_raw = body.get("connection_id")
             conv_raw = body.get("conversation_id")
             proj_raw = body.get("project_id")
@@ -2221,7 +2312,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 attachment_ids=attachment_ids or None,
                 conversation_id=UUID(str(conv_raw)) if conv_raw else None,
                 project_id=UUID(str(proj_raw)) if proj_raw else None,
-                source_ids=source_ids or None,
+                source_ids=source_ids,
                 title=body.get("title"),
                 provider=body.get("provider", "mock-alpha"),
                 model=str(body.get("model") or ""),
@@ -2243,7 +2334,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
     async def v1_get_turn(request: Request) -> Response:
         turn_id = UUID(request.path_params["turn_id"])
         try:
-            actor = _require_actor(request, svc)
+            actor = _require_api_token(request, svc)
             wait = request.query_params.get("wait") == "1"
             if wait:
                 # Async wait so other clients can read the journal concurrently.
@@ -2266,7 +2357,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
     async def v1_cancel_turn(request: Request) -> Response:
         turn_id = UUID(request.path_params["turn_id"])
         try:
-            actor = _require_actor(request, svc)
+            actor = _require_api_token(request, svc)
             out = svc.turns.cancel(
                 turn_id, actor=actor.profile_id, api_token=actor.api_token
             )
@@ -2287,11 +2378,14 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         except ValueError:
             return _json_error(DomainError("invalid cursor"), 400)
         try:
-            actor = _require_actor(request, svc)
-            svc.assert_run_access(turn_id, actor=actor.profile_id)
+            actor = _require_api_token(request, svc)
+            # Re-check scopes on the resolved plan (resume must not widen).
+            svc.turns.assert_token_on_resolved(
+                turn_id, actor=actor.profile_id, api_token=actor.api_token
+            )
         except DomainError as exc:
             status = 404 if isinstance(exc, NotFoundError) else 401
-            if isinstance(exc, IsolationError):
+            if isinstance(exc, IsolationError) or "scope" in str(exc).lower():
                 status = 403
             return _json_error(exc, status)
         svc.ensure_executor(turn_id)
@@ -2321,10 +2415,46 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
+    async def v1_turn_file_download(request: Request) -> Response:
+        """Download a turn-linked attachment under the same API-token scopes."""
+        turn_id = UUID(request.path_params["turn_id"])
+        attachment_id = UUID(request.path_params["attachment_id"])
+        try:
+            actor = _require_api_token(request, svc)
+            svc.turns.assert_token_on_resolved(
+                turn_id, actor=actor.profile_id, api_token=actor.api_token
+            )
+            result = svc.turns.structured_result(turn_id, actor=actor.profile_id)
+            allowed = {
+                str(f.get("attachment_id"))
+                for f in (result.get("files") or [])
+                if f.get("attachment_id")
+            }
+            if str(attachment_id) not in allowed:
+                raise IsolationError("attachment not linked to this turn")
+            record, blob = svc.attachments.download(
+                attachment_id, actor=actor.profile_id
+            )
+        except DomainError as exc:
+            status = 403 if isinstance(exc, IsolationError) else 404
+            if isinstance(exc, NotFoundError):
+                status = 404
+            return _json_error(exc, status)
+        return Response(
+            blob,
+            media_type=record.content_type,
+            headers={
+                "Content-Disposition": content_disposition_attachment(record.filename),
+                "X-Content-Hash": record.content_hash,
+                "X-Turn-Id": str(turn_id),
+                "X-Attachment-Version": str(getattr(record, "segment_version", "") or ""),
+            },
+        )
+
     async def patch_attachment_transcript(request: Request) -> Response:
         attachment_id = UUID(request.path_params["attachment_id"])
         try:
-            actor = _require_actor(request, svc)
+            actor = _require_session(request, svc)
             body = await request.json()
             rec = svc.attachments.set_transcript(
                 attachment_id,
@@ -2340,6 +2470,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
     async def v1_audio_speech(request: Request) -> Response:
         """TTS when playable; otherwise honest preview/unavailable (not realtime)."""
         try:
+            # Session (SPA preview) or API token — not a historical chat widen path.
             actor = _require_actor(request, svc)
             body = await request.json()
             text = str(body.get("text") or "").strip()
@@ -2472,6 +2603,11 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/v1/turns/{turn_id}", v1_get_turn, methods=["GET"]),
         Route("/v1/turns/{turn_id}/cancel", v1_cancel_turn, methods=["POST"]),
         Route("/v1/turns/{turn_id}/events", v1_turn_events, methods=["GET"]),
+        Route(
+            "/v1/turns/{turn_id}/files/{attachment_id}/download",
+            v1_turn_file_download,
+            methods=["GET"],
+        ),
         Route("/v1/audio/speech", v1_audio_speech, methods=["POST"]),
         Route("/isolation", isolation_status, methods=["GET"]),
         Route("/corpus/ingest", corpus_ingest, methods=["POST"]),
@@ -2517,6 +2653,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/artifacts/{artifact_id}/diff", diff_artifact, methods=["GET"]),
         Route("/artifacts/{artifact_id}/restore", restore_artifact, methods=["POST"]),
         Route("/artifacts/{artifact_id}/preview", preview_artifact, methods=["GET"]),
+        Route("/artifacts/{artifact_id}/exec", exec_artifact, methods=["POST"]),
         Route("/", ui_index),
     ]
 
@@ -2565,11 +2702,6 @@ class _ActorAuth:
         self.session = session
 
 
-def _require_session(request: Request, svc: ConversationService):
-    """Backward-compatible: returns AuthSession or ActorAuth with same profile_id."""
-    return _require_actor(request, svc)
-
-
 def _require_actor(request: Request, svc: ConversationService) -> _ActorAuth:
     token = _bearer(request)
     if not token:
@@ -2590,6 +2722,24 @@ def _require_actor(request: Request, svc: ConversationService) -> _ActorAuth:
         kind="session",
         session=sess,
     )
+
+
+def _require_session(request: Request, svc: ConversationService) -> _ActorAuth:
+    """SPA / historical routes — session only (API tokens cannot widen here)."""
+    actor = _require_actor(request, svc)
+    if actor.kind == "api_token":
+        raise IsolationError(
+            "application API tokens cannot use historical SPA routes; use /v1/turns"
+        )
+    return actor
+
+
+def _require_api_token(request: Request, svc: ConversationService) -> _ActorAuth:
+    """Dedicated /v1 surface — requires ``dm_live_`` application token."""
+    actor = _require_actor(request, svc)
+    if actor.kind != "api_token" or actor.api_token is None:
+        raise IsolationError("application API token required for /v1/turns")
+    return actor
 
 
 def _secure_cookie() -> bool:

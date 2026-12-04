@@ -183,9 +183,20 @@ def test_deep_research_sources_include_crawl_metadata():
         assert src["uri"] and src["title"] and src["excerpt"]
         assert src["retrieved_at"] and src["span_id"]
         assert src.get("stub") is False
-        # At least one crawled or public hit with citation linkage.
-        cited = [e for e in evidence.list_entries() if e.citation_id]
-        assert cited
+        # Crawl / public metadata preserved on consulted hits.
+        assert any(
+            s.get("family") in {"web_public", "web_crawl"} or s.get("provider")
+            for s in result.sources
+        )
+        # Retrieval is consulted-only; affirmations require evidence.cite.
+        consulted = [e for e in evidence.list_entries() if e.tool_name == "research.deep"]
+        assert consulted
+        assert all(e.citation_id is None for e in consulted)
+        cite = evidence.cite(
+            span_id=consulted[0].span_id,
+            claim="ReAct orchestrator advances checkpoints",
+        )
+        assert cite.claim
     finally:
         set_public_backend(None)
 

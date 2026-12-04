@@ -52,6 +52,12 @@ set -e
 echo "chromium_bin=$CHROME"
 echo "chromium_rc=$chrome_rc"
 echo "chromium_dom_chars=${#DOM}"
+# Settings / chat markers live in the SPA shell (hidden until login).
+if echo "$DOM" | grep -qiE 'settings-connections|btn-configure-model|chat-input|btn-cancel-run'; then
+  echo "chromium_settings_markers=ok"
+else
+  echo "chromium_settings_markers=missing"
+fi
 if echo "$DOM" | grep -qiE 'double.?miroir|login|connexion|password|mot de passe|email'; then
   if [ "$chrome_rc" -eq 124 ]; then
     echo "chromium_status=ok_partial_timeout"

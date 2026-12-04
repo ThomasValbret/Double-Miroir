@@ -130,6 +130,10 @@ class CallPort:
         embedding = 0
         errors = 0
         retries = 0
+        ttfts: list[float] = []
+        latencies: list[float] = []
+        cache_read_total = 0
+        cache_write_total = 0
         for r in self._records:
             by_phase[r.phase] = by_phase.get(r.phase, 0) + 1
             if not r.ok or r.error:
@@ -144,6 +148,38 @@ class CallPort:
                 aux += 1
             elif r.kind == "main" or r.phase.startswith("main"):
                 main += 1
+            if r.ttft_ms is not None:
+                ttfts.append(float(r.ttft_ms))
+            if r.latency_ms is not None:
+                latencies.append(float(r.latency_ms))
+            if r.cache_read_tokens:
+                cache_read_total += int(r.cache_read_tokens)
+            if r.cache_write_tokens:
+                cache_write_total += int(r.cache_write_tokens)
+        local_cache: dict[str, Any] = {}
+        try:
+            from double_miroir.app.cache.local import (
+                EMBED_CACHE,
+                PARSE_CACHE,
+                SUMMARY_CACHE,
+                TOKEN_CACHE,
+            )
+
+            local_cache = {
+                "summary": SUMMARY_CACHE.stats(),
+                "embed": EMBED_CACHE.stats(),
+                "token": TOKEN_CACHE.stats(),
+                "parse": PARSE_CACHE.stats(),
+            }
+        except Exception:
+            local_cache = {}
+
+        def _p50(vals: list[float]) -> float | None:
+            if not vals:
+                return None
+            ordered = sorted(vals)
+            return round(ordered[len(ordered) // 2], 3)
+
         return {
             "calls": len(self._records),
             "main_calls": main,
@@ -153,6 +189,11 @@ class CallPort:
             "retry_calls": retries,
             "cost_usd_total": round(self._cost_usd_total, 8),
             "by_phase": by_phase,
+            "ttft_ms_p50": _p50(ttfts),
+            "latency_ms_p50": _p50(latencies),
+            "cache_read_tokens_total": cache_read_total,
+            "cache_write_tokens_total": cache_write_total,
+            "local_cache": local_cache,
             "records": [r.to_dict() for r in self._records],
         }
 

@@ -1,16 +1,40 @@
-"""Cited search — read tool returning Source / SourceSpan evidence."""
+"""Cited search — limited public web first, local corpus fallback.
+
+Hits are *consulted* receipts only. Affirmations require ``evidence.cite``.
+"""
 
 from __future__ import annotations
 
+import os
 from typing import Any
 from uuid import UUID
 
+from double_miroir.app.research.outcomes import (
+    ResearchOutcome,
+    classify_cited_search_outcome,
+)
 from double_miroir.app.tools.evidence import EvidenceRegister
 from double_miroir.domain.entities import Source, SourceKind, SourceSpan
 from double_miroir.domain.permissions import assert_untrusted_payload
 
 
-# Tiny in-process corpus for demos / tests (not a real web search).
+def _should_attempt_web(backend: Any, *, force: str) -> bool:
+    """Live web is the product default; unit tests stay corpus unless mocked."""
+    if force in {"web", "web_public"}:
+        return True
+    if getattr(backend, "_fetch_fn", None) is not None:
+        return True
+    if not getattr(backend, "allow_network", False):
+        return False
+    if os.environ.get("DM_RESEARCH_OFFLINE", "0") == "1":
+        return False
+    # Pytest without an injected fetch stays offline-deterministic.
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return os.environ.get("DM_CITED_SEARCH_LIVE", "0") == "1"
+    return os.environ.get("DM_CITED_SEARCH_LIVE", "1") != "0"
+
+
+# Tiny in-process corpus for demos / offline fallback (not a live web search).
 DEFAULT_CORPUS: list[dict[str, str]] = [
     {
         "uri": "corpus://architecture/react",
@@ -48,7 +72,6 @@ def _find_match(text: str, query: str) -> tuple[int, int] | None:
     idx = lower.find(q)
     if idx >= 0:
         return idx, idx + len(query)
-    # Fallback: first overlapping token
     for token in q.split():
         idx = lower.find(token)
         if idx >= 0:
@@ -58,16 +81,20 @@ def _find_match(text: str, query: str) -> tuple[int, int] | None:
 
 
 class CitedSearchTool:
-    """Read-only cited search over a local corpus (stub for deep research later)."""
+    """Read-only cited search: limited ``web_public`` then local corpus."""
 
     def __init__(
         self,
         evidence: EvidenceRegister,
         *,
         corpus: list[dict[str, str]] | None = None,
+        prefer_web: bool = True,
+        web_limit: int = 5,
     ) -> None:
         self.evidence = evidence
         self.corpus = corpus if corpus is not None else list(DEFAULT_CORPUS)
+        self.prefer_web = prefer_web
+        self.web_limit = max(1, min(int(web_limit), 8))
 
     def search(
         self,
@@ -77,15 +104,182 @@ class CitedSearchTool:
         profile_id: UUID | None = None,
         project_id: UUID | None = None,
         limit: int = 5,
+        source: str | None = None,
     ) -> dict[str, Any]:
         assert_untrusted_payload({"query": query}, source="search_input")
+        limit = max(1, min(int(limit), 8))
+        force = (source or "").strip().lower()
+
+        if force == "corpus":
+            return self._from_corpus(
+                query,
+                run_id=run_id,
+                profile_id=profile_id,
+                project_id=project_id,
+                limit=limit,
+                engine_down=False,
+                attempted_web=False,
+            )
+
+        if force in {"web", "web_public"} or (self.prefer_web and force != "corpus"):
+            from double_miroir.app.research.web_public import get_public_backend
+
+            backend = get_public_backend()
+            if _should_attempt_web(backend, force=force):
+                web = self._from_web(
+                    query,
+                    run_id=run_id,
+                    profile_id=profile_id,
+                    project_id=project_id,
+                    limit=limit,
+                    backend=backend,
+                )
+                if web.get("hit_count", 0) > 0:
+                    return web
+                if web.get("detail") == "engine_down" and force not in {
+                    "web",
+                    "web_public",
+                }:
+                    return self._from_corpus(
+                        query,
+                        run_id=run_id,
+                        profile_id=profile_id,
+                        project_id=project_id,
+                        limit=limit,
+                        engine_down=True,
+                        attempted_web=True,
+                    )
+                return web
+
+        return self._from_corpus(
+            query,
+            run_id=run_id,
+            profile_id=profile_id,
+            project_id=project_id,
+            limit=limit,
+            engine_down=False,
+            attempted_web=False,
+        )
+
+    def _from_web(
+        self,
+        query: str,
+        *,
+        run_id: UUID | None,
+        profile_id: UUID | None,
+        project_id: UUID | None,
+        limit: int,
+        backend: Any,
+    ) -> dict[str, Any]:
+        engine_down = False
+        public_hits: list[Any] = []
+        try:
+            # Simple cited search: discovery only — no bounded crawl.
+            public_hits = backend.search(
+                query,
+                limit=min(limit, self.web_limit),
+                enrich_pages=True,
+                crawl=False,
+            )
+        except Exception:
+            engine_down = True
+            public_hits = []
+
+        # Distinguish engine failure (no usable response) from an empty SERP.
+        if not public_hits and not engine_down:
+            if not backend.allow_network and backend._fetch_fn is None:  # noqa: SLF001
+                engine_down = True
+            else:
+                try:
+                    status, _ctype, body = backend._get(  # noqa: SLF001
+                        "https://html.duckduckgo.com/html/?q=probe"
+                    )
+                    if status in {0, None} or not body:
+                        engine_down = True
+                except Exception:
+                    engine_down = True
+
+        hits: list[dict[str, Any]] = []
+        for hit in public_hits:
+            text = hit.excerpt or hit.title or ""
+            source = Source(
+                uri=hit.uri,
+                title=hit.title,
+                kind=SourceKind.WEB,
+                profile_id=profile_id,
+                project_id=project_id,
+                retrieved_at=hit.retrieved_at,
+                untrusted=True,
+                metadata={
+                    "query": query,
+                    "provider": hit.provider,
+                    "family": "web_public",
+                    "stub": bool(hit.stub),
+                    "retrieved_at": hit.retrieved_at.isoformat(),
+                },
+            )
+            span = SourceSpan(
+                source_id=source.id,
+                start=0,
+                end=len(text),
+                text=text,
+                locator=f"web_public:{hit.uri}",
+            )
+            entry = self.evidence.record(
+                source=source,
+                span=span,
+                run_id=run_id,
+                tool_name="search.cited",
+                claim="",
+            )
+            hits.append(
+                {
+                    "source_id": str(source.id),
+                    "span_id": str(span.id),
+                    "evidence_id": str(entry.id),
+                    "citation_id": None,
+                    "uri": source.uri,
+                    "title": source.title,
+                    "excerpt": text[:500],
+                    "untrusted": True,
+                    "role": "consulted",
+                    "provider": hit.provider,
+                    "stub": bool(hit.stub),
+                }
+            )
+            if len(hits) >= limit:
+                break
+
+        return self._pack(
+            query=query,
+            hits=hits,
+            backend="web_public",
+            engine_down=engine_down and not hits,
+            detail=(
+                "engine_down"
+                if engine_down and not hits
+                else ("zero_results" if not hits else "ok")
+            ),
+            project_id=project_id,
+        )
+
+    def _from_corpus(
+        self,
+        query: str,
+        *,
+        run_id: UUID | None,
+        profile_id: UUID | None,
+        project_id: UUID | None,
+        limit: int,
+        engine_down: bool,
+        attempted_web: bool,
+    ) -> dict[str, Any]:
         hits: list[dict[str, Any]] = []
         for doc in self.corpus:
             offsets = _find_match(doc["text"], query)
             if offsets is None and query.lower() not in doc["title"].lower():
                 continue
             start, end = offsets if offsets is not None else (0, min(120, len(doc["text"])))
-            # Expand to a readable window around the match.
             window_start = max(0, start - 20)
             window_end = min(len(doc["text"]), end + 80)
             excerpt = doc["text"][window_start:window_end]
@@ -97,7 +291,14 @@ class CitedSearchTool:
                 profile_id=profile_id,
                 project_id=project_id,
                 untrusted=True,
-                metadata={"query": query},
+                metadata={
+                    "query": query,
+                    "family": "corpus",
+                    "provider": "local_corpus",
+                    "stub": False,
+                    "web_attempted": attempted_web,
+                    "engine_down": engine_down,
+                },
             )
             span = SourceSpan(
                 source_id=source.id,
@@ -106,7 +307,6 @@ class CitedSearchTool:
                 text=excerpt,
                 locator=f"chars:{window_start}-{window_end}",
             )
-            # Consulted only — no claim yet. Affirmations require evidence.cite().
             entry = self.evidence.record(
                 source=source,
                 span=span,
@@ -125,13 +325,38 @@ class CitedSearchTool:
                     "excerpt": excerpt,
                     "untrusted": True,
                     "role": "consulted",
+                    "provider": "local_corpus",
+                    "stub": False,
                 }
             )
             if len(hits) >= limit:
                 break
 
-        # Consulted sources ≠ claims. Hits are retrieval receipts; claims only
-        # exist once evidence.cite() creates a citation against a span.
+        detail = "ok"
+        if not hits:
+            detail = "engine_down" if engine_down else "zero_results"
+        elif attempted_web and engine_down:
+            detail = "corpus_fallback_after_engine_down"
+
+        return self._pack(
+            query=query,
+            hits=hits,
+            backend="corpus",
+            engine_down=engine_down and not hits,
+            detail=detail,
+            project_id=project_id,
+        )
+
+    def _pack(
+        self,
+        *,
+        query: str,
+        hits: list[dict[str, Any]],
+        backend: str,
+        engine_down: bool,
+        detail: str,
+        project_id: UUID | None,
+    ) -> dict[str, Any]:
         consulted = [
             {
                 "source_id": h["source_id"],
@@ -142,8 +367,10 @@ class CitedSearchTool:
             }
             for h in hits
         ]
-        claims: list[dict[str, Any]] = []
-        # Observation is always untrusted — even empty results.
+        outcome = classify_cited_search_outcome(
+            hit_count=len(hits),
+            engine_down=engine_down,
+        )
         return {
             "ok": True,
             "untrusted": True,
@@ -152,10 +379,18 @@ class CitedSearchTool:
             "hits": hits,
             "hit_count": len(hits),
             "consulted": consulted,
-            "claims": claims,
+            "claims": [],
+            "backend": backend,
+            "outcome": outcome.value,
+            "detail": detail,
+            "project_scoped": project_id is not None,
             "distinction": {
                 "consulted": "sources/spans actually retrieved",
                 "claims": "affirmations bound to a citation (evidence.cite)",
+                "outcome": (
+                    f"{ResearchOutcome.AUCUNE_SOURCE.value}|{ResearchOutcome.TERMINE.value}"
+                    " (+ detail engine_down|zero_results|ok)"
+                ),
             },
         }
 
@@ -171,6 +406,7 @@ class CitedSearchTool:
                 profile_id=UUID(str(profile_raw)) if profile_raw else None,
                 project_id=UUID(str(project_raw)) if project_raw else None,
                 limit=int(payload.get("limit", 5)),
+                source=str(payload.get("source") or "") or None,
             )
 
         return handler
