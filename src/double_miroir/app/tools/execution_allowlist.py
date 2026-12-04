@@ -26,4 +26,4 @@ CHAT_SUPPORTED_TOOLS: tuple[str, ...] = (
     "research.cancel",
     "files.read",
     "memory.recall",
-) + CODE_ANNOUNCED_TOOLS + ("observation.read",)
+) + CODE_ANNOUNCED_TOOLS + ("observation.read", "agent.delegate")

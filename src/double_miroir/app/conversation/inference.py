@@ -68,6 +68,7 @@ class ChatInferenceConfig:
     enable_debate: bool = False
     # Additional plan/review passes only on explicit deliberation or deep complex turns.
     enable_cognitive_aux: bool = True
+    enable_native_delegation: bool = True
     enable_research_planner: bool = True
     # When False, INTAKE uses heuristics only — no aux complete() calls.
     enable_intake_aux: bool = False
@@ -136,6 +137,7 @@ def config_from_env() -> ChatInferenceConfig:
         enable_debate=_env_flag("DM_ENABLE_DEBATE", False),
         enable_cognitive_aux=False if simple else _env_flag(
             "DM_ENABLE_COGNITIVE_AUX", base.enable_cognitive_aux),
+        enable_native_delegation=False if simple else _env_flag("DM_ENABLE_NATIVE_DELEGATION", base.enable_native_delegation),
         enable_research_planner=False if simple else _env_flag(
             "DM_ENABLE_RESEARCH_PLANNER", base.enable_research_planner),
         enable_intake_aux=enable_intake_aux,
