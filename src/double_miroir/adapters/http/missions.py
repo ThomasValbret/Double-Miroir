@@ -36,6 +36,11 @@ def mission_routes(service, require_session):
                     body = await request.json()
                     result = await run_in_threadpool(svc.drive, actor, mid,
                                                      max_runs=int(body.get("max_runs", 1)))
+                elif action in {"propose", "approve-plan", "specialist", "review"}:
+                    body = await request.json()
+                    method = {"propose": svc.propose, "approve-plan": svc.approve_plan,
+                              "specialist": svc.specialist, "review": svc.review}[action]
+                    result = await run_in_threadpool(method, actor, mid, int(body["revision"]))
                 elif action == "accept":
                     body = await request.json()
                     result = await run_in_threadpool(svc.accept, actor, mid,

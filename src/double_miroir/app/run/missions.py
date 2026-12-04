@@ -9,8 +9,9 @@ from hashlib import sha256
 from typing import Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from double_miroir.app.run.mission_cognition import AuxiliaryCall, MissionCognitionMixin, PlanProposal, validate_dependencies
 from double_miroir.domain.entities import Budget
 from double_miroir.domain.errors import DomainError, IsolationError, NotFoundError, VersionConflictError
 from double_miroir.domain.states import RunState, TERMINAL_STATES
@@ -21,13 +22,20 @@ class Objective(BaseModel):
     task: str = Field(min_length=1, max_length=8000)
     criterion: str = Field(min_length=1, max_length=2000)
     exact_output: str | None = Field(default=None, min_length=1, max_length=4000)
+    depends_on: list[int] = Field(default_factory=list, max_length=15)
+    specialty: Literal["analysis", "research_synthesis", "code_review", "writing"] | None = None
+    text_only: bool = False
 
 
 class MissionSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     conversation_id: UUID
     goal: str = Field(min_length=1, max_length=8000)
-    objectives: list[Objective] = Field(min_length=1, max_length=16)
+    objectives: list[Objective] = Field(default_factory=list, max_length=16)
+    planning_slots: int = Field(default=0, ge=0, le=16)
+    cognition_budget_usd: float = Field(default=0, ge=0, le=50)
+    max_aux_calls: int = Field(default=8, ge=1, le=32)
+    auto_review_text: bool = False
     provider: str = Field(min_length=1, max_length=200)
     model: str = Field(default="", max_length=200)
     connection_id: UUID | None = None
@@ -37,13 +45,26 @@ class MissionSpec(BaseModel):
     seconds_per_run: int = Field(default=600, ge=10, le=3600)
     source_ids: list[UUID] = Field(default_factory=list, max_length=100)
 
+    @model_validator(mode="after")
+    def valid_plan(self):
+        if not self.objectives and not self.planning_slots:
+            raise ValueError("objectives or planning_slots required")
+        if self.planning_slots and (self.objectives or not self.cognition_budget_usd):
+            raise ValueError("planning_slots requires empty objectives and cognitive budget")
+        if self.cognition_budget_usd >= self.max_cost_usd:
+            raise ValueError("cognitive budget must leave execution budget")
+        if (self.auto_review_text or any(o.specialty for o in self.objectives)) and not self.cognition_budget_usd:
+            raise ValueError("cognitive roles require an explicit budget")
+        validate_dependencies(self.objectives)
+        return self
+
 
 class Acquired(BaseModel):
     objective_index: int
     run_id: UUID
     message_id: UUID
     content_hash: str
-    accepted_by: Literal["operator", "exact_output"]
+    accepted_by: Literal["operator", "exact_output", "model_review"]
     note: str = ""
 
 
@@ -56,7 +77,7 @@ class Mission(BaseModel):
     plan_revision: int = 0
     previous_plans: list[list[Objective]] = Field(default_factory=list)
     cursor: int = 0
-    status: Literal["ready", "dispatching", "running", "review", "blocked",
+    status: Literal["planning", "ready", "dispatching", "running", "review", "blocked",
                     "cancelling", "cancelled", "complete"] = "ready"
     active_run_id: UUID | None = None
     dispatch_key: str | None = None
@@ -69,9 +90,11 @@ class Mission(BaseModel):
     bound_model: str
     bound_connection_id: UUID | None = None
     connection_revision: int | None = None
+    auxiliary: list[AuxiliaryCall] = Field(default_factory=list)
+    proposed_plan: PlanProposal | None = None
 
 
-class MissionService:
+class MissionService(MissionCognitionMixin):
     """One explicit dispatch per objective; only an accepted witness advances."""
 
     def __init__(self, service):
@@ -105,6 +128,7 @@ class MissionService:
         admitted = self._transport(spec, actor)
         pack, conn = admitted["pack"], admitted["conn"]
         mission = Mission(profile_id=actor, project_id=conv.project_id, spec=spec,
+                          status="ready" if spec.objectives else "planning",
                           bound_provider=pack.provider, bound_model=pack.model,
                           bound_connection_id=conn.id if conn is not None else None,
                           connection_revision=int(conn.revision) if conn is not None else None)
@@ -195,6 +219,8 @@ class MissionService:
 
     def _dispatch(self, mission: Mission, *, launch: bool) -> Mission:
         self._check_acquired(mission)
+        if self._aux_blocked(mission) or mission.proposed_plan is not None:
+            return mission
         spec = mission.spec
         admitted = self._transport(spec, mission.profile_id)
         pack, conn = admitted["pack"], admitted["conn"]
@@ -202,7 +228,7 @@ class MissionService:
         if (pack.provider, pack.model, conn.id if conn is not None else None, revision) != (
                 mission.bound_provider, mission.bound_model, mission.bound_connection_id, mission.connection_revision):
             return self._save(mission, status="blocked", detail="provider_or_connection_changed")
-        allocation = spec.max_cost_usd / len(spec.objectives)
+        allocation = (spec.max_cost_usd - spec.cognition_budget_usd) / len(spec.objectives)
         if mission.reserved_cost_usd + allocation > spec.max_cost_usd + 1e-9:
             return self._save(mission, status="blocked", detail="mission_budget_exhausted")
         # No retry of an unlinked reservation. A crash before command commit
@@ -216,6 +242,8 @@ class MissionService:
                 content=self._prompt(reserved), provider=spec.provider, model=spec.model,
                 connection_id=spec.connection_id, effort=spec.effort,
                 source_ids=list(spec.source_ids), idempotency_key=reserved.dispatch_key,
+                mission_advice=self._specialist_advice(reserved),
+                route=f"mission:{reserved.id}:{reserved.cursor}:{reserved.plan_revision}",
                 budget=Budget(max_cost_usd=allocation, max_steps=spec.steps_per_run,
                               max_duration_seconds=spec.seconds_per_run),
                 start_executor=False)
@@ -258,7 +286,18 @@ class MissionService:
 
     def tick(self, actor: UUID, mission_id: UUID, *, launch: bool = True) -> Mission:
         mission = self.get(actor, mission_id)
+        if mission.status == "planning":
+            if mission.proposed_plan is None and not self._attempt(mission, "plan") and not self._aux_blocked(mission):
+                return self.propose(actor, mission_id, mission.revision)
+            return mission
         if mission.status == "ready":
+            if mission.proposed_plan is not None or self._aux_blocked(mission):
+                return mission
+            obj = mission.spec.objectives[mission.cursor]
+            if obj.specialty and not self._attempt(mission, "specialist") and len(mission.auxiliary) < mission.spec.max_aux_calls:
+                mission = self.specialist(actor, mission_id, mission.revision)
+                if self._aux_blocked(mission) or mission.status != "ready":
+                    return mission
             return self._dispatch(mission, launch=launch)
         if mission.status == "dispatching":
             command = self.store.get_command(mission.dispatch_key)
@@ -281,7 +320,12 @@ class MissionService:
                 self.service.ensure_executor(run.id)
             return mission
         if mission.status == "review":
-            return self._review_exact(mission)
+            if self._aux_blocked(mission):
+                return mission
+            mission = self._review_exact(mission)
+            if mission.status == "review":
+                return self._maybe_review(mission)
+            return mission
         if mission.status != "running":
             return mission
         run = self._run(mission, mission.active_run_id)
@@ -305,7 +349,19 @@ class MissionService:
                               settled_cost_usd=actual)
         review = self._save(mission, status="review", settled_cost_usd=actual,
                             detail="awaiting_criterion_validation")
-        return self._review_exact(review)
+        review = self._review_exact(review)
+        return self._maybe_review(review) if review.status == "review" else review
+
+    def _maybe_review(self, mission):
+        if self._aux_blocked(mission):
+            return mission
+        if (mission.spec.auto_review_text and mission.spec.objectives[mission.cursor].text_only
+                and not self._attempt(mission, "review") and len(mission.auxiliary) < mission.spec.max_aux_calls):
+            run = self._run(mission, mission.active_run_id)
+            message = self._message(mission, run)
+            if message is not None and len(message.content) <= 12000 and self._pure_text_witness(run, message):
+                return self.review(mission.profile_id, mission.id, mission.revision)
+        return self._accept_review_if_authorized(mission)
 
     def drive(self, actor: UUID, mission_id: UUID, *, max_runs: int = 1) -> Mission:
         """Bounded synchronous driver. No detached scheduler, no implicit retries."""
@@ -328,6 +384,8 @@ class MissionService:
 
     def accept(self, actor: UUID, mission_id: UUID, revision: int, note: str) -> Mission:
         mission = self.get(actor, mission_id)
+        if self._aux_blocked(mission):
+            raise DomainError("Uncertain auxiliary call; reconcile before acceptance")
         if mission.revision != revision or mission.status != "review":
             raise VersionConflictError("Mission is not at the requested review")
         if not note.strip() or len(note) > 4000:
@@ -343,15 +401,26 @@ class MissionService:
 
     def revise(self, actor: UUID, mission_id: UUID, revision: int, objectives: list[Objective]) -> Mission:
         mission = self.get(actor, mission_id)
-        if mission.revision != revision or mission.status != "ready":
-            raise VersionConflictError("Only a current ready mission may be revised")
+        if mission.revision != revision or mission.status not in {"ready", "planning"}:
+            raise VersionConflictError("Only a current ready or planning mission may be revised")
+        if mission.status == "planning":
+            if self._aux_blocked(mission):
+                raise DomainError("Uncertain auxiliary call; reconcile before revision")
+            if len(objectives) != mission.spec.planning_slots:
+                raise DomainError("Manual plan must preserve authorized slot count")
+            plan = MissionSpec.model_validate({**mission.spec.model_dump(),
+                "planning_slots": 0, "objectives": objectives})
+            return self._save(mission, spec=plan, status="ready", proposed_plan=None,
+                              plan_revision=mission.plan_revision + 1)
         if len(objectives) != len(mission.spec.objectives) - mission.cursor:
             raise DomainError("Replace only pending objectives, without increasing the budget")
         if len(mission.previous_plans) >= 16:
             raise DomainError("Plan revision limit reached")
-        plan = mission.spec.model_copy(update={"objectives": [*mission.spec.objectives[:mission.cursor], *objectives]})
+        if self._aux_blocked(mission):
+            raise DomainError("Uncertain auxiliary call; reconcile before revision")
+        plan = MissionSpec.model_validate({**mission.spec.model_dump(), "objectives": [*mission.spec.objectives[:mission.cursor], *objectives]})
         return self._save(mission, spec=plan, plan_revision=mission.plan_revision + 1,
-                          previous_plans=[*mission.previous_plans, mission.spec.objectives])
+                          previous_plans=[*mission.previous_plans, mission.spec.objectives], proposed_plan=None)
 
     def cancel(self, actor: UUID, mission_id: UUID) -> Mission:
         mission = self.get(actor, mission_id)
