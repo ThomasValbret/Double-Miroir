@@ -74,16 +74,26 @@ class PromptCompiler:
         project: Project | None,
         history: Sequence[Message],
         current_message: str,
+        adaptation_version: str = "1",
+        adaptation_fingerprint: str | None = None,
     ) -> PromptPackage:
         layers: list[InstructionVersion] = []
 
         layers.append(self.registry.get_by_key(InstructionLayer.PLATFORM, "platform:1"))
 
+        adapt_body = provider_adaptation or ""
+        adapt_ver = (adaptation_version or "1").strip() or "1"
+        if adaptation_fingerprint:
+            adapt_fp = adaptation_fingerprint
+        else:
+            adapt_fp = hashlib.sha256(
+                f"{provider}:{model}:{adapt_ver}:{adapt_body}".encode()
+            ).hexdigest()[:16]
         layers.append(
             self.registry.ensure(
                 layer=InstructionLayer.PROVIDER,
-                version=f"provider:{provider}:{model}:1",
-                content=provider_adaptation,
+                version=f"provider:{provider}:{model}:adapt-{adapt_ver}-{adapt_fp}",
+                content=adapt_body,
             )
         )
 

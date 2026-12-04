@@ -720,3 +720,112 @@ def measure_vector_vs_lexical(
         "live_qualification": "open" if stub_embed else ("passed" if wire else "open"),
         "details": details,
     }
+
+
+def measure_semantic_recall_witness(
+    *,
+    docs: list[tuple[str, str]],
+    cases: list[dict[str, Any]],
+    forgotten_ids: set[str] | None = None,
+    embed_fn: Callable[[str], list[float]] | None = None,
+) -> dict[str, Any]:
+    """Mixed witness for §11.3: paraphrases, homonyms, off-topic, forget, correction.
+
+    Each case: ``{kind, query, expected_id?}`` where ``expected_id`` may be
+    ``None`` (must miss) or a doc id. Forgotten ids are excluded from both
+    lexical and vector candidates. Hash stub never authorizes wiring.
+    """
+    forgotten = set(forgotten_ids or ())
+    active = [(doc_id, text) for doc_id, text in docs if doc_id not in forgotten]
+    paraphrase = [
+        (str(c["query"]), str(c["expected_id"]))
+        for c in cases
+        if c.get("kind") == "paraphrase" and c.get("expected_id")
+    ]
+    if paraphrase:
+        base = measure_vector_vs_lexical(
+            docs=active, paraphrase_queries=paraphrase, embed_fn=embed_fn
+        )
+    else:
+        base = {
+            "lexical_recall": 0.0,
+            "vector_recall": 0.0,
+            "gain": 0.0,
+            "vector_false_positives": 0,
+            "wire_vector": False,
+            "reason": "Témoin mixte sans paraphrases — conserver lexical.",
+            "embedding_model": "local_hash_64" if embed_fn is None else "custom",
+            "live_qualification": "open",
+            "details": [],
+        }
+
+    from double_miroir.app.corpus.service import tokenize
+    from double_miroir.app.embeddings.service import cosine, local_hash_embedding
+
+    stub_embed = embed_fn is None
+    embed = embed_fn or (lambda t: local_hash_embedding(t, dims=64))
+
+    def lexical_hit(query: str, text: str) -> bool:
+        q = set(tokenize(query))
+        t = set(tokenize(text))
+        if not q:
+            return False
+        return len(q & t) / len(q) >= 0.5
+
+    doc_vecs = [(doc_id, text, embed(text)) for doc_id, text in active]
+    by_kind: dict[str, list[dict[str, Any]]] = {}
+    for case in cases:
+        kind = str(case.get("kind") or "other")
+        query = str(case.get("query") or "")
+        expected = case.get("expected_id")
+        lex_matches = [
+            doc_id for doc_id, text in active if lexical_hit(query, text)
+        ]
+        qv = embed(query)
+        ranked = sorted(
+            ((doc_id, cosine(qv, vec)) for doc_id, _text, vec in doc_vecs),
+            key=lambda x: x[1],
+            reverse=True,
+        )
+        top_id = ranked[0][0] if ranked else None
+        if expected is None:
+            lex_ok = not lex_matches
+            vec_ok = top_id is None or (ranked and ranked[0][1] <= 0.2)
+        else:
+            lex_ok = expected in lex_matches and str(expected) not in forgotten
+            vec_ok = top_id == expected
+        row = {
+            "kind": kind,
+            "query": query,
+            "expected": expected,
+            "lexical_ok": lex_ok,
+            "vector_ok": vec_ok,
+            "lexical_hits": lex_matches,
+            "vector_top": top_id,
+        }
+        by_kind.setdefault(kind, []).append(row)
+
+    kind_summary = {
+        kind: {
+            "n": len(rows),
+            "lexical_pass": sum(1 for r in rows if r["lexical_ok"]),
+            "vector_pass": sum(1 for r in rows if r["vector_ok"]),
+        }
+        for kind, rows in by_kind.items()
+    }
+    # Hash stub is never a semantic label; wire only from paraphrase gain.
+    wire = bool(base.get("wire_vector")) and not stub_embed
+    return {
+        **base,
+        "wire_vector": wire,
+        "embedding_model": "local_hash_64" if stub_embed else base.get("embedding_model"),
+        "semantic_label": False if stub_embed else True,
+        "forgotten_excluded": sorted(forgotten),
+        "kinds": kind_summary,
+        "cases": [row for rows in by_kind.values() for row in rows],
+        "reason": (
+            base.get("reason")
+            if paraphrase
+            else "Témoin mixte sans paraphrases — conserver lexical."
+        ),
+    }

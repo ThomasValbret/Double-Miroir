@@ -86,7 +86,7 @@ CLAIM_VERIFY_V1 = _t(
     """\
 Évalue les affirmations proposées uniquement à partir des passages autorisés qui leur sont associés. Pour chaque affirmation, rends son ID, les IDs et révisions des passages examinés, un verdict supported, partial, contradictory ou insufficient, et une raison courte liée aux mots du passage. Vérifie unités, portée, dates et négations. Rends le JSON du schéma. Évite toute correction fondée sur une source qui ne figure pas dans l’entrée.
 """,
-    target="app/conversation/service.py",
+    target="app/corpus/phases.py",
 )
 
 # --- 9.2 Classifier ----------------------------------------------------------
@@ -181,7 +181,7 @@ CORPUS_SELECT_V1 = _t(
     """\
 Repère dans les passages autorisés ce qui répond à la question précise. Pour chaque observation retenue, rends le passage exact, son identifiant et sa révision, le critère auquel il répond et la limite éventuelle. Distingue observation directe, inférence et contradiction. Si les passages ne suffisent pas, indique le critère qui reste sans preuve. Utilise les identifiants fournis exclusivement.
 """,
-    target="app/corpus/service.py",
+    target="app/corpus/phases.py",
 )
 
 CORPUS_BATCH_V1 = _t(
@@ -190,7 +190,7 @@ CORPUS_BATCH_V1 = _t(
     """\
 Traite chaque document ou segment qui t’est affecté. Pour chacun, rends son identifiant et sa révision, le critère traité, les observations pertinentes, les citations, et le motif d’absence ou d’insuffisance si applicable. Garde les chiffres, unités, dates, entités et cas contradictoires. Indique ce qui reste à lire lorsque le document ne peut être achevé sous le budget. Les statuts d’ingestion et de lecture viennent des données de travail fournies.
 """,
-    target="app/corpus/service.py",
+    target="app/corpus/phases.py",
 )
 
 CORPUS_SYNTH_V1 = _t(
@@ -199,7 +199,36 @@ CORPUS_SYNTH_V1 = _t(
     """\
 Réponds aux critères de l’utilisateur à partir des observations consolidées et autorisées. Associe chaque résultat significatif à ses passages probants. Signale les désaccords qui changent l’interprétation et l’effet des documents en attente ou illisibles. Utilise la couverture calculée par le harnais pour qualifier l’étendue du travail. Quand la demande exige un calcul, appuie le total sur le résultat de calcul vérifié. Donne une conclusion proportionnée au corpus effectivement traité.
 """,
-    target="app/corpus/service.py",
+    target="app/corpus/phases.py",
+)
+
+# --- 10.F Deep research plan -------------------------------------------------
+
+RESEARCH_PLAN_V1 = _t(
+    "research.plan",
+    "10.1.0",
+    """\
+Établis un plan de recherche borné pour la question. Pour chaque axe : intitulé, requête concrète, famille de sources (corpus|web|connector|web_public), lacune couverte, et critère d’arrêt local. N’invente pas de sources. Respecte le budget (max requêtes / familles). Si le harnais fournit déjà un plan déterministe, complète seulement les axes manquants sans dupliquer.
+
+Rends uniquement un objet JSON :
+{{"axes":[{{"label":str,"query":str,"family":str,"gap":str,"stop":str}}],"mode":"host|llm","notes":str}}
+
+QUESTION : {question}
+FAMILLES : {families}
+PLAN_HOTE : {host_plan}
+""",
+    target="app/research/sources.py",
+)
+
+# --- 10.G Médias (hôte) ------------------------------------------------------
+
+MEDIA_EVIDENCE_V1 = _t(
+    "media.evidence",
+    "10.2.0",
+    """\
+Structure les preuves multimédias pour le modèle : segments localisés, zones vides ou incertaines explicites, statut moteur (ok|empty|stub|unavailable|preview|transcribed). N’invente aucun glyphe ni parole. Les permissions et la validation restent côté hôte.
+""",
+    target="app/modalities/evidence.py",
 )
 
 # --- 9.8 Title / suggestions / debate ----------------------------------------
@@ -249,10 +278,24 @@ CATALOG: dict[str, PromptTemplate] = {
         CORPUS_SELECT_V1,
         CORPUS_BATCH_V1,
         CORPUS_SYNTH_V1,
+        RESEARCH_PLAN_V1,
+        MEDIA_EVIDENCE_V1,
         TITLE_V1,
         SUGGESTIONS_V1,
         DEBATE_V1,
     )
+}
+
+
+# Phase map A–G for audits / recettes (id → catalog template id).
+PHASE_MAP: dict[str, tuple[str, ...]] = {
+    "A": ("system.main", "system.tool_loop"),
+    "B": ("intake.classify", "intake.rewrite"),
+    "C": ("memory.extract",),
+    "D": ("compaction.full", "compaction.delta"),
+    "E": ("corpus.select", "corpus.batch", "corpus.synthesize", "verify.claims"),
+    "F": ("research.plan", "system.tool_loop"),
+    "G": ("media.evidence", "postprocess.title", "postprocess.suggestions", "postprocess.debate"),
 }
 
 

@@ -49,7 +49,7 @@ class RemoteAdapterStatus:
     detail: str
     scopes: list[str] = field(default_factory=list)
     live_qualification: str = "closed"  # open | closed | passed
-    mode: str = "live"  # live | fixtures
+    mode: str = "live"  # live | fixtures | unconfigured
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -316,11 +316,12 @@ class DriveReadAdapter:
                 auth_present=False,
                 detail=(
                     "GOOGLE_DRIVE_TOKEN / GOOGLE_API_KEY absents — "
-                    "Drive non qualifié ; statut live ouvert si besoin produit."
+                    "Drive non qualifié (pas de protocole fixture) ; "
+                    "étape live restante si besoin produit."
                 ),
                 scopes=["drive.files.readonly"],
                 live_qualification="open",
-                mode="fixtures",
+                mode="unconfigured",
             )
         return RemoteAdapterStatus(
             provider="drive",

@@ -4,6 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from double_miroir.app.prompt.catalog import MEDIA_EVIDENCE_V1
+
+
+def media_evidence_meta() -> dict[str, str]:
+    """Catalog fingerprint for host-structured multimodal evidence (phase G)."""
+    return MEDIA_EVIDENCE_V1.meta()
+
 
 def format_ocr_evidence(
     *,
@@ -67,6 +74,11 @@ def format_ocr_evidence(
             f"(OCR {status}: ne pas inventer de texte ; "
             "répondre d’après vision native si fournie, sinon signaler le manque.)"
         )
+    meta = media_evidence_meta()
+    lines.append(
+        f"(catalog {meta['prompt_id']}@{meta['prompt_version']} "
+        f"fp={meta['prompt_fingerprint']})"
+    )
     return "\n".join(lines)
 
 

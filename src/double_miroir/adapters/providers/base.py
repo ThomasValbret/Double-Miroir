@@ -51,6 +51,23 @@ class CompatibilityPack:
     supported_tools: tuple[str, ...] = ()
     error_rate: float = 0.0
     available: bool = True
+    # Version the provider adaptation text independently of model id.
+    adaptation_version: str = "1"
+
+    def adaptation_fingerprint(self) -> str:
+        import hashlib
+
+        body = self.prompt_adaptation or ""
+        payload = f"{self.provider}:{self.model}:{self.adaptation_version}:{body}"
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+    def adaptation_meta(self) -> dict[str, str]:
+        return {
+            "adaptation_version": self.adaptation_version,
+            "adaptation_fingerprint": self.adaptation_fingerprint(),
+            "provider": self.provider,
+            "model": self.model,
+        }
 
 
 @dataclass(frozen=True)
