@@ -427,3 +427,6 @@ button:disabled { opacity:.5; cursor:not-allowed; }
   .composer-controls select { max-width:none; }
   .canvas-editor-pane .row > input { min-width:0; max-width:100%; }
 }
+
+#chat-run-inspector { margin-bottom:.75rem; }
+#chat-run-inspector .row { justify-content:space-between; }

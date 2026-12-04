@@ -946,6 +946,52 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             return _json_error(exc, status)
         return JSONResponse(run.model_dump(mode="json"))
 
+    async def inspect_chat_run(request: Request) -> Response:
+        """Owner-only read of recorded run metrics; no executor or prompt retrieval."""
+        try:
+            sess = _require_session(request, svc)
+            rid = UUID(request.path_params["run_id"])
+            run = svc.get_run(rid)
+            if run.profile_id != sess.profile_id:
+                raise IsolationError("Run inspection is owner-only")
+            events = svc.events_since(rid)
+        except (ValueError, DomainError) as exc:
+            return _json_error(exc, 403 if isinstance(exc, IsolationError) else
+                               404 if isinstance(exc, NotFoundError) else 401)
+        contexts, usage, trace = [], [], []
+        for event in events:
+            data = event.payload
+            kind = event.event_type
+            if kind == "run.context_assembled":
+                manifest = data.get("manifest") or {}
+                gen = manifest.get("generation") or {}
+                contexts.append({
+                    "request_hash": data.get("provider_request_hash"),
+                    "blocks": manifest.get("blocks"),
+                    "memory_hits": data.get("memory_hits"),
+                    "history_blocks": data.get("history_blocks"),
+                    "body_chars": manifest.get("body_chars"),
+                    "generation": {k: v for k, v in gen.items()
+                        if k in {"window","input_tokens","output_tokens","reserve","fits",
+                                 "effective_ceiling","requested_output","adjustment_reason",
+                                 "measure_quality","ceiling_source","provider_max_output"}},
+                })
+            elif kind == "run.usage":
+                usage.append({k: v for k, v in data.items() if k in {
+                    "kind","purpose","provider","model","input_tokens","output_tokens",
+                    "reflection_tokens","cache_read_tokens","cache_write_tokens",
+                    "cost_usd","quality","latency_ms","ttft_ms"}})
+            elif kind in {"agent.route","agent.delegated","agent.result","tool.observation",
+                          "cognition.selected","cognition.pass_finished","run.completion_outcome"}:
+                trace.append({"seq":event.seq,"type":kind, **{
+                    k:v for k,v in data.items() if k in {"strategy","method","phase",
+                        "status","role","tool","ok","refused","outcome","finish_reason","count"}}})
+        return JSONResponse({"run_id":str(rid),"state":run.state.value,
+            "provider":run.provider,"model":run.model,
+            "budget":run.budget.model_dump(mode="json"),
+            "contexts":contexts[-16:],"usage":usage[-64:],"usage_count":len(usage),
+            "trace":trace[-100:],"trace_count":len(trace)})
+
     async def stream_events(request: Request) -> Response:
         run_id = UUID(request.path_params["run_id"])
         cursor_raw = request.query_params.get("cursor") or request.headers.get(
@@ -2601,6 +2647,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         ),
         *mission_routes(svc, _require_session),
         Route("/runs/{run_id}", get_run),
+        Route("/runs/{run_id}/inspect", inspect_chat_run, methods=["GET"]),
         Route("/runs/{run_id}/events", stream_events),
         Route("/runs/{run_id}/cancel", cancel_run, methods=["POST"]),
         Route("/runs/{run_id}/resume", resume_run, methods=["POST"]),

@@ -184,7 +184,10 @@
     $("#view-app").hidden = false;
   }
   function showLogin() {
-    clearAgenticStatus();
+    clearAgenticStatus(); inspectionSeq++;
+    $("#chat-run-inspector").hidden=true; $("#chat-run-inspector-body").textContent="";
+    $("#citation-panel").hidden=true; $("#citation-body").textContent="";
+    if(state.activeEs){state.activeEs.close();state.activeEs=null;}
     window.DMMissions?.reset();
     activateTab("overview");
     $("#view-login").hidden = false;
@@ -205,13 +208,13 @@
   }
 
   async function reattachActiveRun() {
-    const runId = localStorage.getItem("dm_active_run_id") || state.activeRunId;
+    const runId = state.activeRunId || localStorage.getItem("dm_active_run_id");
     if (!runId || !state.conversationId) return;
     try {
       const run = await api(`/runs/${runId}`);
       // Wrong conversation: do not paint late events onto the current thread.
       if (run?.conversation_id && run.conversation_id !== state.conversationId) {
-        return;
+        state.activeRunId=null; state.lastEventSeq=0; persistWorkspace(); return;
       }
       const st = String(run?.state || "").toUpperCase();
       if (!run || TERMINAL_RUN_STATES.includes(st)) {
@@ -296,6 +299,10 @@
 
     if (!forceNew && state.conversationId) {
       try {
+        const listed = await api("/conversations");
+        const actual = (listed.conversations||[]).find(x=>x.id===state.conversationId);
+        if(!actual)throw new Error("Fil inaccessible");
+        state.projectId = actual.project_id || null;
         const msgs = await api(`/conversations/${state.conversationId}/messages`);
         renderThread(msgs.messages || []);
         setChatStatus(`Fil ${state.conversationId.slice(0, 8)} · modèle sélectionné ci-dessous`);
@@ -303,10 +310,11 @@
         persistWorkspace();
         restoreComposerDraft();
         await refreshProjectsRail();
+        await refreshThreads();
         updateComposerProjectLabel();
         return;
       } catch {
-        state.conversationId = null;
+        state.conversationId = null; state.activeRunId=null; state.lastEventSeq=0; persistWorkspace();
         // Keep projectId — do not silently jump to Personal.
       }
     }
@@ -481,6 +489,8 @@
   }
 
   function renderThread(messages) {
+    $("#chat-run-inspector").hidden = true;
+    $("#citation-panel").hidden = true;
     if (state.agenticConversation !== state.conversationId) clearAgenticStatus();
     const log = $("#chat-log");
     log.innerHTML = "";
@@ -566,7 +576,7 @@
     });
     save.addEventListener("click", async () => {
       const content = ta.value.trim();
-      if (!content) return;
+      if (!content || state.sending || state.activeRunId || state.switching) return;
       setChatError("");
       try {
         const sel = composerSelection();
@@ -988,6 +998,40 @@
     document.querySelector(".chat-layout").classList.remove("with-rail");
   }
 
+  let inspectionSeq = 0;
+  $("#chat-run-inspector-close")?.addEventListener("click", () => {
+    inspectionSeq++; $("#chat-run-inspector").hidden = true;
+  });
+  async function inspectChatRun(runId) {
+    const seq = ++inspectionSeq, token = state.token, conversation = state.conversationId;
+    try {
+      const row = await api("/runs/"+encodeURIComponent(runId)+"/inspect");
+      if(seq !== inspectionSeq || token !== state.token || conversation !== state.conversationId)return;
+      const b=row.budget || {};
+      const lines=[row.provider+" / "+row.model, "État : "+row.state,
+        "Coût estimé : "+Number(b.cost_usd_used||0).toFixed(6)+" $ / "+b.max_cost_usd+" $",
+        "Étapes : "+b.steps_used+" / "+b.max_steps,"","Contexte initial (métadonnées enregistrées)"];
+      for(const x of row.contexts||[]){
+        const g=x.generation||{};
+        lines.push("Entrée estimée : "+(g.input_tokens??"non mesurée")+" tokens",
+          "Sortie effective : "+(g.output_tokens??"non mesurée")+" tokens",
+          "Fenêtre : "+(g.window??"inconnue")+" · "+(g.measure_quality||""),
+          "Blocs : "+x.blocks+" · mémoires : "+x.memory_hits+" · historique : "+x.history_blocks,
+          "Empreinte : "+(x.request_hash||"indisponible"));
+        if(g.adjustment_reason)lines.push("Ajustement : "+g.adjustment_reason);
+      }
+      lines.push("","Appels enregistrés ("+row.usage_count+")");
+      for(const u of row.usage||[])lines.push([u.purpose||u.kind,u.model,"in="+(u.input_tokens??"?"),
+        "out="+(u.output_tokens??"?"),"cache="+(u.cache_read_tokens??"?"),
+        u.cost_usd==null?"coût inconnu":u.cost_usd+" $",u.latency_ms==null?"":u.latency_ms+" ms",u.quality].filter(Boolean).join(" · "));
+      lines.push("","Décisions et outils ("+row.trace_count+")");
+      for(const e of row.trace||[])lines.push([e.seq,e.type,e.strategy,e.method,e.phase,e.role,e.tool,e.status,e.outcome,e.finish_reason,e.refused?"refusé":e.ok===false?"échec":e.ok===true?"ok":""].filter(Boolean).join(" · "));
+      $("#chat-run-inspector-body").textContent=lines.join("\n");
+      $("#chat-run-inspector").hidden=false;
+      $("#chat-run-inspector").scrollIntoView({block:"nearest"});
+    } catch(ex){if(seq===inspectionSeq&&token===state.token&&conversation===state.conversationId)setChatError(ex.message);}
+  }
+
   function renderAssistantContent(el, text, refs, citations, message) {
     el.innerHTML = "";
     const body = document.createElement("div");
@@ -1027,6 +1071,8 @@
       regen.className = "ghost";
       regen.textContent = "Régénérer";
       regen.addEventListener("click", async () => {
+        if(state.sending||state.activeRunId||state.switching)return;
+        state.sending=true; regen.disabled=true;
         setChatError("");
         try {
           const sel = composerSelection();
@@ -1054,9 +1100,14 @@
           await followRunStream(posted, { skipOptimisticUser: true, regenerated: true });
         } catch (ex) {
           setChatError(String(ex.message || ex));
-        }
+        } finally {state.sending=false;regen.disabled=false;}
       });
       actions.appendChild(regen);
+      if (message.run_id) {
+        const inspect = document.createElement("button"); inspect.type="button"; inspect.className="ghost";
+        inspect.textContent="Diagnostic du tour"; inspect.addEventListener("click",()=>inspectChatRun(message.run_id));
+        actions.appendChild(inspect);
+      }
       if (message.lineage_kind) {
         const meta = document.createElement("span");
         meta.className = "msg-meta";
@@ -1575,7 +1626,7 @@
     e.preventDefault();
     const input = $("#chat-input");
     const content = input.value.trim();
-    if (!content || !state.conversationId || state.sending || state.activeRunId) return;
+    if (!content || !state.conversationId || state.sending || state.switching || state.activeRunId) return;
     let max_output_tokens;
     try { max_output_tokens = resolveComposerCeiling(); }
     catch (ex) { setChatError(ex.message); return; }
@@ -1954,7 +2005,9 @@
     }
   });
 
+  let threadQuerySeq = 0;
   async function refreshThreads(q = "") {
+    const seq=++threadQuerySeq, token=state.token;
     const ul = $("#threads-list");
     if (!ul) return;
     ul.innerHTML = "";
@@ -1971,12 +2024,17 @@
           project_id: c.project_id,
         }));
       }
+      if(seq!==threadQuerySeq||token!==state.token)return;
       for (const c of rows) {
         const li = document.createElement("li");
         const id = c.conversation_id || c.id;
         li.innerHTML = `<button type="button" class="ghost">${escapeHtml(c.title || id.slice(0, 8))}</button>`;
         li.querySelector("button").addEventListener("click", async () => {
-          if (state.sending || state.activeRunId) { setChatError("Terminez le run avant de changer de fil."); return; }
+          if (state.sending || state.activeRunId || state.switching) { setChatError("Terminez le run avant de changer de fil."); return; }
+          state.switching=true;
+          try {
+          const msgs = await api(`/conversations/${id}/messages`);
+          if(token!==state.token)return;
           if (state.activeEs) {
             try { state.activeEs.close(); } catch {}
             state.activeEs = null;
@@ -1987,7 +2045,6 @@
           hideRail(); clearAgenticStatus();
           clearPendingAttachments();
           persistWorkspace();
-          const msgs = await api(`/conversations/${id}/messages`);
           renderThread(msgs.messages || []);
           restoreComposerDraft();
           setChatStatus(`Fil ${String(id).slice(0, 8)}`);
@@ -1995,11 +2052,12 @@
           await refreshProjectsRail();
           await refreshComposerSources();
           await reattachActiveRun();
+          } catch(ex){setChatError(ex.message);} finally {state.switching=false;}
         });
         ul.appendChild(li);
       }
     } catch (ex) {
-      ul.innerHTML = `<li class="error">${escapeHtml(String(ex.message || ex))}</li>`;
+      if(seq===threadQuerySeq&&token===state.token)ul.innerHTML = `<li class="error">${escapeHtml(String(ex.message || ex))}</li>`;
     }
   }
 
