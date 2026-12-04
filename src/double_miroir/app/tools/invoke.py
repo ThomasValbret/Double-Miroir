@@ -124,6 +124,9 @@ class ToolInvoker:
 
         try:
             self.policy.authorize(tool_name, allowed=allowed_tools)
+            scope_guard = getattr(self, "scope_guard", None)
+            if run_id is not None and scope_guard is not None:
+                scope_guard(run_id, definition, payload)
         except PolicyDeniedError as exc:
             refused = {
                 "ok": False,
@@ -162,6 +165,8 @@ class ToolInvoker:
             # immediately before dispatch, after durable reservation.
             if run_id is not None and guard is not None:
                 guard(run_id)
+            if run_id is not None and scope_guard is not None:
+                scope_guard(run_id, definition, payload)
             raw = self.registry.invoke_stub(tool_name, payload)
             assert_untrusted_payload(raw if isinstance(raw, dict) else {"value": raw})
             if isinstance(raw, dict):
