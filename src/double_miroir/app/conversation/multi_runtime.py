@@ -135,8 +135,11 @@ class MultiChatRuntime:
             config=self.svc.multi_chat.get(actor,thread)
             if config["revision"]!=revision:
                 raise VersionConflictError("Configuration changed; reload")
-            if not config["config"] or config["config"]["memory"]!="fresh":
-                raise DomainError("Only fresh text-only multi-chat is qualified in lot 21")
+            if not config["config"]:
+                raise DomainError("Multi-chat configuration required")
+            mode=config["config"]["memory"]
+            if mode!="fresh" and body.get("consent_share_memory") is not True:
+                raise DomainError("Explicit consent to the selected memory policy required")
             spec=MultiChatConfig.model_validate(config["config"]).model_dump(mode="json")
             transports={}
             for p in spec["participants"]:
@@ -144,7 +147,8 @@ class MultiChatRuntime:
             row={"config_revision":revision,"config":spec,"transports":transports,
                  "initial_content":content,"anchor_id":None,"cursor":0,
                  "steps":[{"index":i,"participant_id":sid,"status":"PENDING","run_id":None} for i,sid in enumerate(spec["order"])],
-                 "max_cost_usd":float(cap),"cost_usd":0.0,"reason":None,"interventions":[]}
+                 "max_cost_usd":float(cap),"cost_usd":0.0,"reason":None,"interventions":[],
+                 "memory_consent":body.get("consent_share_memory") is True}
             self.pg.execute("INSERT INTO multi_chat_cycles(id,conversation_id,profile_id,status,data) VALUES(%s,%s,%s,'PREPARING',%s::jsonb)",
                             (str(cycle),str(thread),str(actor),json.dumps(row,ensure_ascii=False)))
             row=self._row(actor,thread,cycle)
@@ -329,7 +333,8 @@ class MultiChatRuntime:
                     row=self._save(actor,thread,row)
                     turn={"cycle_id":str(cycle),"step_index":index,"participant":participant,
                           "transport":row["transports"][participant["id"]],"anchor_id":row["anchor_id"],
-                          "anchor_position":anchor[0],"transcript":transcript}
+                          "anchor_position":anchor[0],"transcript":transcript,
+                          "memory_mode":row["config"]["memory"],"memory_consent":row.get("memory_consent",False)}
                     run,_=self.svc._send_message_locked(conversation_id=thread,actor=actor,
                         content=anchor[1].content,provider=participant["provider"],model=participant["model"],
                         connection_id=UUID(participant["connection_id"]) if participant.get("connection_id") else None,

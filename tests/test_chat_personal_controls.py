@@ -100,7 +100,8 @@ def test_pg_multi_configuration_and_participation(monkeypatch,tmp_path):
     assert c.patch(path,headers=auth,json={"revision":0,"config":bad}).status_code==400
     result=c.patch(path,headers=auth,json={"revision":0,"config":spec})
     assert result.status_code==200,result.text
-    assert result.json()["execution_available"] is False
+    assert result.json()["execution_available"] is True
+    assert set(result.json()["execution_modes"])=={"shared","provider","biography","fresh"}
     assert result.json()["config"]["order"]==spec["order"]
     assert c.patch(path,headers=auth,json={"revision":0,"config":spec}).status_code==409
     _,other=account()

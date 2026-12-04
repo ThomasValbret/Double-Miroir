@@ -568,6 +568,7 @@ def commit_extracted(
     conversation_id: UUID | None = None,
     source_message_created_at: str | None = None,
     policy: ResolvedMemoryPolicy | None = None,
+    multi_memory_family: str | None = None,
 ) -> list[MemoryWriteResult]:
     results: list[MemoryWriteResult] = []
     proposals: list[MemoryProposal] = []
@@ -584,6 +585,9 @@ def commit_extracted(
         memory.record_proposal(proposal)
 
         if not proposal.accepted:
+            continue
+        # Never let a model fabricate the originating message identifier.
+        if user_message_id is not None and proposal.message_id != str(user_message_id):
             continue
 
         scope, write_project = apply_write_scope(
@@ -624,7 +628,8 @@ def commit_extracted(
             preference_origin=PreferenceOrigin.INFERRED,
             claim_type=item.claim or item.type or MemoryClaimType.ASSERTION,
             confidence=confidence,
-            subject_key=proposal.subject_key,
+            subject_key=(f"provider-{multi_memory_family}:"+":".join(proposal.subject_key.split(":")[-3:])
+                         if multi_memory_family else proposal.subject_key),
             scope=scope,
             origin="inferred",
             passage=proposal.quote[:240],
@@ -632,6 +637,7 @@ def commit_extracted(
             source_span=proposal.quote[:240],
             provenance={
                 "source": "async_extract",
+                **({"multi_memory_family":multi_memory_family} if multi_memory_family else {}),
                 "source_message_created_at": source_message_created_at,
                 "run_id": str(run_id) if run_id else None,
                 "confiance": item.confiance,
