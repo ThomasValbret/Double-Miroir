@@ -46,6 +46,7 @@ class AuxiliaryCall(BaseModel):
     role: Literal["plan", "specialist", "review"]
     cursor: int
     plan_revision: int
+    objective_attempt: int = 0
     status: Literal["pending", "complete", "invalid", "skipped", "uncertain"] = "pending"
     reserved_cost_usd: float
     cost_usd: float | None = None
@@ -149,7 +150,8 @@ class MissionCognitionMixin:
 
     def _attempt(self, mission, role):
         return next((a for a in reversed(mission.auxiliary) if a.role == role
-                     and a.cursor == mission.cursor and a.plan_revision == mission.plan_revision), None)
+                     and a.cursor == mission.cursor and a.plan_revision == mission.plan_revision
+                     and (role != "review" or a.objective_attempt == self._objective_attempt(mission))), None)
 
     def _aux_blocked(self, mission):
         return any(a.status in {"pending", "uncertain"} for a in mission.auxiliary)
@@ -184,6 +186,7 @@ class MissionCognitionMixin:
                 mission.connection_revision):
             raise DomainError("Mission transport changed")
         call = AuxiliaryCall(role=role, cursor=mission.cursor, plan_revision=mission.plan_revision,
+                             objective_attempt=self._objective_attempt(mission),
                              reserved_cost_usd=allocation,
                              input_hash=str(payload.get("candidate_sha256", "")),
                              provider=pack.provider, model=pack.model)
@@ -211,6 +214,8 @@ class MissionCognitionMixin:
         self._aux_scope(mission, revision, {"planning", "ready"})
         if mission.proposed_plan is not None:
             raise DomainError("A proposal already awaits approval")
+        if self._objective_attempt(mission):
+            raise DomainError("Resolve the queued repair before replanning")
         count = mission.spec.planning_slots if mission.status == "planning" else len(mission.spec.objectives) - mission.cursor
         accepted = []
         for a in mission.acquired:
@@ -312,7 +317,8 @@ class MissionCognitionMixin:
     def _accept_review_if_authorized(self, mission):
         if mission.status != "review" or self._aux_blocked(mission) or not mission.spec.auto_review_text:
             return mission
-        if not mission.spec.objectives[mission.cursor].text_only:
+        obj = mission.spec.objectives[mission.cursor]
+        if not obj.text_only or obj.exact_output is not None:
             return mission
         attempt = self._attempt(mission, "review")
         if not attempt or attempt.status != "complete":
