@@ -435,7 +435,7 @@ class PostgresChatStore:
         rows = self.pg.fetchall(
             """
             SELECT id, project_id, profile_id, title, temporary, created_at,
-                   COALESCE(generation_ceiling, '')
+                   COALESCE(generation_ceiling, ''), archived, lifecycle_revision
             FROM conversations WHERE id = %s
             """,
             (str(conversation_id),),
@@ -451,13 +451,14 @@ class PostgresChatStore:
             temporary=bool(r[4]),
             created_at=r[5],
             generation_ceiling=str(r[6] if len(r) > 6 else "") or "",
+                archived=bool(r[7]), lifecycle_revision=int(r[8]),
         )
 
     def list_conversations_for(self, profile_id: UUID) -> list[Conversation]:
         rows = self.pg.fetchall(
             """
             SELECT id, project_id, profile_id, title, temporary, created_at,
-                   COALESCE(generation_ceiling, '')
+                   COALESCE(generation_ceiling, ''), archived, lifecycle_revision
             FROM conversations
             WHERE profile_id = %s
             ORDER BY created_at DESC
@@ -473,6 +474,7 @@ class PostgresChatStore:
                 temporary=bool(r[4]),
                 created_at=r[5],
                 generation_ceiling=str(r[6] if len(r) > 6 else "") or "",
+                archived=bool(r[7]), lifecycle_revision=int(r[8]),
             )
             for r in rows
         ]

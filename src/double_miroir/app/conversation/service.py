@@ -159,6 +159,8 @@ class ConversationService:
         self.chat_preferences = ChatPreferences(self)
         from double_miroir.app.conversation.multi_chat import MultiChatConfiguration
         self.multi_chat = MultiChatConfiguration(self)
+        from double_miroir.app.conversation.lifecycle import WorkspaceLifecycle
+        self.lifecycle = WorkspaceLifecycle(self)
         self.call_port.record_sink = self._persist_call_record
         self.compiler = compiler or PromptCompiler()
         if connections is None:
@@ -310,7 +312,7 @@ class ConversationService:
                 dropped = 0
         # Process mirrors: clear entries for this profile's conversations.
         try:
-            convs = self.workspace.list_conversations(actor=profile_id)
+            convs = self.workspace.list_conversations(actor=profile_id, include_archived=True)
             ids = {c.id for c in convs}
         except Exception:
             ids = set()
@@ -1084,6 +1086,8 @@ class ConversationService:
         User text stays verbatim; pièces / liens are typed separately.
         """
         conv = self.workspace.get_conversation(conversation_id, actor=actor)
+        if conv.archived:
+            raise DomainError("Restore the archived conversation before sending")
         if not content or not str(content).strip():
             raise DomainError("content required")
         # Verbatim user text — never concatenate composer/attachment notes here.
@@ -1218,7 +1222,7 @@ class ConversationService:
                       if idempotency_key and self.chat_store is not None and
                          hasattr(self.chat_store,"command_lock") else nullcontext())
         try:
-            with command_lock:
+            with command_lock, self.lifecycle.thread_lock(conversation_id):
                 return self._send_message_locked(
                 conversation_id=conversation_id,
                 actor=actor,
@@ -4321,6 +4325,8 @@ class ConversationService:
     def _queue_local_title(self, run_id: UUID) -> RunEvent:
         """Commit-time local title once — no aux model on the critical path."""
         run = self.orchestrator.get(run_id)
+        if self.workspace.get_conversation(run.conversation_id,actor=run.profile_id).archived:
+            return
         working = self.orchestrator.working_memory(run_id)
         text = self._stream_buffers.get(run_id, "")
         exchange = f"USER: {working.get('raw_user_message') or run.goal}\nASSISTANT: {text}"
