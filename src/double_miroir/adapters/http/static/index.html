@@ -93,6 +93,7 @@
               </div>
               <div id="threads-rail-inner">
                 <input id="threads-search" placeholder="Rechercher un fil…" />
+                <label><input id="threads-archived" type="checkbox" /> Fils archivés</label>
                 <ul id="threads-list" class="list"></ul>
               </div>
             </aside>
@@ -376,9 +377,14 @@
           <h2>Mémoire</h2>
           <div class="row">
             <input id="memory-query" placeholder="Rechercher…" />
+            <label>Projet <select id="memory-project"><option value="">Mémoire globale / hors projet</option></select></label>
+            <label>Portée <select id="memory-scope"><option value="">Toutes</option><option value="profile">Globale</option><option value="project">Projet</option><option value="thread">Conversation</option></select></label>
+            <label>Conversation <select id="memory-thread"><option value="">Toutes</option></select></label>
+            <label>État <select id="memory-status"><option value="">Tous</option><option value="active">Actifs</option><option value="archived">Archivés</option><option value="superseded">Remplacés</option><option value="contradicted">Contredits</option><option value="pending_resolution">À résoudre</option><option value="expired">Expirés</option></select></label>
             <button type="button" id="btn-memory-refresh" class="ghost">Rafraîchir</button>
           </div>
           <ul id="memory-list" class="list"></ul>
+          <button type="button" class="ghost" id="memory-more" hidden>Page suivante</button>
           <form id="memory-correct-form" class="stack">
             <h3>Corriger un souvenir</h3>
             <label>subject_key <input name="subject_key" required /></label>

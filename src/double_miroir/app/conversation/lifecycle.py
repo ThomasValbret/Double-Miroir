@@ -71,6 +71,8 @@ class WorkspaceLifecycle:
     def memory(self,actor,mid,body):
         item=self.svc.memory.get(mid,actor=actor)
         self.project_access(actor,item.project_id)
+        if item.scope.value == "thread" and item.conversation_id:
+            self.thread(actor,item.conversation_id)
         action=body.get("action")
         project=None
         thread=None

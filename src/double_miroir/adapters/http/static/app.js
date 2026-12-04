@@ -2029,23 +2029,40 @@
     ul.innerHTML = "";
     try {
       let rows = [];
-      if (q) {
+      const archived = $("#threads-archived")?.checked;
+      if (q && !archived) {
         const data = await api(`/conversations/search?q=${encodeURIComponent(q)}`);
         rows = data.hits || [];
       } else {
-        const data = await api("/conversations");
-        rows = (data.conversations || []).map((c) => ({
-          id: c.id,
-          title: c.title || "Sans titre",
-          project_id: c.project_id,
-        }));
+        const data = await api(archived ? "/conversations?archived=1" : "/conversations");
+        rows = (data.conversations || []).filter(c=>!q || String(c.title).toLowerCase().includes(q.toLowerCase())).map(c=>({...c,title:c.title||"Sans titre"}));
       }
       if(seq!==threadQuerySeq||token!==state.token)return;
       for (const c of rows) {
         const li = document.createElement("li");
         const id = c.conversation_id || c.id;
         li.innerHTML = `<button type="button" class="ghost">${escapeHtml(c.title || id.slice(0, 8))}</button>`;
-        li.querySelector("button").addEventListener("click", async () => {
+        const open = li.querySelector("button");
+        open.disabled = !!c.archived;
+        if (Number.isInteger(c.lifecycle_revision)) {
+          const action = document.createElement("button");
+          action.type = "button"; action.className = "ghost";
+          action.textContent = c.archived ? "Restaurer" : "Archiver";
+          action.addEventListener("click", async () => {
+            if (state.sending || state.activeRunId || state.switching) { setChatError("Terminez le run avant de modifier le fil."); return; }
+            action.disabled = true;
+            try {
+              await api(`/conversations/${id}/lifecycle`, {method:"POST",json:{action:c.archived?"restore":"archive",revision:c.lifecycle_revision}});
+              if (!c.archived && state.conversationId===id) {
+                saveComposerDraft(); state.conversationId=null; state.activeRunId=null;
+                persistWorkspace(); renderThread([]); restoreComposerDraft();
+              }
+              await refreshThreads(q);
+            } catch(ex) { setChatError(ex.message); action.disabled=false; }
+          });
+          li.appendChild(action);
+        }
+        open.addEventListener("click", async () => {
           if (state.sending || state.activeRunId || state.switching) { setChatError("Terminez le run avant de changer de fil."); return; }
           state.switching=true;
           try {
@@ -2092,6 +2109,7 @@
     refreshThreads($("#threads-search")?.value || "");
   });
   $("#threads-rail-close")?.addEventListener("click", () => toggleThreadsRail(false));
+  $("#threads-archived")?.addEventListener("change",()=>refreshThreads($("#threads-search")?.value||""));
   $("#threads-search")?.addEventListener("input", (e) => {
     refreshThreads(e.target.value.trim());
   });
@@ -2255,35 +2273,60 @@
 
   $("#btn-remote-refresh")?.addEventListener("click", () => refreshRemoteStatus());
 
-  async function refreshMemories() {
-    const ul = $("#memory-list");
-    if (!ul) return;
-    ul.innerHTML = "";
-    const q = $("#memory-query")?.value || "";
+  let memoryPage=0, memorySeq=0;
+  function memoryOptions(el, choices, first) {
+    const old=el.value;
+    el.replaceChildren(new Option(first,""),...choices.map(x=>new Option(x.label,x.id)));
+    if ([...el.options].some(o=>o.value===old)) el.value=old;
+  }
+  async function refreshMemories(reset=true) {
+    const ul=$("#memory-list"); if(!ul)return;
+    if(reset)memoryPage=0;
+    const seq=++memorySeq,token=state.token;
+    ul.textContent="Chargement…";
     try {
-      const data = await api(`/memories?q=${encodeURIComponent(q)}&limit=40`);
-      for (const m of data.memories || []) {
-        const li = document.createElement("li");
-        li.innerHTML = `<strong>${escapeHtml(m.subject_key || "")}</strong>
-          <div>${escapeHtml((m.content || "").slice(0, 160))}</div>
-          <span class="hint">${escapeHtml(m.status || "")} · ${escapeHtml(m.preference_origin || "")}</span>
-          <button type="button" class="ghost" data-forget="${escapeHtml(m.id)}">Oublier</button>`;
-        li.querySelector("[data-forget]")?.addEventListener("click", async () => {
-          await api(`/memories/${m.id}/forget`, { method: "POST" });
-          await refreshMemories();
-        });
+      const [projects,active,archived]=await Promise.all([api("/projects"),api("/conversations"),api("/conversations?archived=1")]);
+      if(seq!==memorySeq||token!==state.token)return;
+      const ps=projects.projects||[], threads=[...(active.conversations||[]),...(archived.conversations||[])];
+      const project=$("#memory-project"), thread=$("#memory-thread");
+      memoryOptions(project,ps.map(p=>({id:p.id,label:p.name})),"Mémoire globale / hors projet");
+      memoryOptions(thread,threads.filter(t=>(t.project_id||"")===project.value).map(t=>({id:t.id,label:(t.title||t.id.slice(0,8))+(t.archived?" (archivé)":"")})),"Toutes");
+      const params=new URLSearchParams({manage:"1",q:$("#memory-query").value,limit:"50",offset:String(memoryPage*50)});
+      for(const [key,value] of [["project_id",project.value],["conversation_id",thread.value],["scope",$("#memory-scope").value],["status",$("#memory-status").value]])if(value)params.set(key,value);
+      const data=await api("/memories?"+params.toString());
+      if(seq!==memorySeq||token!==state.token)return;
+      ul.replaceChildren();
+      for(const m of data.memories||[]){
+        const li=document.createElement("li");
+        li.innerHTML=`<strong>${escapeHtml(m.subject_key||"")}</strong>
+          <div style="white-space:pre-wrap;overflow-wrap:anywhere">${escapeHtml(m.content||"")}</div>
+          <span class="hint">${escapeHtml(m.status||"")} · ${escapeHtml(m.scope||"")} · ${escapeHtml(m.origin||m.preference_origin||"")} · v${m.version}</span>
+          <details><summary>Origine et historique</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${escapeHtml(JSON.stringify({passage:m.passage,created_at:m.created_at,parent_id:m.parent_id,provenance:m.provenance},null,2))}</pre></details>`;
+        const controls=document.createElement("div"); controls.className="row";li.appendChild(controls);
+        function button(label,fn){
+          const btn=document.createElement("button");btn.type="button";btn.className="ghost";btn.textContent=label;
+          btn.addEventListener("click",async()=>{btn.disabled=true;try{await fn();await refreshMemories();}catch(ex){const msg=document.createElement("p");msg.className="error";msg.textContent=ex.message;li.appendChild(msg);btn.disabled=false;}});
+          controls.appendChild(btn);return btn;
+        }
+        const lifecycle=(action,extra={})=>api(`/memories/${m.id}/lifecycle`,{method:"POST",json:{action,version:m.version,...extra}});
+        if(m.status==="active")button("Archiver",()=>lifecycle("archive"));
+        if(m.status==="archived")button("Restaurer",()=>lifecycle("restore"));
+        if(["active","archived"].includes(m.status)){
+          const dest=document.createElement("select");dest.setAttribute("aria-label","Destination du souvenir");
+          dest.append(new Option("Mémoire globale","profile"),...ps.map(p=>new Option("Projet : "+p.name,"project:"+p.id)),...(active.conversations||[]).filter(t=>!t.temporary).map(t=>new Option("Conversation : "+(t.title||t.id.slice(0,8)),"thread:"+t.id)));
+          controls.appendChild(dest);
+          button("Déplacer",()=>{const [scope,id]=dest.value.split(":");const t=threads.find(x=>x.id===id);return lifecycle("move",{scope,project_id:scope==="project"?id:scope==="thread"?t?.project_id:null,conversation_id:scope==="thread"?id:null});});
+        }
+        button("Oublier",async()=>{if(window.confirm("Oublier ce souvenir ? Cette action ne permet pas de le restaurer."))await api(`/memories/${m.id}/forget`,{method:"POST"});});
         ul.appendChild(li);
       }
-      if (!(data.memories || []).length) {
-        ul.innerHTML = `<li class="hint">Aucun souvenir actif</li>`;
-      }
-    } catch (ex) {
-      ul.innerHTML = `<li class="error">${escapeHtml(String(ex.message || ex))}</li>`;
-    }
+      if(!(data.memories||[]).length)ul.innerHTML='<li class="hint">Aucun souvenir pour ces filtres.</li>';
+      $("#memory-more").hidden=(data.memories||[]).length<50;
+    } catch(ex){if(seq===memorySeq&&token===state.token)ul.innerHTML=`<li class="error">${escapeHtml(String(ex.message||ex))}</li>`;}
   }
-
-  $("#btn-memory-refresh")?.addEventListener("click", () => refreshMemories());
-  $("#memory-query")?.addEventListener("change", () => refreshMemories());
+  $("#btn-memory-refresh")?.addEventListener("click",()=>refreshMemories());
+  for(const id of ["memory-query","memory-project","memory-scope","memory-thread","memory-status"])$("#"+id)?.addEventListener("change",()=>refreshMemories());
+  $("#memory-more")?.addEventListener("click",()=>{memoryPage++;refreshMemories(false);});
   $("#memory-correct-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);

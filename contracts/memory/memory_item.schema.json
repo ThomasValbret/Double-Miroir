@@ -26,6 +26,7 @@
       "type": "string",
       "enum": [
         "active",
+        "archived",
         "superseded",
         "contradicted",
         "pending_resolution",

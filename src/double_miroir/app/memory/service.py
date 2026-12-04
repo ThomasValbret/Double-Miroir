@@ -415,7 +415,8 @@ class MemoryService:
                 except Exception:
                     return False
             return not any(m.profile_id == profile_id and
-                           (m.purged or m.forgotten_at is not None)
+                           (m.purged or m.forgotten_at is not None or m.status is MemoryStatus.ARCHIVED
+                            or bool(m.provenance.get("previous_locations")))
                            for m in self._items.values())
 
     def bind_embeddings(self, embeddings: Any) -> None:
@@ -1167,6 +1168,24 @@ class MemoryService:
             rows = [r for r in rows if r.subject_key == subject_key]
         return rows
 
+    @_serialized
+    def manage(self, *, actor: UUID, project_id=None, conversation_id=None,
+               scope="", status="", query="", offset=0, limit=50):
+        """Management-only rows. Never expose forgotten or temporary content."""
+        self._hydrate(actor)
+        wanted = MemoryStatus(status) if status else None
+        kind = MemoryScope(scope) if scope else None
+        q = query.strip().casefold()
+        rows = [m for m in self._iter_items(actor)
+                if not m.purged and not m.forgotten_at and m.status is not MemoryStatus.FORGOTTEN
+                and m.scope is not MemoryScope.TEMP and m.project_id == project_id
+                and (conversation_id is None or m.conversation_id == conversation_id)
+                and (kind is None or m.scope is kind)
+                and (wanted is None or m.status is wanted)
+                and (not q or q in (m.content + " " + m.subject_key + " " + m.origin).casefold())]
+        rows.sort(key=lambda m:(m.created_at,str(m.id)),reverse=True)
+        return rows[max(0,offset):max(0,offset)+min(500,max(1,limit))]
+
     # --- lifecycle -----------------------------------------------------------
 
     @staticmethod
@@ -1175,15 +1194,22 @@ class MemoryService:
                 "scope":scope.value,"conversation_id":str(conversation_id) if
                 conversation_id and scope == MemoryScope.THREAD else None}
 
+    @staticmethod
+    def _same_lifecycle_subject(a, b):
+        # Extraction can change namespace or canonical scope of a subject.
+        a, b = subject_identity_key(a), subject_identity_key(b)
+        aa, bb = a.split(":"), b.split(":")
+        return a == b or (len(aa) == len(bb) == 3 and aa[-2:] == bb[-2:])
+
     def _lifecycle_suppressed(self, profile_id, project_id, scope, conversation_id, subject):
         self._hydrate(profile_id)
-        identity = subject_identity_key(subject)
         location = self._location(project_id,scope,conversation_id)
         for item in self._iter_items(profile_id):
-            if subject_identity_key(item.subject_key) != identity:
+            if not self._same_lifecycle_subject(item.subject_key, subject):
                 continue
             here = self._location(item.project_id,item.scope,item.conversation_id)
-            if item.status == MemoryStatus.ARCHIVED and here == location:
+            if item.status == MemoryStatus.ARCHIVED and (here == location or
+                    (here["scope"] == "profile" and here["project_id"] is None)) :
                 return item
             if here != location and location in (item.provenance or {}).get("previous_locations",[]):
                 return item
@@ -1231,7 +1257,7 @@ class MemoryService:
             if other.id!=item.id and other.status in {MemoryStatus.ACTIVE,MemoryStatus.ARCHIVED,MemoryStatus.PENDING_RESOLUTION} and (
                     other.project_id==updated.project_id and other.scope==updated.scope and
                     (updated.scope!=MemoryScope.THREAD or other.conversation_id==updated.conversation_id) and
-                    subject_identity_key(other.subject_key)==subject_identity_key(updated.subject_key)):
+                    self._same_lifecycle_subject(other.subject_key,updated.subject_key)):
                 raise VersionConflictError("Destination already contains this subject")
         updated.version = item.version+1
         updated.provenance = {**updated.provenance,"lifecycle":list(updated.provenance.get("lifecycle",[]))+[
@@ -1253,7 +1279,7 @@ class MemoryService:
         stamp = now or _utcnow()
         expired: list[MemoryItem] = []
         for item in self._items.values():
-            if item.purged or item.status == MemoryStatus.FORGOTTEN:
+            if item.purged or item.status in {MemoryStatus.FORGOTTEN, MemoryStatus.ARCHIVED}:
                 continue
             if item.expires_at is not None and item.expires_at <= stamp:
                 if item.status != MemoryStatus.EXPIRED:

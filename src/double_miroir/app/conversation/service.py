@@ -4325,8 +4325,6 @@ class ConversationService:
     def _queue_local_title(self, run_id: UUID) -> RunEvent:
         """Commit-time local title once — no aux model on the critical path."""
         run = self.orchestrator.get(run_id)
-        if self.workspace.get_conversation(run.conversation_id,actor=run.profile_id).archived:
-            return
         working = self.orchestrator.working_memory(run_id)
         text = self._stream_buffers.get(run_id, "")
         exchange = f"USER: {working.get('raw_user_message') or run.goal}\nASSISTANT: {text}"
@@ -4447,19 +4445,25 @@ class ConversationService:
                         uid = UUID(str(working["transcript_snapshot"]["user_message_id"]))
                 except ValueError:
                     uid = None
-                writes = commit_extracted(
-                    self.memory,
-                    actor=run.profile_id,
-                    profile_id=run.profile_id,
-                    project_id=run.project_id,
-                    items=items,
-                    run_id=run_id,
-                    user_message=user_text,
-                    user_message_id=uid,
-                    conversation_id=run.conversation_id,
-                    source_message_created_at=run.created_at.isoformat(),
-                    policy=mem_policy,
-                )
+                # Archive and extraction share the durable thread lock.
+                # A delayed extraction cannot repopulate an archived thread.
+                with self.lifecycle.thread_lock(run.conversation_id):
+                    if self.workspace.get_conversation(run.conversation_id,actor=run.profile_id).archived:
+                        writes = []
+                    else:
+                        writes = commit_extracted(
+                            self.memory,
+                            actor=run.profile_id,
+                            profile_id=run.profile_id,
+                            project_id=run.project_id,
+                            items=items,
+                            run_id=run_id,
+                            user_message=user_text,
+                            user_message_id=uid,
+                            conversation_id=run.conversation_id,
+                            source_message_created_at=run.created_at.isoformat(),
+                            policy=mem_policy,
+                        )
                 result["memory_writes"] = [
                     {
                         "id": str(w.item.id),

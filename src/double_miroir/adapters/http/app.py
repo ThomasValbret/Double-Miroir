@@ -1852,6 +1852,12 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 conv=svc.lifecycle.thread(sess.profile_id,conversation_id)
                 project_id=conv.project_id
             statuses = request.query_params.get("status")
+            if request.query_params.get("manage") == "1":
+                rows = svc.memory.manage(actor=sess.profile_id, project_id=project_id,
+                    conversation_id=conversation_id, scope=scope, status=statuses or "",
+                    query=q, offset=int(request.query_params.get("offset") or 0),
+                    limit=int(request.query_params.get("limit") or 50))
+                return JSONResponse({"memories":[m.model_dump(mode="json") for m in rows]})
             rows = svc.memory.search(
                 actor=sess.profile_id,
                 profile_id=sess.profile_id,

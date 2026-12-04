@@ -398,7 +398,8 @@ class PostgresMemoryStore:
             SELECT 1 FROM memory_subject_blocks WHERE profile_id=%s
             UNION ALL
             SELECT 1 FROM memory_items WHERE profile_id=%s
-              AND (purged=true OR forgotten_at IS NOT NULL)
+              AND (purged=true OR forgotten_at IS NOT NULL OR status='archived'
+                   OR jsonb_array_length(CASE WHEN jsonb_typeof(provenance->'previous_locations')='array' THEN provenance->'previous_locations' ELSE '[]'::jsonb END)>0)
             LIMIT 1
             """, (str(profile_id), str(profile_id))))
 
