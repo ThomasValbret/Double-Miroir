@@ -168,8 +168,8 @@
   }
   function newMission(draft="") {
     if(!opened || busy)return;
-    populateModels();
     $("mission-create").reset();
+    populateModels();
     $("mission-goal").value=draft;
     $("mission-objectives").replaceChildren(); objectiveRow({task:draft});
     $("mission-create").hidden=false; syncForm();
@@ -247,14 +247,14 @@
   async function act(action,body={},confirmText="") {
     if(busy||!current||!opened)return;
     if(confirmText&&!window.confirm(confirmText))return;
-    const e=epoch,id=selected,revision=current.revision;
+    const e=epoch,id=selected,revision=current.revision,token=host.state.token;
     busy=true; error(""); status("Commande : "+action+"…");
     $("mission-detail").querySelectorAll("[data-mission-action]").forEach(b=>b.disabled=true);
     try {
       const result=await host.api(base(id)+"/"+action,{method:"POST",json:{revision,...body}});
       if(still(e,id)){current=result;renderDetail(result);status("État serveur actualisé.");}
     } catch(ex){if(still(e,id))error(ex.message+" — actualisez avant de réessayer. Aucune commande n'est répétée automatiquement.");}
-    finally {if(valid(e)){busy=false;if(still(e,id)){renderDetail(current); await refresh(true);}}}
+    finally {if(host.state.token===token){busy=false;if(opened){if(still(e,id))renderDetail(current);await refresh(true);}}}
   }
   function metric(label,value) {const n=el("div",undefined,"mission-metric");n.append(el("span",label,"hint"),el("strong",value));return n;}
   function proofPanel(proof) {
@@ -296,10 +296,17 @@
     summary.append(controls);
     if(m.spec.dag_parallelism)summary.append(el("p",m.schedule_enabled?"Ordonnancement autorisé (processus mission-worker requis).":"Ordonnancement désactivé ; les runs déjà engagés ne sont pas annulés.","hint"));
     box.append(summary);
+    if(!m.spec.dag_parallelism && ["ready","planning"].includes(m.status) && !m.repairs.some(r=>r.objective_index===m.cursor)){
+      const revisionBox=el("details");revisionBox.append(el("summary","Modifier le plan restant (avancé)"));
+      const remaining=m.status==="planning"?(m.proposed_plan?.objectives||[]):m.spec.objectives.slice(m.cursor);
+      const edit=textarea(JSON.stringify(remaining,null,2),8);edit.setAttribute("aria-label","Objectifs restants JSON");
+      revisionBox.append(el("p","Le nombre d’objectifs et les acquis restent protégés par le serveur.","hint"),edit,button("Enregistrer le plan restant",()=>{try{const objectives=JSON.parse(edit.value);if(!Array.isArray(objectives))throw Error("Liste requise");act("revise",{objectives},"Modifier le plan approuvé ou remplacer la proposition ?");}catch(ex){error(ex.message);}}));
+      box.append(revisionBox);
+    }
     if(m.proposed_plan){
       const plan=el("section",undefined,"card");
       plan.append(el("h3","Proposition de plan (non autorisée)"),el("p",m.proposed_plan.rationale));
-      const ol=el("ol");for(const o of m.proposed_plan.objectives)ol.append(el("li",o.task+" · "+o.criterion));plan.append(ol);
+      const ol=el("ol");for(const o of m.proposed_plan.objectives)ol.append(el("li",o.task+" · "+o.criterion+" · dépendances : "+(o.depends_on||[]).map(d=>"#"+(d+1)).join(", ")+" · "+(o.specialty||"sans spécialiste")));plan.append(ol);
       plan.append(actionButton("Approuver le plan","approve-plan",{},"Approuver ces objectifs ? Cette action ne lance pas les runs."));
       box.append(plan);
     }else if(m.status==="planning"){
@@ -315,6 +322,7 @@
       n.append(el("strong","#"+(i+1)+" · "+(labels[st]||st)),el("h4",o.task),el("p",o.criterion,"hint"),
         el("p",(o.worker_mode||"chat")+" · "+(o.depends_on.length?"← "+o.depends_on.map(x=>"#"+(x+1)).join(", "):"Sans dépendance"),"hint"));
       const weights=m.spec.dag_cost_weights||[], share=weights.length?weights[i]/weights.reduce((a,b)=>a+b,0):1/m.spec.objectives.length;
+      if(o.depends_on.length){const links=el("div",undefined,"row");for(const dep of o.depends_on)links.append(button("Voir #"+(dep+1),()=>{const target=graph.querySelector("[data-objective=\""+dep+"\"]");if(target){graph.querySelectorAll(".selected").forEach(x=>x.classList.remove("selected"));target.classList.add("selected");target.scrollIntoView({block:"nearest",inline:"nearest"});}}));n.append(links);}
       n.append(el("p","Allocation initiale : "+money((m.spec.max_cost_usd-m.spec.cognition_budget_usd-m.spec.repair_budget_usd)*share),"hint"));
       if(slot?.detail)n.append(el("p",slot.detail,"hint"));
       if(acquired)n.append(el("p","Réception : "+acquired.accepted_by,"hint"));
@@ -357,7 +365,7 @@
       if(!list.some(m=>m.id===selected)){selected=list[0]?.id||null;current=null;clearInspector();$("mission-detail").replaceChildren();}
       $("mission-list").replaceChildren();
       for(const m of list){
-        const li=el("li");const b=button(m.spec.goal+" · "+(labels[m.status]||m.status),()=>{selected=m.id;current=null;clearInspector();refresh(true);});
+        const li=el("li");const b=button(m.spec.goal+" · "+(labels[m.status]||m.status),()=>{if(busy)return;selected=m.id;current=null;clearInspector();$("mission-detail").replaceChildren();refresh(true);});
         if(m.id===selected)b.classList.add("active");li.append(b);$("mission-list").append(li);
       }
       if(!list.length){status("Aucune mission dans ce périmètre.");return;}
@@ -372,24 +380,24 @@
   async function create(e) {
     e.preventDefault();if(busy||!opened)return;
     let spec;try{spec=buildSpec();}catch(ex){error(ex.message);return;}
-    const gen=epoch;busy=true;error("");
+    const gen=epoch,token=host.state.token;busy=true;error("");
     const submit=$("mission-create").querySelector("button[type=submit]");submit.disabled=true;
     try{
       const m=await host.api("/missions",{method:"POST",json:spec});
       if(!valid(gen))return;
       selected=m.id;current=m;$("mission-create").hidden=true;clearInspector();renderDetail(m);
     }catch(ex){if(valid(gen))error(ex.message);}
-    finally{submit.disabled=false;if(valid(gen)){busy=false;await refresh(true);}}
+    finally{submit.disabled=false;if(host.state.token===token){busy=false;if(opened)await refresh(true);}}
   }
-  function close(){opened=false;epoch++;clearInterval(timer);timer=null;busy=false;reading=false;clearInspector();}
-  function reset(){close();selected=null;current=null;$("mission-list").replaceChildren();$("mission-detail").replaceChildren();$("mission-create").reset();$("mission-create").hidden=true;$("mission-objectives").replaceChildren();$("mission-all").checked=false;error("");status("");}
+  function close(){opened=false;epoch++;clearInterval(timer);timer=null;reading=false;clearInspector();}
+  function reset(){close();busy=false;selected=null;current=null;$("mission-list").replaceChildren();$("mission-detail").replaceChildren();$("mission-create").reset();$("mission-create").hidden=true;$("mission-objectives").replaceChildren();$("mission-all").checked=false;error("");status("");}
   function open(){if(opened)return;opened=true;epoch++;refresh(true);timer=setInterval(()=>refresh(),2500);}
   function init(ctx){
     host=ctx;
     $("mission-chat").addEventListener("click",()=>host.activateTab("overview"));
     $("mission-refresh").addEventListener("click",()=>{error("");refresh(true);});
     $("mission-new").addEventListener("click",()=>newMission());
-    $("mission-all").addEventListener("change",()=>{selected=null;current=null;refresh(true);});
+    $("mission-all").addEventListener("change",()=>{if(busy)return;selected=null;current=null;clearInspector();$("mission-detail").replaceChildren();refresh(true);});
     $("mission-create").addEventListener("submit",create);
     $("mission-create-close").addEventListener("click",()=>$("mission-create").hidden=true);
     $("mission-mode").addEventListener("change",syncForm);
