@@ -3039,6 +3039,23 @@ class ConversationService:
                 rebudget = self._rebudget_after_body_change(
                     run_id, call_index=tool_round, include_tools=bool(stream_tools)
                 )
+                if (rebudget is not None and not rebudget.fits
+                        and tool_round == 0 and stream_tools
+                        and working.get("tool_preloads_sourced")
+                        and any(o.get("tool") == "code.exec" and o.get("ok")
+                                for o in working.get("tool_observations", []))):
+                    # Prefer the admitted user request and the executed result
+                    # over optional future tool schemas on a small context window.
+                    stream_tools = None
+                    rebudget = self._rebudget_after_body_change(
+                        run_id, call_index=tool_round, include_tools=False
+                    )
+                    working["tool_stop_reason"] = "context_requires_final_synthesis"
+                    self.orchestrator.journal.append(
+                        run_id, "tools.context_fallback", state=RunState.SYNTHESIZE,
+                        payload={"reason": working["tool_stop_reason"],
+                                 "fits": bool(rebudget and rebudget.fits)},
+                    )
                 if rebudget is not None and not rebudget.fits:
                     finish_reason = "context_overflow"
                     got_terminal_chunk = True

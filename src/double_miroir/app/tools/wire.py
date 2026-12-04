@@ -87,9 +87,59 @@ def normalize_tool_arguments(tool_name: str, args: dict[str, Any]) -> dict[str, 
     return out
 
 
+def observation_for_model(observation: dict[str, Any]) -> dict[str, Any]:
+    """Project execution receipts onto their model-facing contract.
+
+    Keep full observations in the journal and receipt ledger; never send
+    duplicated sandbox diagnostics, host paths or attachment parsing dumps.
+    Preserve stdout/stderr, status, files, download IDs and publish errors.
+    Non-execution observations retain their original contract.
+    """
+    if observation.get("tool") not in {"code.exec", "host.command"}:
+        return observation
+    output = observation.get("output")
+    if not isinstance(output, dict):
+        return observation
+
+    def select(row: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+        return {key: row[key] for key in keys if key in row}
+
+    projected = select(output, (
+        "ok", "status", "exit_code", "stdout", "stderr", "stdout_truncated",
+        "stderr_truncated", "timed_out", "cancelled", "error", "reason",
+        "refused", "untrusted", "demo_limited", "exec_count", "network_enabled",
+        "run_id", "environment_id",
+    ))
+    generated = output.get("generated_code")
+    if isinstance(generated, dict):
+        projected["generated_code"] = select(generated, ("status", "backend", "demo_limited"))
+    for name in ("files", "files_changed"):
+        rows = output.get(name)
+        if isinstance(rows, list):
+            projected[name] = [
+                select(row, ("path", "name", "mime", "byte_size", "digest"))
+                for row in rows if isinstance(row, dict)
+            ]
+    assets = output.get("assets")
+    if isinstance(assets, list):
+        projected["assets"] = [
+            select(row, ("id", "filename", "name", "content_type", "byte_size",
+                         "content_hash", "parse_status", "ok", "error", "path",
+                         "digest", "publish_failed"))
+            for row in assets if isinstance(row, dict)
+        ]
+    projected["receipt_detail_omitted"] = True
+    return {**observation, "output": projected}
+
+
 def sourced_preload_message(observation: dict[str, Any]) -> dict[str, Any]:
     """Auto-run / preload results as sourced data — never native tool roles."""
-    blob = json.dumps(observation.get("output") or observation, ensure_ascii=False, default=str)
+    projected = observation_for_model(observation)
+    payload = projected.get("output") or projected
+    if projected is not observation:
+        payload = {**payload, "receipt_id": observation.get("receipt_id"),
+                   "call_id": observation.get("call_id")}
+    blob = json.dumps(payload, ensure_ascii=False, default=str)
     tool = str(observation.get("tool") or "tool")
     return {
         "role": "user",

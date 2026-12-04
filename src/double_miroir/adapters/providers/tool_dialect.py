@@ -14,6 +14,7 @@ from double_miroir.app.tools.wire import (
     assert_wire_roundtrip,
     correlation_report,
     from_wire_name,
+    observation_for_model,
     to_wire_name,
 )
 
@@ -130,7 +131,9 @@ def continuation_after_tools(
     """
     dialect = pack.tool_dialect
     report = correlation_report(tool_calls, observations)
-    by_id, by_name_queues = _index_observations(tool_calls, observations)
+    by_id, by_name_queues = _index_observations(
+        tool_calls, [observation_for_model(obs) for obs in observations]
+    )
     # Duplicate call ids must not silently share one observation.
     if report["duplicate_call_ids"]:
         for dup in report["duplicate_call_ids"]:

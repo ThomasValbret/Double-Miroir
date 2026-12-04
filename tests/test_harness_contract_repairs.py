@@ -155,3 +155,33 @@ def test_continuations_count_against_run_budget():
     from double_miroir.domain.entities import Budget
     assert apply_usage_to_budget(Budget(), NormalizedUsage(kind="main_after_tools")).steps_used == 1
     assert outcome_from_finish("budget_exceeded") is CompletionOutcome.BUDGET
+
+
+def test_execution_receipt_projection_preserves_results_not_diagnostics():
+    from double_miroir.app.tools.wire import observation_for_model
+    from double_miroir.adapters.providers.base import ToolCallDelta
+    from double_miroir.adapters.providers.tool_dialect import continuation_after_tools
+    obs = {"tool": "code.exec", "call_id": "c1", "receipt_id": "r1", "ok": True,
+           "output": {"ok": True, "stdout": "60", "stderr": "",
+                      "demo_limited": True, "status": "demo_limited",
+                      "guarantees": {"notes": ["diagnostic" * 1000]},
+                      "assets": [{"id": "download-id", "filename": "out.csv",
+                                  "parse_result": {"text": "duplicate" * 1000}},
+                                 {"publish_failed": True, "error": "disk full"}]}}
+    projected = observation_for_model(obs)
+    assert projected["receipt_id"] == "r1"
+    assert projected["output"]["stdout"] == "60"
+    assert projected["output"]["demo_limited"]
+    assert projected["output"]["assets"][0]["id"] == "download-id"
+    assert projected["output"]["assets"][1]["publish_failed"]
+    assert "guarantees" not in projected["output"]
+    assert "parse_result" not in projected["output"]["assets"][0]
+    assert "guarantees" in obs["output"]
+    preload = json.loads(sourced_preload_message(obs)["content"].split("\n", 1)[1])
+    assert preload["stdout"] == "60" and preload["receipt_id"] == "r1"
+    cont = continuation_after_tools(openai_pack(model="gpt-4o"),
+        tool_calls=[ToolCallDelta(id="c1", name="code.exec", arguments="{}")],
+        observations=[obs])
+    native = json.loads(cont[-1]["content"])
+    assert native["output"]["assets"][0]["id"] == "download-id"
+    assert len(cont[-1]["content"]) < 1500

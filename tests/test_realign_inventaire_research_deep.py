@@ -32,7 +32,8 @@ def test_documentary_reason_autoruns_research_deep():
         urgence_outils="haute",
         reason="deep research documentaire",
     )
-    assert intent.tool_names() == ["research.deep", "search.cited"]
+    assert intent.tool_names() == ["research.deep"]
+    assert "search.cited" in intent.announced_tool_names()
 
 
 def test_pack_filter_keeps_research_deep_announced():
