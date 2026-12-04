@@ -10,6 +10,7 @@ import hashlib
 import json
 import threading
 from collections.abc import Iterator
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -1760,8 +1761,14 @@ class ConversationService:
         working = self.orchestrator.working_memory(run_id)
         message = str(working.get("raw_user_message") or run.goal)
         history = self.workspace.list_messages(run.conversation_id, actor=run.profile_id)
-        # Drop the just-appended user message from history for rewrite context.
-        history = [m for m in history if m.id != run.user_message_id]
+        # Use the same admission snapshot as the frontier context, including an empty history.
+        snapshot = working.get("transcript_snapshot") or {}
+        frozen_ids = {str(x) for x in snapshot.get("message_ids", [])}
+        history = [
+            m for m in history
+            if m.id != run.user_message_id
+            and ("message_ids" not in snapshot or str(m.id) in frozen_ids)
+        ]
 
         locked = working.get("locked_inference") or {}
         enable_aux = bool(locked.get("enable_intake_aux", self.inference.enable_intake_aux))
@@ -1826,7 +1833,7 @@ class ConversationService:
         all_msgs = self.workspace.list_messages(
             run.conversation_id, actor=run.profile_id
         )
-        if snap_ids:
+        if "message_ids" in snap:
             history = [
                 m
                 for m in all_msgs
@@ -2547,7 +2554,11 @@ class ConversationService:
             "measure_quality": prepared.measure_quality,
         }
         working["context_manifest"] = manifest
-        working.setdefault("context_manifests", []).append(dict(manifest))
+        manifests = working.setdefault("context_manifests", [])
+        if manifests and manifests[-1].get("call_index", 0) == call_index:
+            manifests[-1] = dict(manifest)
+        else:
+            manifests.append(dict(manifest))
         self.orchestrator.journal.append(
             run_id,
             "run.context_rebudget",
@@ -2993,8 +3004,8 @@ class ConversationService:
         finish_reason = ""
         got_terminal_chunk = False
         usage: dict[str, Any] = {}
-        # Explicit 2-tour tool policy: at most two dependent call-id cycles,
-        # then a final synthesis without tools.
+        # Bound dependent native tool cycles and the total native tool calls.
+        # Reserve a final synthesis without tools when the limit is reached.
         max_tool_rounds = max(1, min(32, int(self.inference.max_tool_iterations)))
         max_tool_calls = max_tool_rounds
         executed_tool_calls = 0
@@ -3006,6 +3017,17 @@ class ConversationService:
             pending_tools: list[ToolCallDelta] = []
             round_done = False
             got_terminal_chunk = False
+            usage = {}
+            budget = self.orchestrator.get(run_id).budget
+            elapsed = (
+                (datetime.now(timezone.utc) - budget.started_at).total_seconds()
+                if budget.started_at is not None else 0.0
+            )
+            if budget.would_exceed() or elapsed >= budget.max_duration_seconds:
+                finish_reason = "budget_exceeded"
+                got_terminal_chunk = True
+                working["tool_stop_reason"] = "run_budget_exhausted"
+                break
             stream_tools = (
                 tools_payload
                 if allow_tools and tool_round < max_tool_rounds and executed_tool_calls < max_tool_calls
@@ -3013,7 +3035,7 @@ class ConversationService:
             )
             # Preloads and continuation observations are part of the actual request.
             # Always measure them before the provider call, with the exact tool set.
-            if tool_round > 0 or working.get("tool_preloads_sourced"):
+            if tool_round > 0 or working.get("tool_preloads_sourced") or tools_payload:
                 rebudget = self._rebudget_after_body_change(
                     run_id, call_index=tool_round, include_tools=bool(stream_tools)
                 )
@@ -3114,6 +3136,15 @@ class ConversationService:
                 break
             if not pending_tools:
                 finish_reason = "error"
+                break
+            budget = self.orchestrator.get(run_id).budget
+            elapsed = (
+                (datetime.now(timezone.utc) - budget.started_at).total_seconds()
+                if budget.started_at is not None else 0.0
+            )
+            if budget.would_exceed() or elapsed >= budget.max_duration_seconds:
+                finish_reason = "budget_exceeded"
+                working["tool_stop_reason"] = "run_budget_exhausted"
                 break
             if not stream_tools or len(pending_tools) > max_tool_calls - executed_tool_calls:
                 # A batch is atomic at the protocol boundary: never silently drop
@@ -3264,7 +3295,7 @@ class ConversationService:
                         canonical,
                         args if isinstance(args, dict) else {"value": args},
                         run_id=run_id,
-                        idempotency_key=f"{run_id}:{call_id}",
+                        idempotency_key=f"{run_id}:{tool_round}:{call_id}",
                         allowed_tools=allowed,
                     )
                     out = invocation.output or {}

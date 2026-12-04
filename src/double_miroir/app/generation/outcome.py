@@ -13,6 +13,7 @@ class CompletionOutcome(StrEnum):
     CANCEL = "cancel"
     REFUSE = "refuse"
     ERROR = "error"
+    BUDGET = "budget"
 
 
 def outcome_from_finish(
@@ -44,6 +45,8 @@ def outcome_from_finish(
         return CompletionOutcome.REFUSE
     if reason in {"interrupted", "cancelled", "canceled"}:
         return CompletionOutcome.CANCEL
+    if reason == "budget_exceeded":
+        return CompletionOutcome.BUDGET
     if reason in {"error", "failed", "failure"}:
         return CompletionOutcome.ERROR
     if reason == "stop":
@@ -60,6 +63,8 @@ def terminal_state_for_outcome(outcome: CompletionOutcome) -> RunState:
         return RunState.OUTPUT_LIMITED
     if outcome is CompletionOutcome.REFUSE:
         return RunState.REFUSED
+    if outcome is CompletionOutcome.BUDGET:
+        return RunState.BUDGET_EXCEEDED
     if outcome is CompletionOutcome.ERROR:
         return RunState.FAILED
     return RunState.COMPLETE

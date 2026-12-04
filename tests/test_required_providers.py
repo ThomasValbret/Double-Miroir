@@ -97,7 +97,7 @@ def test_anthropic_mock_http_accepts_anthropic_tools():
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode())
         assert body["model"] == "claude-sonnet-4-5"
-        assert body["tools"][0]["name"] == "search.cited"
+        assert body["tools"][0]["name"] == "search-cited"
         assert "input_schema" in body["tools"][0]
         return httpx.Response(
             200,

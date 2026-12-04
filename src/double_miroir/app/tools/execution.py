@@ -284,6 +284,13 @@ def build_execution_tool_stack(
         return {"ok": True, "files": ws.list_files(), "untrusted": True}
 
     def _host_command(payload: dict[str, Any]) -> dict[str, Any]:
+        gen = generated_code_execution_status(supervisor.capabilities)
+        if gen["status"] != "available" and not demo_ok:
+            return {
+                "ok": False, "status": "unavailable", "untrusted": True,
+                "error": "host.command requires a qualified execution backend",
+                "generated_code": gen,
+            }
         try:
             ws = _workspace(payload)
             command = str(payload.get("command") or payload.get("name") or "")
@@ -297,6 +304,9 @@ def build_execution_tool_stack(
             )
             changed = list(result.get("files_changed") or [])
             result["assets"] = _register_assets(payload, changed, ws=ws)
+            if gen["status"] != "available":
+                result["demo_limited"] = True
+                result["status"] = "demo_limited"
             return result
         except (WorkspaceExecError, PermissionError) as exc:
             return {
