@@ -115,7 +115,9 @@ def main():
             with zipfile.ZipFile(bundle / "project.zip") as original, zipfile.ZipFile(candidate, "w") as new:
                 for item in original.infolist():
                     new.writestr(item, original.read(item))
-                new.writestr("db/migrations/999_upgrade_witness.sql",
+                count = sum(i.filename.startswith("db/migrations/") and i.filename.endswith(".sql")
+                            for i in original.infolist())
+                new.writestr(f"db/migrations/{count+1:03d}_upgrade_witness.sql",
                              "CREATE TABLE dm_upgrade_witness (value text NOT NULL); "
                              "INSERT INTO dm_upgrade_witness VALUES ('preserved');")
             m2 = Manager(home, bundle=candidate, uv=uv, pixi=pixi, log=m.log)
