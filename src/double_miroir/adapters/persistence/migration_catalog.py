@@ -22,6 +22,8 @@ def load_migrations(directory: Path) -> list[Migration]:
         match = re.fullmatch(r"(\d{3})_[a-zA-Z0-9_]+\.sql", path.name)
         if not match or match[1] in numbers or path.is_symlink() or not path.is_file():
             raise RuntimeError("Invalid migration catalog: " + path.name)
+        if int(match[1]) != len(result) + 1:
+            raise RuntimeError("Missing or out-of-order migration before " + path.name)
         numbers.add(match[1])
         # Normalize line endings for equivalent Windows and Linux source builds.
         sql = path.read_text(encoding="utf-8")
