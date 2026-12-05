@@ -239,10 +239,10 @@ class WorkspaceStore:
                     self._messages[conv.id] = self.chat_store.list_messages(conv.id)
         if conv is None:
             raise NotFoundError(f"Unknown conversation {conversation_id}")
-        if conv.profile_id != actor:
-            # Project-shared conversations: allow project members.
-            if conv.project_id is None:
-                raise IsolationError("Conversation belongs to another profile")
+        if conv.profile_id != actor and conv.project_id is None:
+            raise IsolationError("Conversation belongs to another profile")
+        # Even the author of a conversation may have left its project.
+        if conv.project_id is not None:
             self._require_project_access(conv.project_id, actor)
         return conv
 
@@ -407,8 +407,10 @@ class WorkspaceStore:
     # --- internals -----------------------------------------------------------
 
     def _require_project_access(self, project_id: UUID, actor: UUID) -> Project:
+        # A cached project is not evidence that its instructions, memory
+        # policy, or membership are still valid in another server process.
         project = self._projects.get(project_id)
-        if project is None and self.chat_store is not None:
+        if self.chat_store is not None:
             project = self.chat_store.get_project(project_id)
             if project is not None:
                 self._projects[project.id] = project
@@ -416,6 +418,8 @@ class WorkspaceStore:
                 members.add(project.owner_profile_id)
                 if self.chat_store.is_project_member(project_id, actor):
                     members.add(actor)
+            else:
+                self._projects.pop(project_id, None)
         if project is None:
             raise NotFoundError(f"Unknown project {project_id}")
         members = self._project_members.get(project_id, set())

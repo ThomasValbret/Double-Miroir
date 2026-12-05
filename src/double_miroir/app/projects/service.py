@@ -259,7 +259,7 @@ class ProjectSourcesService:
                     seen_admit.add(raw_id)
                 continue
 
-            if project_id is not None and src.project_id != project_id:
+            if src.project_id != project_id:
                 item = {
                     "input_id": raw_token,
                     "public_id": str(src.id),
@@ -362,10 +362,12 @@ class ProjectSourcesService:
 
     def _require(self, source_id: UUID, *, actor: UUID) -> ProjectSource:
         src = self._items.get(source_id)
-        if src is None and self.store is not None and hasattr(self.store, "get"):
+        if self.store is not None and hasattr(self.store, "get"):
             src = self.store.get(source_id)
             if src is not None:
                 self._items[source_id] = src
+            else:
+                self._items.pop(source_id, None)
         if src is None:
             raise NotFoundError(f"Unknown project source {source_id}")
         if src.profile_id != actor:

@@ -363,14 +363,16 @@ class ConnectionService:
 
     def get(self, connection_id: UUID) -> ProviderConnection:
         item = self._items.get(connection_id)
-        if item is None and self._store is not None:
+        if self._store is not None:
+            # Disable/rotation in another process must invalidate cached keys.
             try:
-                loaded = self._store.get(connection_id)
-            except Exception:
-                loaded = None
-            if loaded is not None:
-                self._items[loaded.id] = loaded
-                item = loaded
+                item = self._store.get(connection_id)
+            except Exception as exc:
+                raise DomainError("Connection authority unavailable") from exc
+            if item is not None:
+                self._items[item.id] = item
+            else:
+                self._items.pop(connection_id, None)
         if item is None:
             raise NotFoundError(f"Unknown connection {connection_id}")
         return item
