@@ -53,15 +53,16 @@ def assert_thread(m,email,password,cid):
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument("--mode",choices=["docker","external"],default="docker")
+    parser.add_argument("--mode",choices=["docker","native","external"],default="docker")
     parser.add_argument("--dsn",default="")
     args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="dm-accept-") as work:
         root=Path(work)
         bundle=prepare(root/"payload")
         uv=bundle/("uv.exe" if os.name=="nt" else "uv")
+        pixi=bundle/("pixi.exe" if os.name=="nt" else "pixi")
         home=root/"installation espace ü"
-        m=Manager(home,bundle=bundle/"project.zip",uv=uv,log=lambda s:print(s,flush=True))
+        m=Manager(home,bundle=bundle/"project.zip",uv=uv,pixi=pixi,log=lambda s:print(s,flush=True))
         email=f"fixture-{uuid4().hex}@localhost"
         password="Install-fixture-"+uuid4().hex
         with m.lock(create=True):
@@ -88,7 +89,7 @@ def main():
                 raise AssertionError("Native chat did not complete")
             assert_thread(m,email,password,cid)
             key=(m.path("data")/"fernet.key").read_bytes()
-            m2=Manager(home,bundle=bundle/"project.zip",uv=uv,log=m.log)
+            m2=Manager(home,bundle=bundle/"project.zip",uv=uv,pixi=pixi,log=m.log)
             assert m2.process() and m2.process().pid==m.process().pid
             doctor=m2.doctor()
             assert not [r for r in doctor if r[1]=="ERREUR"],doctor
@@ -116,13 +117,22 @@ def main():
             assert (m2.path("data")/"fernet.key").read_bytes()==key
             if args.mode=="docker":
                 assert m2.volume_exists() and m2.container_info() is None
+            if args.mode=="native":
+                assert (m2.path("pg-data")/"PG_VERSION").is_file()
+                assert not m2.path("pg-runtime").exists() and not m2.path("pg-cache").exists()
+                assert not (m2.path("pg-data")/"postmaster.pid").exists()
+                system_id=m2.state["native_system_id"]
             with m2.lock():
                 m2.install()
                 m2.start()
             assert_thread(m2,email,password,cid)
             assert (m2.path("data")/"fernet.key").read_bytes()==key
+            if args.mode=="native":
+                assert m2.state["native_system_id"]==system_id
             with m2.lock():
                 m2.uninstall(purge=True)
+            if args.mode=="native":
+                assert not m2.path("pg-data").exists() and not m2.path("pg-runtime").exists()
             assert not m2.exists and not m2.path("data").exists()
             print("PASS install / TLS / native mock chat / doctor / reopen / stop / rebind / kill / repair / uninstall / reinstall / purge")
         finally:

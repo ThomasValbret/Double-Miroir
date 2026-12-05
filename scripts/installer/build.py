@@ -19,9 +19,11 @@ def main():
     name="Double-Miroir-Setup-"+("windows" if os.name=="nt" else "linux")+"-"+(
         "arm64" if platform.machine().lower() in {"arm64","aarch64"} else "x64")
     uv=assets/("uv.exe" if os.name=="nt" else "uv")
+    pixi=assets/("pixi.exe" if os.name=="nt" else "pixi")
     subprocess.run([sys.executable,"-m","PyInstaller","--noconfirm","--clean","--onefile","--windowed",
         "--name",name,"--distpath",str(output),"--workpath",str(root/"build"/"installer-pyinstaller"),
         "--specpath",str(root/"build"),"--add-binary",str(uv)+":.",
+        "--add-binary",str(pixi)+":.",
         "--add-data",str(assets/"project.zip")+":.",
         str(root/"scripts/installer/manager.py")],cwd=root,check=True)
     executable=output/(name+(".exe" if os.name=="nt" else ""))

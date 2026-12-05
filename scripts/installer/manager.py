@@ -30,10 +30,11 @@ def assets():
 
 
 class Window:
-    def __init__(self,root,bundle,uv,initial_root):
+    def __init__(self,root,bundle,uv,pixi,initial_root):
         self.root=root
         self.bundle=bundle
         self.uv=uv
+        self.pixi=pixi
         self.busy=False
         self.events=queue.Queue()
         self.buttons=[]
@@ -47,8 +48,8 @@ class Window:
         self.status=tk.StringVar(value="Prêt")
         self.summary=tk.StringVar(value="Choisir le dossier d’installation.")
         root.title("Double-Miroir | Installation et maintenance")
-        root.geometry("880x760")
-        root.minsize(720,650)
+        root.geometry("900x800")
+        root.minsize(720,690)
         root.configure(background="#14241d")
         style=ttk.Style(root)
         style.theme_use("clam")
@@ -86,12 +87,17 @@ class Window:
         modes=ttk.Frame(install)
         modes.grid(row=3,column=1,sticky="w",pady=3)
         ttk.Label(install,text="Base persistante").grid(row=3,column=0,sticky="w")
-        self.rb_docker=ttk.Radiobutton(modes,text="PostgreSQL géré (Docker)",variable=self.db,value="docker",command=self.db_changed)
+        self.rb_docker=ttk.Radiobutton(modes,text="Docker",variable=self.db,value="docker",command=self.db_changed)
         self.rb_docker.pack(side="left",padx=(0,8))
-        self.rb_external=ttk.Radiobutton(modes,text="PostgreSQL existant",variable=self.db,value="external",command=self.db_changed)
+        self.rb_native=ttk.Radiobutton(modes,text="Privé sans Docker",variable=self.db,value="native",command=self.db_changed)
+        self.rb_native.pack(side="left",padx=(0,8))
+        self.rb_external=ttk.Radiobutton(modes,text="Externe",variable=self.db,value="external",command=self.db_changed)
         self.rb_external.pack(side="left")
+        self.db_buttons=(self.rb_docker,self.rb_native,self.rb_external)
         self.dsn_entry=entry("URI externe (masquée)",self.dsn,4,show="•")
-        self.add_button(install,"Prérequis Docker",self.prerequisites).grid(row=4,column=2)
+        self.add_button(install,"Installer Docker / WSL",self.prerequisites).grid(row=4,column=2)
+        if not WINDOWS:
+            self.add_button(install,"Autoriser accès Docker",self.docker_access).grid(row=3,column=2)
         entry("Email admin initial",self.email,5)
         entry("Mot de passe initial",self.password,6,show="•")
         ttk.Label(install,text="12 caractères min.  ·  jamais réinitialisé par une réparation",style="Sub.TLabel").grid(row=7,column=1,sticky="w",padx=8)
@@ -129,7 +135,7 @@ class Window:
         self.log.see("end");self.log.configure(state="disabled")
 
     def get_manager(self):
-        return Manager(self.dir.get(),bundle=self.bundle,uv=self.uv,log=lambda s:self.events.put(("log",s)))
+        return Manager(self.dir.get(),bundle=self.bundle,uv=self.uv,pixi=self.pixi,log=lambda s:self.events.put(("log",s)))
 
     def read_config(self):
         try:
@@ -140,7 +146,8 @@ class Window:
                 self.dsn.set("")  # Never reload stored credentials into the GUI.
                 self.summary.set(("Installation prête" if s["installed"] else "Installation incomplète")+
                     "  ·  "+browser_url(s["host"],s["port"]))
-                self.rb_docker.state(["disabled"]);self.rb_external.state(["disabled"])
+                for b in self.db_buttons:
+                    b.state(["!disabled"] if m.can_switch_backend() else ["disabled"])
                 # Non-blocking, passive process status on reopening the manager.
                 chosen=str(m.root)
                 def probe():
@@ -157,14 +164,14 @@ class Window:
                 threading.Thread(target=probe,daemon=True).start()
             else:
                 self.summary.set("Aucune installation dans ce dossier.")
-                self.rb_docker.state(["!disabled"]);self.rb_external.state(["!disabled"])
+                for b in self.db_buttons:b.state(["!disabled"])
             self.db_changed()
         except (InstallError,OSError) as exc:
             self.summary.set(str(exc))
 
     def db_changed(self):
         try:
-            enabled=self.db.get()=="external" and not self.get_manager().exists
+            enabled=self.db.get()=="external" and self.get_manager().can_switch_backend()
         except InstallError:
             enabled=False
         self.dsn_entry.state(["!disabled"] if enabled else ["disabled"])
@@ -192,7 +199,8 @@ class Window:
         except InstallError as exc:
             messagebox.showerror("Erreur",str(exc));return
         self.busy=True;self.status.set(label+"…")
-        for b in self.buttons:b.state(["disabled"])
+        for b in (*self.buttons,*self.db_buttons):b.state(["disabled"])
+        self.dsn_entry.state(["disabled"])
         # Capture the installation root at click time, and prevent it being
         # edited while an operation is running.
         self.root.configure(cursor="watch")
@@ -249,20 +257,32 @@ class Window:
         if endpoint is None:return
         host,port=endpoint
         db,dsn,email,pwd=self.db.get(),self.dsn.get(),self.email.get(),self.password.get()
-        try:existing=self.get_manager().exists
+        try:
+            manager=self.get_manager()
+            existing=manager.exists
+            switchable=manager.can_switch_backend()
         except InstallError as exc:
             messagebox.showerror("Erreur",str(exc));return
-        if not existing and len(pwd)<12 and db=="docker":
+        if db in {"docker","native"} and (not existing or switchable) and len(pwd)<12:
             messagebox.showerror("Compte initial","Mot de passe de 12 caractères minimum.");return
-        if not existing and db=="external" and not messagebox.askyesno("Base externe",
+        if db=="external" and (not existing or switchable) and not messagebox.askyesno("Base externe",
             "Les migrations seront appliquées à cette base PostgreSQL. Utiliser une base dédiée à Double-Miroir. "
             "Les données existantes ne seront pas supprimées, mais la base sera modifiée. Confirmer ?"):
             return
+        system_install=False
+        fallback=False
+        if db=="docker":
+            system_install=self.docker_consent()
+            if system_install is None:return
+            if switchable:
+                fallback=messagebox.askyesno("Secours automatique",
+                    "Si Docker ne peut pas être utilisé AVANT toute création de données, installer PostgreSQL 16 privé via Pixi/conda-forge, sans Docker ni privilèges système ?")
         self.password.set("");self.dsn.set("")
         def job(m):
             with m.lock(create=True):
                 m.initialize(host,port,db,dsn,allow_network=True)
-                m.install(email=email,password=pwd)
+                m.install(email=email,password=pwd,allow_docker_install=system_install,
+                          allow_native_fallback=fallback)
                 return {"url":m.start(),"open":True}
         self.run("Installer et démarrer",job)
 
@@ -313,16 +333,21 @@ class Window:
     def repair(self):
         if not messagebox.askyesno("Réparation","Arrêter le serveur, restaurer le code du paquet, recréer le venv, contrôler PostgreSQL, appliquer les migrations et relancer ? Données et comptes conservés."):
             return
+        try:m=self.get_manager();mode=m.state["db_mode"]
+        except InstallError as exc:
+            messagebox.showerror("Erreur",str(exc));return
+        system_install=self.docker_consent() if mode=="docker" else False
+        if system_install is None:return
         email,pwd=self.email.get(),self.password.get();self.password.set("")
         def job(m):
             with m.lock():
                 m.stop()
-                m.install(email=email,password=pwd,rebuild=True)
+                m.install(email=email,password=pwd,rebuild=True,allow_docker_install=system_install)
                 return {"url":m.start()}
         self.run("Réparer",job)
 
     def uninstall(self):
-        if not messagebox.askyesno("Désinstallation","Arrêter le serveur et supprimer le code, Python privé, venv, caches et conteneur PostgreSQL géré ? Les conversations, clés et volume de base sont conservés."):
+        if not messagebox.askyesno("Désinstallation","Arrêter le serveur et supprimer le code, les environnements privés (Python et PostgreSQL), leurs caches et le conteneur géré ? Les données et clés sont conservées. Docker et les composants système partagés restent installés."):
             return
         def job(m):
             with m.lock():m.uninstall()
@@ -330,21 +355,38 @@ class Window:
 
     def purge(self):
         from tkinter import simpledialog
-        if simpledialog.askstring("Purge irréversible","Supprimer également les données locales et le volume PostgreSQL géré ? La base externe ne sera jamais supprimée.\nTaper EFFACER pour confirmer.")!="EFFACER":
+        if simpledialog.askstring("Purge irréversible","Supprimer également les données locales et le cluster/volume PostgreSQL géré ? La base externe ne sera jamais supprimée.\nTaper EFFACER pour confirmer.")!="EFFACER":
             return
         def job(m):
             with m.lock():m.uninstall(purge=True)
         self.run("Purge totale",job)
 
+    def docker_consent(self):
+        details=("Installer Docker Desktop via WinGet et préparer WSL2. UAC, conditions de licence et redémarrage peuvent être nécessaires."
+                 if WINDOWS else "Installer le paquet Docker signé de la distribution et démarrer son service local. Une demande sudo/polkit peut apparaître.")
+        return messagebox.askyesnocancel("Autorisation prérequis Docker",
+            details+"\n\nOui : autoriser ces modifications système si nécessaires.\nNon : utiliser uniquement un Docker déjà opérationnel.\nAnnuler : abandonner l'opération.\nLes composants système partagés ne seront pas supprimés à la désinstallation.")
+
     def prerequisites(self):
-        if WINDOWS:
-            url="https://docs.docker.com/desktop/setup/install/windows-install/"
-            text="Docker Desktop en mode conteneurs Linux (WSL2/VMM) est requis pour la base gérée. "
-        else:
-            url="https://docs.docker.com/engine/install/"
-            text="Docker Engine local, accessible à votre compte, est requis pour la base gérée. "
-        if messagebox.askyesno("Prérequis système",text+"Le gestionnaire n'élève pas ses privilèges et ne modifie pas les groupes système. Ouvrir les instructions officielles ?"):
-            webbrowser.open(url)
+        if self.docker_consent() is not True:
+            return
+        from prerequisites import ensure_docker
+        def job(m):
+            with m.lock(create=True):
+                ensure_docker(m,allow_install=True)
+        self.run("Installer et vérifier Docker",job)
+
+    def docker_access(self):
+        if not messagebox.askyesno("Accès Docker (privilèges élevés)",
+            "Ajouter votre compte au groupe docker donne un accès équivalent à root. "
+            "Cela ne rend pas le socket public, mais change vos droits système. "
+            "Préférer PostgreSQL privé si Docker n'est pas nécessaire. Confirmer l'ajout ?"):
+            return
+        from prerequisites import grant_linux_docker_access
+        def job(m):
+            with m.lock(create=True):
+                grant_linux_docker_access(m)
+        self.run("Autoriser l'accès Docker",job)
 
     def open_logs(self):
         try:
@@ -371,19 +413,21 @@ def main():
     parser.add_argument("--verify-bundle",type=Path,help=argparse.SUPPRESS)
     args=parser.parse_args()
     bundle,uv=assets()
+    pixi=bundle.parent/("pixi.exe" if WINDOWS else "pixi")
     if args.verify_bundle:
         # Packaging witness: the frozen executable can read both payloads.
         from manager_core import safe_extract,file_hash
         import subprocess
         with tempfile.TemporaryDirectory() as tmp:
             safe_extract(bundle,Path(tmp)/"source")
-        manager=Manager(args.verify_bundle.parent,bundle=bundle,uv=uv)
+        manager=Manager(args.verify_bundle.parent,bundle=bundle,uv=uv,pixi=pixi)
         result=manager.command([uv,"--version"],timeout=20)
-        args.verify_bundle.write_text(json.dumps({"archive_sha256":file_hash(bundle),"uv":result}),encoding="utf-8")
+        postgres=manager.command([pixi,"--version"],timeout=20)
+        args.verify_bundle.write_text(json.dumps({"archive_sha256":file_hash(bundle),"uv":result,"pixi":postgres}),encoding="utf-8")
         return
     try:
         root=tk.Tk()
-        Window(root,bundle,uv,args.root)
+        Window(root,bundle,uv,pixi,args.root)
         if args.smoke_gui:
             root.update_idletasks();root.after(200,root.destroy)
         root.mainloop()

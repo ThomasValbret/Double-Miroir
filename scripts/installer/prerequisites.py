@@ -34,7 +34,7 @@ def linux_docker_plan():
     """Distribution-signed packages only. No adding repositories or removing alternatives."""
     if Path("/usr/bin/apt-get").is_file():
         return [["/usr/bin/apt-get","update"],
-                ["/usr/bin/apt-get","install","-y","docker.io"]]
+                ["/usr/bin/apt-get","install","-y","--no-remove","docker.io"]]
     if Path("/usr/bin/dnf").is_file():
         # Fedora's native Moby engine package.
         return [["/usr/bin/dnf","install","-y","moby-engine"]]
