@@ -25,9 +25,11 @@ def database_check():
             tokens = [row[0] for row in cur.fetchall()]
             encrypted = len(tokens)
             if tokens:
-                from double_miroir.app.auth.crypto import ensure_fernet_key
                 from double_miroir.app.connections.service import SecretBox
-                box = SecretBox(key=ensure_fernet_key(require_existing=True, durable=True))
+                key = Path(os.environ["DM_DATA_ROOT"]) / "fernet.key"
+                if key.is_symlink() or key.is_junction() or not key.is_file():
+                    raise RuntimeError("Original encryption key required")
+                box = SecretBox(key=key.read_bytes().strip())
                 for token in tokens:
                     box.open(token)  # verify original key; never print plaintext
             cur.execute("SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname='vector')")
