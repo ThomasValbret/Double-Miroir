@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
-import resource
+try:
+    import resource
+except ImportError:  # Windows has no POSIX rlimits.
+    resource = None
 import shutil
 import signal
 import subprocess
@@ -256,6 +259,8 @@ class SandboxExecutor:
         run_key: str | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
+        if resource is None or os.name != "posix":
+            raise SandboxExecutionError("No qualified native sandbox on this OS; execution refused")
         if self.capabilities.backend == IsolationBackend.BUBBLEWRAP:
             from double_miroir.sandboxd.linux import run_isolated, LinuxSandboxError
             if not self.capabilities.driver_ready:

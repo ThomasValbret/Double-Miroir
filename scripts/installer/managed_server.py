@@ -1,0 +1,111 @@
+"""Private child entrypoint: DB diagnostics, first admin, managed HTTPS."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import threading
+from pathlib import Path
+
+
+def database_check():
+    import psycopg
+    from double_miroir.adapters.persistence.postgres import MIGRATIONS_DIR
+    expected={p.name for p in MIGRATIONS_DIR.glob("*.sql")}
+    if not expected:
+        raise RuntimeError("Missing migrations")
+    with psycopg.connect(os.environ["DATABASE_URL"],connect_timeout=5) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT filename FROM schema_migrations")
+            applied={row[0] for row in cur.fetchall()}
+            cur.execute("SELECT count(*), count(*) FILTER(WHERE is_admin) FROM accounts")
+            accounts,admins=cur.fetchone()
+            cur.execute("SELECT count(*) FROM provider_connections WHERE api_key_sealed <> ''")
+            encrypted=cur.fetchone()[0]
+            cur.execute("SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname='vector')")
+            vector=cur.fetchone()[0]
+    return {"missing":sorted(expected-applied),"unknown":sorted(applied-expected),
+            "account_count":accounts,"admin_count":admins,"encrypted_connections":encrypted,"vector":vector}
+
+
+def serve(token):
+    import uvicorn
+    from double_miroir.adapters.http import create_app
+    root=Path(os.environ["DM_MANAGER_ROOT"])
+    control=root/"stop.json"
+    os.environ["DM_ALLOW_PLAIN_PASSWORD"]="0"
+    config=uvicorn.Config(create_app(),host=os.environ["DM_MANAGER_HOST"],
+        port=int(os.environ["DM_MANAGER_PORT"]),ssl_certfile=str(root/"data/cert.pem"),
+        ssl_keyfile=str(root/"data/key.pem"),access_log=False,timeout_graceful_shutdown=10)
+    server=uvicorn.Server(config)
+    ended=threading.Event()
+    def monitor():
+        while not ended.wait(0.2):
+            try:
+                if json.loads(control.read_text(encoding="utf-8")).get("token")==token:
+                    server.should_exit=True
+                    return
+            except (OSError,ValueError,AttributeError):
+                continue
+    thread=threading.Thread(target=monitor,daemon=True)
+    thread.start()
+    try:
+        server.run()
+    finally:
+        ended.set()
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("action",choices=["serve","db-ping","db-check","migrate","seed","key-init"])
+    parser.add_argument("--token",default="")
+    args=parser.parse_args()
+    if not os.environ.get("DATABASE_URL"):
+        raise RuntimeError("Durable DATABASE_URL required")
+    if args.action=="serve":
+        if not args.token:
+            raise RuntimeError("Missing manager token")
+        serve(args.token)
+        return
+    if args.action=="db-ping":
+        import psycopg
+        with psycopg.connect(os.environ["DATABASE_URL"],connect_timeout=5) as conn:
+            conn.execute("SELECT 1")
+        result={"ok":True}
+    elif args.action=="migrate":
+        from double_miroir.adapters.persistence.postgres import apply_migrations
+        result={"applied":apply_migrations()}
+    elif args.action=="db-check":
+        result=database_check()
+    elif args.action=="key-init":
+        from double_miroir.app.auth.crypto import ensure_fernet_key
+        report=database_check()
+        if report["encrypted_connections"] and not (Path(os.environ["DM_DATA_ROOT"])/"fernet.key").is_file():
+            raise RuntimeError("Original encryption key required")
+        ensure_fernet_key()
+        result={"ok":True}
+    elif args.action=="seed":
+        # No password argument, log or persisted installer state. Never reuse
+        # seed-admin's existing-account password-reset behavior during repair.
+        value=json.load(sys.stdin)
+        import psycopg
+        with psycopg.connect(os.environ["DATABASE_URL"],autocommit=True) as conn:
+            conn.execute("SELECT pg_advisory_lock(473672839192714)")
+            if database_check()["account_count"]:
+                raise RuntimeError("Refusing to overwrite an existing account")
+            from double_miroir.app.compose import compose_service
+            svc=compose_service()
+            svc.auth.seed_admin(email=value["email"],password=value["password"])
+        result={"ok":True}
+    print(json.dumps(result))
+
+
+if __name__=="__main__":
+    try:
+        main()
+    except Exception as exc:
+        # Never print a DB URL, password, provider key or traceback from these
+        # privileged local setup actions. The manager reports the failed step.
+        print("Managed setup error: "+type(exc).__name__,file=sys.stderr)
+        raise SystemExit(1)

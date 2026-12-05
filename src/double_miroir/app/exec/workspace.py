@@ -8,7 +8,8 @@ import shutil
 import stat
 import zipfile
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import os
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -131,7 +132,11 @@ class RunWorkspace:
     def resolve(self, rel: str) -> Path:
         """Resolve a relative path; refuse absolute / traversal."""
         raw = (rel or "").strip()
-        if not raw or raw.startswith("/") or raw.startswith("~"):
+        # Reject Windows drive/UNC/ADS/device spellings on every platform.
+        win = PureWindowsPath(raw)
+        if (not raw or raw.startswith(("/", "\\", "~")) or win.drive
+                or any(":" in p or PureWindowsPath(p).is_reserved() for p in win.parts)
+                or ".." in win.parts):
             raise WorkspaceExecError("absolute or empty path refused")
         # Normalize separators; reject parent segments.
         parts = Path(raw).parts
@@ -141,8 +146,8 @@ class RunWorkspace:
         for part in (raw_path, *raw_path.parents):
             if part == self.root:
                 break
-            if part.is_symlink():
-                raise WorkspaceExecError("symlink refused")
+            if part.is_symlink() or part.is_junction():
+                raise WorkspaceExecError("symlink/junction refused")
         if raw_path.exists() and not raw_path.is_dir():
             info = raw_path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -220,16 +225,20 @@ class RunWorkspace:
         out: list[dict[str, Any]] = []
         if not self.root.exists():
             return out
-        for path in sorted(self.root.rglob("*")):
-            if path.is_symlink() or not path.is_file():
-                continue
-            if path.stat().st_nlink != 1 or path.stat().st_size > self.max_file_bytes:
-                continue
-            rel = str(path.relative_to(self.root)).replace("\\", "/")
-            # Hide sandbox runner entry files from the user-facing listing.
-            if Path(rel).name.startswith("_dm_"):
-                continue
-            out.append(self._file_meta(rel, path))
+        for parent, dirs, names in os.walk(self.root, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if not (Path(parent)/d).is_symlink()
+                             and not (Path(parent)/d).is_junction())
+            for name in sorted(names):
+                path = Path(parent)/name
+                if path.is_symlink() or path.is_junction() or not path.is_file():
+                    continue
+                if path.stat().st_nlink != 1 or path.stat().st_size > self.max_file_bytes:
+                    continue
+                rel = path.relative_to(self.root).as_posix()
+                if Path(rel).name.startswith("_dm_"):
+                    continue
+                out.append(self._file_meta(rel, path))
+        out.sort(key=lambda m: m["path"])
         return out
 
     def snapshot_files(self) -> dict[str, bytes]:

@@ -2,7 +2,18 @@
 
 Durable **agentic execution** platform (Python modular monolith) with a single ReAct chat harness, HTTP providers, hybrid memory retrieval, deterministic attachments, and a local TLS UI.
 
-## Install clef en main
+## Installateur graphique (Windows et Linux)
+
+Voir [Installation et maintenance](docs/desktop_installer.md). Le gestionnaire
+natif embarque le code du commit et uv, installe Python 3.12 et les dépendances
+dans un répertoire privé, démarre une base PostgreSQL persistante (Docker local
+ou base externe dédiée) et le serveur HTTPS. Adresse et port configurables,
+arrêt/kill, Docteur, réparation et désinstallation avec conservation des données
+par défaut. Builds Windows x64, Linux x64 et ARM64 dans le workflow
+`Desktop installers`. L'exécution isolée de code sur Windows natif reste
+désactivée jusqu'à un backend qualifié (pas de fallback non confiné).
+
+## Install clef en main (ancien script Linux, développement)
 
 ```bash
 chmod +x scripts/install.sh scripts/init_db.sh

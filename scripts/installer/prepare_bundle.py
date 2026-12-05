@@ -1,0 +1,25 @@
+"""Build the exact Git checkout into an installer payload. No secrets/.git/.env."""
+import argparse
+import shutil
+import subprocess
+from pathlib import Path
+
+
+def prepare(target):
+    root=Path(__file__).resolve().parents[2]
+    target=Path(target).resolve()
+    target.mkdir(parents=True,exist_ok=True)
+    uv=shutil.which("uv")
+    if not uv:
+        raise RuntimeError("uv must be installed in the build environment")
+    shutil.copy2(uv,target/Path(uv).name)
+    subprocess.run(["git","archive","--format=zip","-o",str(target/"project.zip"),"HEAD",
+                    "README.md","pyproject.toml","src","db","scripts/installer/managed_server.py"],
+                   cwd=root,check=True)
+    return target
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("target",type=Path)
+    prepare(parser.parse_args().target)

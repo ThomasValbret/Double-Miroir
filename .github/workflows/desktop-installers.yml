@@ -1,0 +1,117 @@
+name: Desktop installers
+
+on:
+  pull_request:
+    paths:
+      - "scripts/installer/**"
+      - "src/double_miroir/sandboxd/**"
+      - "src/double_miroir/app/exec/**"
+      - "src/double_miroir/adapters/http/app.py"
+      - "src/double_miroir/app/compose.py"
+      - "src/double_miroir/cli.py"
+      - "db/migrations/**"
+      - "pyproject.toml"
+      - "tests/test_desktop_installer.py"
+      - ".github/workflows/desktop-installers.yml"
+  push:
+    branches: [main]
+    paths:
+      - "scripts/installer/**"
+      - "src/double_miroir/sandboxd/**"
+      - "src/double_miroir/app/exec/**"
+      - "src/double_miroir/adapters/http/app.py"
+      - "src/double_miroir/app/compose.py"
+      - "src/double_miroir/cli.py"
+      - "db/migrations/**"
+      - "pyproject.toml"
+      - "tests/test_desktop_installer.py"
+      - ".github/workflows/desktop-installers.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Packaging is also dispatchable at any commit; do not spend three complete
+# native installs on every unrelated application edit.
+concurrency:
+  group: desktop-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Installer / ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            os: windows-2025
+          - platform: linux-x64
+            os: ubuntu-22.04
+          - platform: linux-arm64
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      NO_PROXY: "127.0.0.1,localhost,::1"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build dependencies
+        run: |
+          python -m pip install -r scripts/installer/requirements-build.txt
+          python -m pip install -e ".[dev]"
+          python -c "import tkinter,psutil,cryptography"
+      - name: Manager and platform security tests
+        run: python -m pytest -q tests/test_desktop_installer.py
+      - name: Build native installer
+        run: python scripts/installer/build.py --output dist/installer
+      - name: Frozen Windows bundle and GUI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist/installer/*.exe | Select-Object -First 1
+          if (-not $exe) { throw "missing installer" }
+          $receipt = Join-Path $env:RUNNER_TEMP "dm-bundle.json"
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList @("--verify-bundle", ('"' + $receipt + '"')) -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or -not (Test-Path $receipt)) { throw "frozen bundle check failed" }
+          Get-Content $receipt
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList "--smoke-gui" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "GUI check failed" }
+      - name: Frozen Linux bundle and GUI
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth
+          exe="$(find dist/installer -type f ! -name '*.sha256' | head -n 1)"
+          "$exe" --verify-bundle "$RUNNER_TEMP/dm-bundle.json"
+          cat "$RUNNER_TEMP/dm-bundle.json"
+          xvfb-run -a "$exe" --smoke-gui
+      - name: Windows PostgreSQL fixture (existing native service)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $svc = Get-Service -Name 'postgresql-x64-17' -ErrorAction Stop
+          Set-Service $svc.Name -StartupType Manual
+          Start-Service $svc.Name
+          $env:PGPASSWORD = 'root'
+          & "$env:PGBIN\createdb.exe" -h 127.0.0.1 -U postgres dm_installer_ci
+          if ($LASTEXITCODE -ne 0) { throw "fixture PostgreSQL failed" }
+          python scripts/installer/acceptance.py --mode external --dsn postgresql://postgres:root@127.0.0.1:5432/dm_installer_ci
+          if ($LASTEXITCODE -ne 0) { throw "native Windows acceptance failed" }
+          $count = & "$env:PGBIN\psql.exe" -h 127.0.0.1 -U postgres -d dm_installer_ci -tAc "SELECT count(*) FROM accounts"
+          if ($LASTEXITCODE -ne 0 -or [int]$count -lt 1) { throw "external database was not preserved" }
+      - name: Linux full install / repair / uninstall with managed Docker
+        if: runner.os == 'Linux'
+        run: python scripts/installer/acceptance.py --mode docker
+      - name: Upload qualified installer and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: Double-Miroir-Setup-${{ matrix.platform }}
+          path: dist/installer/*
+          if-no-files-found: error
+          retention-days: 30
