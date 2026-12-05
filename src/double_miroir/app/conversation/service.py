@@ -252,6 +252,8 @@ class ConversationService:
             if getattr(corpus, "attachments", None) is None:
                 corpus.attachments = self.attachments
         self.corpus = corpus
+        self.tools.search.personal_search = self._search_personal_corpus
+        self.tools.search.personal_authority = self._personal_corpus_authority
         if local_folders is None:
             from double_miroir.app.connectors import LocalFolderConnector
 
@@ -4311,8 +4313,8 @@ class ConversationService:
                 seen_call_ids.add(call_id)
                 try:
                     args = json.loads(tc.arguments or "{}")
-                except json.JSONDecodeError:
-                    args = {"raw": tc.arguments}
+                except (json.JSONDecodeError, TypeError):
+                    args = None  # Invalid wire JSON must not execute a no-required-args tool.
                 run = self.orchestrator.get(run_id)
                 if isinstance(args, dict):
                     args = inject_host_identity(
@@ -4331,7 +4333,7 @@ class ConversationService:
                 try:
                     invocation = self.tools.invoker.invoke(
                         canonical,
-                        args if isinstance(args, dict) else {"value": args},
+                        args,
                         run_id=run_id,
                         idempotency_key=f"{run_id}:{tool_round}:{call_id}",
                         allowed_tools=allowed,
@@ -5611,6 +5613,66 @@ class ConversationService:
         self.orchestrator.journal.append(run_id,"corpus.documentary",state=run.state,
             payload={k:v for k,v in report.items() if k not in {"documents","candidate_conflicts","missing_sources","themes"}})
         return report,ledger
+
+    def _search_personal_corpus(self, query, *, run_id, profile_id, project_id, limit):
+        """Only search the sources admitted for this specific turn."""
+        from double_miroir.domain.entities import Source, SourceKind, SourceSpan
+
+        if run_id is None:
+            raise IsolationError("Personal corpus search requires a run")
+        run = self.orchestrator.get(run_id)
+        if (run.profile_id, run.project_id) != (profile_id, project_id):
+            raise IsolationError("Personal corpus scope mismatch")
+        working = self.orchestrator.working_memory(run_id)
+        self.context_authority.check(run, working, "corpus_search")
+        admitted = list(working.get("source_ids") or [])
+        if not admitted:
+            return []
+        rows = self.corpus.retrieve(
+            actor=profile_id, profile_id=profile_id, project_id=project_id,
+            query=query, budget_chars=4000, limit=limit, selected_source_ids=admitted,
+        )
+        result = []
+        for hit in rows:
+            text = hit.text
+            if not text.strip():
+                continue
+            source = Source(uri=f"corpus://{hit.source_id}", title=hit.title,
+                kind=SourceKind.CORPUS, profile_id=profile_id, project_id=project_id,
+                untrusted=True, metadata={"family": "personal_corpus", "stub": False,
+                    "entry_id": str(hit.entry_id), "source_ref": hit.source_id,
+                    "revision": hit.digest, "admitted_run_id": str(run_id)})
+            span = SourceSpan(source_id=source.id, start=hit.char_start,
+                              end=hit.char_start + len(text), text=text, locator=hit.locator)
+            if self._personal_corpus_authority(source, {"run_id": str(run_id),
+                    "profile_id": str(profile_id), "project_id": str(project_id) if project_id else None}):
+                result.append((source, span))
+        return result
+
+    def _personal_corpus_authority(self, source, payload):
+        """Reread and citation must observe the live corpus and original run scope."""
+        try:
+            rid = UUID(str(payload.get("run_id")))
+            run = self.orchestrator.get(rid)
+            meta = source.metadata or {}
+            if (str(rid) != meta.get("admitted_run_id")
+                    or source.profile_id != run.profile_id or source.project_id != run.project_id
+                    or str(run.profile_id) != payload.get("profile_id")
+                    or (str(run.project_id) if run.project_id else None) != payload.get("project_id")):
+                return False
+            working = self.orchestrator.working_memory(rid)
+            self.context_authority.check(run, working, "corpus_reread")
+            admitted = set(working.get("source_ids") or [])
+            return any(str(entry.id) == meta.get("entry_id")
+                       and entry.source_id == meta.get("source_ref")
+                       and entry.digest == meta.get("revision") and entry.revoked_at is None
+                       and not entry.metadata.get("unreadable")
+                       and (entry.source_id in admitted or str(entry.id) in admitted
+                            or str(entry.attachment_id) in admitted
+                            or str(entry.metadata.get("project_source_id") or "") in admitted)
+                       for entry in self.corpus._candidates(run.profile_id, run.project_id))
+        except (DomainError, ValueError, TypeError):
+            return False
 
     def _admit_corpus_passages(
         self, run: Run, working: dict[str, Any]
