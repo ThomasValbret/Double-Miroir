@@ -10,10 +10,8 @@ import shutil
 import sys
 import tempfile
 import threading
-import tkinter as tk
 import webbrowser
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
 
 from manager_core import Manager, InstallError, WINDOWS, address, browser_url, default_root
 
@@ -431,6 +429,9 @@ def main():
         if args.no_gui:
             from console_manager import menu
             return menu(Manager(args.root,bundle=bundle,uv=uv,pixi=pixi,log=print))
+        global tk, filedialog, messagebox, ttk
+        import tkinter as tk
+        from tkinter import filedialog, messagebox, ttk
         root=tk.Tk()
         Window(root,bundle,uv,pixi,args.root)
         if args.smoke_gui:

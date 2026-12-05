@@ -169,6 +169,7 @@ class Manager:
         self.log = log
         self.operation_id=None
         self.current_stage="idle"
+        self.interactive_system=False
 
     def path(self, name):
         p = self.root / name
@@ -548,11 +549,13 @@ class Manager:
 
     def wait_database(self, dsn):
         deadline=time.monotonic()+120
+        last_error=None
         while time.monotonic()<deadline:
             native=self.state["db_mode"]=="native"
             try:
                 result=self.helper("native-ping" if native else "db-ping",dsn,timeout=10)
-            except InstallError:
+            except InstallError as exc:
+                last_error=str(exc)
                 time.sleep(2)
                 continue
             if native:
@@ -562,7 +565,7 @@ class Manager:
                         result["listen"]!="127.0.0.1"):
                     raise InstallError("La base jointe ne correspond pas au cluster privé.")
             return result
-        raise InstallError("PostgreSQL ne répond pas avec les identifiants configurés.")
+        raise InstallError("PostgreSQL indisponible après 120 s. Dernier diagnostic : "+self.redact(last_error or "aucun reçu"))
 
     def remove_dir(self,name):
         path=self.path(name)

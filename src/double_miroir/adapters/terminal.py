@@ -165,10 +165,16 @@ class TerminalClient:
     def model(self,provider,model,connection=None,effort="auto"):
         if effort not in {"auto","rapide","approfondi"}:
             raise TerminalError("Effort auto, rapide ou approfondi.")
+        self.idle()
+        previous=self.selection
         self.selection={"provider":provider,"model":model,"connection_id":uid(connection) if connection and connection!="-" else None,
                         "effort":effort}
         # Server validates the actual connection/model, no inference.
-        self.preferences("thread")
+        try:
+            self.preferences("thread")
+        except Exception:
+            self.selection=previous
+            raise
         self.say("Modèle sélectionné : "+provider+" / "+model)
 
     def preferences(self,scope,patch=None):
@@ -209,6 +215,7 @@ class TerminalClient:
         return row
 
     def files(self):
+        self.require_thread()
         artifacts=self.request("GET","/artifacts",params={"conversation_id":self.thread})["artifacts"]
         attachments=self.request("GET","/attachments",params={"project_id":self.project} if self.project else {})["attachments"]
         for row in attachments:
@@ -224,6 +231,8 @@ class TerminalClient:
         if kind=="file":
             path=f"/attachments/{ident}/download"
             with self.http.stream("GET",path) as response:
+                if not 200<=response.status_code<300:
+                    response.read()
                 self.check(response,"GET",path)
                 digest=response.headers.get("X-Content-Hash","")
                 size=response.headers.get("X-Byte-Size")
@@ -270,6 +279,8 @@ class TerminalClient:
         path=f"/runs/{rid}/events"
         try:
             with self.http.stream("GET",path,params={"cursor":self.cursor,"passive":1}) as response:
+                if not 200<=response.status_code<300:
+                    response.read()
                 self.check(response,"GET",path)
                 for line in response.iter_lines():
                     if not line.startswith("data: "):continue
@@ -443,9 +454,7 @@ Les chemins avec espaces doivent être entre guillemets (syntaxe shlex POSIX).""
 
 
 def interactive(url,ca=None,email=None):
-    client=TerminalClient(url,ca=ca,output=lambda s:print(s,end="" if not s.endswith("\n") else "",flush=True))
-    # Keep prompts and status readable while tokens are streamed.
-    client.output=lambda s:print(s,flush=True)
+    client=TerminalClient(url,ca=ca,output=lambda s:print(s,flush=True))
     try:
         client.login(email or input("Email : "),getpass.getpass("Mot de passe : "))
         client.say(HELP)

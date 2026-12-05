@@ -51,6 +51,15 @@ def privileged_linux(m, argv, *, timeout=1200):
     if os.geteuid()==0:
         raise InstallError("Lancer Double-Miroir en utilisateur normal, pas en root.")
     sudo="/usr/bin/sudo"
+    if Path(sudo).is_file() and getattr(m,"interactive_system",False) and sys.stdin.isatty():
+        # Real terminal prompt, not a password passed through the manager.
+        import subprocess
+        from manager_core import external_dlls
+        with external_dlls():
+            result=subprocess.run([sudo,*argv],env=clean_env(),timeout=timeout)
+        if result.returncode:
+            raise InstallError(f"sudo : code {result.returncode} ; opération système non confirmée.")
+        return
     if Path(sudo).is_file():
         try:
             m.command([sudo,"-n","true"],timeout=8,sensitive=True)
