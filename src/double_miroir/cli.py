@@ -579,14 +579,26 @@ def cmd_serve(args: argparse.Namespace) -> int:
 def cmd_seed_admin(args: argparse.Namespace) -> int:
     import os
 
-    os.environ["DM_ALLOW_PLAIN_PASSWORD"] = "1"
+    import getpass
     from double_miroir.app.compose import compose_service
+    from double_miroir.domain.errors import DomainError
 
     dsn = args.database_url or os.environ.get("DATABASE_URL")
     svc = compose_service(database_url=dsn)
-    account, profile = svc.auth.seed_admin(
-        email=args.email, password=args.password, display_name=args.display_name
-    )
+    password = args.password or os.environ.get("DM_ADMIN_PASSWORD")
+    if svc.auth._load_email(args.email.strip().lower()) is None:
+        if password is None and sys.stdin.isatty():
+            password = getpass.getpass("Initial administrator password (12+ characters): ")
+        if not password or len(password) < 12 or password in {"change-me-now", "change-me"}:
+            print("Initial administrator needs a non-default password of at least 12 characters.", file=sys.stderr)
+            return 1
+    try:
+        account, profile = svc.auth.seed_admin(
+            email=args.email, password=password, display_name=args.display_name
+        )
+    except DomainError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     # Mirror into workspace ACL cache used by chat routes.
     svc.workspace.ensure_account_profile(account, profile)
     print(f"admin_email={account.email}")
@@ -785,7 +797,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_seed = sub.add_parser("seed-admin", help="Bootstrap a local admin account")
     p_seed.add_argument("--email", default="admin@localhost")
-    p_seed.add_argument("--password", default="change-me-now")
+    p_seed.add_argument("--password", default=None, help="Prefer DM_ADMIN_PASSWORD or the interactive prompt")
     p_seed.add_argument("--display-name", default="Admin")
     p_seed.add_argument("--database-url", default=None)
     p_seed.set_defaults(func=cmd_seed_admin)
