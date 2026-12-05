@@ -198,6 +198,10 @@ def build_read_tool_stack(
             if sid is None:
                 return _scope_denied()
             source = research.evidence.get_source(sid)
+            if ((source.metadata or {}).get("family") in {"corpus", "fixture_corpus", "fixture"}
+                    or (source.metadata or {}).get("stub") or source.uri.startswith("corpus://architecture/")
+                    or source.uri.startswith("corpus://security/")):
+                return _scope_denied()
             if not _scope_matches(source, payload):
                 return _scope_denied()
             if (source.metadata or {}).get("family") == "personal_corpus":
@@ -247,6 +251,8 @@ def build_read_tool_stack(
             span = evidence.get_span(span_id)
             source = evidence.get_source(span.source_id)
             if (not _scope_matches(source,payload) or (source.metadata or {}).get("stub")
+                    or (source.metadata or {}).get("family") in {"corpus", "fixture_corpus", "fixture"}
+                    or source.uri.startswith(("corpus://architecture/", "corpus://security/"))
                     or not any(e.span_id==span_id and e.tool_name=="research.evidence"
                                for e in evidence.list_entries(run_id=run_id))
                     or quote not in span.text):
