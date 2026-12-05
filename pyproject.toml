@@ -26,6 +26,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
   "pytest>=8.0",
+  "psutil>=6.0,<8",
+  "build>=1.2,<2",
 ]
 ocr = [
   "pillow>=10.0",
