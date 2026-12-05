@@ -69,6 +69,8 @@ class NativeDatabase:
         env["PIXI_CACHE_DIR"]=str(self.m.path("pg-cache"))
         env["RATTLER_CACHE_DIR"]=str(self.m.path("pg-cache"))
         env["PIXI_HOME"]=str(self.m.path("pg-home"))
+        env["PIXI_NO_CONFIG"]="true"
+        env["XDG_CACHE_HOME"]=str(self.m.path("pg-cache"))
         # Explicit DLL search path for a non-activated Conda environment.
         if WINDOWS:
             dirs=[self.prefix/"Library/bin",self.prefix/"Scripts",self.prefix]
@@ -232,6 +234,8 @@ class NativeDatabase:
 
     def stop(self):
         if not self.cluster.exists():
+            if self.m.state.get("native_system_id"):
+                raise InstallError("Cluster scellé manquant ; restaurer les données avant réparation.")
             return
         # An incomplete initialization without a postmaster cannot have a
         # running managed server. Don't run pg_ctl on an unsealed directory.

@@ -1,4 +1,4 @@
-"""Per-user native install manager. No shell, sudo, global pip or Docker prune."""
+"""Per-user native install manager. No global pip or Docker prune; OS provisioning is explicit."""
 from __future__ import annotations
 
 import hashlib
@@ -128,7 +128,8 @@ def clean_env():
     # alternate Python/uv/PG configuration. Credentials are set explicitly.
     prefixes = ("DM_", "UV_", "PYTHON", "PIP_", "PG", "OPENAI", "ANTHROPIC",
                 "GEMINI", "GOOGLE_", "MISTRAL", "OLLAMA", "AZURE_OPENAI",
-                "NOTION_", "GROQ", "DEEPSEEK", "COHERE", "DOCKER_")
+                "NOTION_", "GROQ", "DEEPSEEK", "COHERE", "DOCKER_",
+                "PIXI_", "CONDA", "RATTLER_", "MAMBA_")
     result = {k:v for k,v in os.environ.items()
               if not k.upper().startswith(prefixes) and k.upper() not in {"DATABASE_URL","VIRTUAL_ENV"}}
     # PyInstaller's library path is for its own bundled interpreter only.
@@ -155,7 +156,7 @@ def external_dlls():
 
 
 class Manager:
-    def __init__(self, root, *, bundle=None, uv=None, log=lambda s: None):
+    def __init__(self, root, *, bundle=None, uv=None, pixi=None, log=lambda s: None):
         chosen = Path(root).expanduser().absolute()
         if any(linked(p) for p in (chosen, *chosen.parents)):
             raise InstallError("Le dossier d'installation ne peut pas traverser un lien/jonction.")
@@ -164,6 +165,7 @@ class Manager:
             raise InstallError("Choisir un dossier dédié, pas le dossier personnel ou la racine.")
         self.bundle = Path(bundle) if bundle else None
         self.uv = str(uv or shutil.which("uv") or "")
+        self.pixi = str(pixi or shutil.which("pixi") or "")
         self.log = log
 
     def path(self, name):
@@ -177,7 +179,7 @@ class Manager:
         value = read_json(self.path(STATE))
         if (not isinstance(value, dict) or value.get("schema") != SCHEMA or
                 not re.fullmatch(r"[a-f0-9]{32}", str(value.get("id",""))) or
-                value.get("db_mode") not in {"docker","external"}):
+                value.get("db_mode") not in {"docker","native","external"}):
             raise InstallError("Marqueur d'installation invalide.")
         address(value["host"], value["port"])
         return value
@@ -235,25 +237,65 @@ class Manager:
     def save(self, state):
         atomic_json(self.path(STATE), state)
 
+    def can_switch_backend(self):
+        """Switch only before ANY persistent database may have been modified."""
+        if not self.exists:
+            return True
+        s=self.state
+        if (s.get("installed") or s.get("db_volume_expected") or s.get("native_cluster_expected")
+                or s.get("db_backend_locked") or self.path("pg-data").exists()
+                or (self.path("data")/"fernet.key").exists()):
+            return False
+        # Older external installations have no recorded mutation boundary.
+        if s["db_mode"]=="external" and "db_backend_locked" not in s:
+            return False
+        return True
+
+    @staticmethod
+    def validate_backend(mode,dsn):
+        if mode not in {"docker","native","external"}:
+            raise InstallError("Mode de base inconnu.")
+        if mode!="external":
+            return
+        try:
+            parsed=urllib.parse.urlsplit(dsn)
+            params=urllib.parse.parse_qsl(parsed.query,strict_parsing=True)
+            keys=[k for k,_ in params]
+            if (parsed.scheme not in {"postgres","postgresql"} or not parsed.hostname
+                    or not parsed.path.strip("/") or parsed.fragment
+                    or len(keys)!=len(set(keys))
+                    or set(keys)-{"sslmode","sslrootcert","connect_timeout","application_name"}):
+                raise ValueError()
+            if parsed.hostname not in {"localhost","127.0.0.1","::1"} and dict(params).get("sslmode")!="verify-full":
+                raise InstallError("Base distante : sslmode=verify-full requis.")
+        except ValueError as exc:
+            raise InstallError("URI PostgreSQL dédiée valide requise ; paramètres de connexion ambigus refusés.") from exc
+
+    def select_database(self,mode,dsn=""):
+        s=self.state
+        if mode==s["db_mode"] and (mode!="external" or not dsn or dsn==s["external_dsn"]):
+            return s
+        if not self.can_switch_backend():
+            raise InstallError("Base déjà utilisée ou initialisation incertaine : changement interdit sans migration explicite.")
+        self.validate_backend(mode,dsn)
+        s.update(db_mode=mode,db_secret=secrets.token_urlsafe(32) if mode!="external" else "",
+                 external_dsn=dsn if mode=="external" else "",db_backend_locked=False)
+        self.save(s)
+        return s
+
     def initialize(self, host, port, db_mode="docker", dsn="", *, allow_network=False):
         """Must hold lock. Preserve original DB identity on repeated install."""
         host, port = address(host,port)
         if not ipaddress.ip_address(host).is_loopback and not allow_network:
             raise InstallError("Confirmer explicitement l'exposition réseau.")
         if self.exists:
-            return self.state
-        if db_mode not in {"docker","external"}:
-            raise InstallError("Mode de base inconnu.")
-        if db_mode == "external":
-            parsed = urllib.parse.urlsplit(dsn)
-            if parsed.scheme not in {"postgres","postgresql"} or not parsed.hostname or not parsed.path.strip("/"):
-                raise InstallError("URI PostgreSQL dédiée requise (postgresql://...).")
-            if parsed.hostname not in {"localhost","127.0.0.1","::1"} and "sslmode=verify-full" not in parsed.query.split("&"):
-                raise InstallError("Base distante : sslmode=verify-full requis.")
-        state = {"schema":SCHEMA,"id":uuid4().hex,"host":host,"port":port,
-                 "db_mode":db_mode,"db_secret":secrets.token_urlsafe(32) if db_mode=="docker" else "",
-                 "external_dsn":dsn if db_mode=="external" else "",
-                 "release":None,"installed":False,"db_volume_expected":False}
+            return self.select_database(db_mode,dsn)
+        self.validate_backend(db_mode,dsn)
+        state={"schema":SCHEMA,"id":uuid4().hex,"host":host,"port":port,
+               "db_mode":db_mode,"db_secret":secrets.token_urlsafe(32) if db_mode!="external" else "",
+               "external_dsn":dsn if db_mode=="external" else "",
+               "release":None,"installed":False,"db_volume_expected":False,
+               "db_backend_locked":False}
         self.save(state)
         return state
 
@@ -292,14 +334,16 @@ class Manager:
         return r.stdout.strip()
 
     def docker(self, *args, env=None, timeout=120, sensitive=False):
-        exe = shutil.which("docker")
+        from prerequisites import docker_executable
+        exe = docker_executable()
         if not exe:
             raise InstallError("Docker introuvable. Installer Docker Engine/Desktop ou choisir PostgreSQL externe.")
         return self.command([exe,*args],env=env,timeout=timeout,sensitive=sensitive)
 
     def docker_ready(self):
-        if not shutil.which("docker"):
-            raise InstallError("Docker absent. Utiliser le bouton Prérequis Docker ou une base PostgreSQL externe.")
+        from prerequisites import docker_executable
+        if not docker_executable():
+            raise InstallError("Docker absent. Installer Docker ou choisir PostgreSQL privé/externe.")
         # Refuse remote Docker contexts (otherwise volumes and bind ports are
         # on another machine). No override of the user's system context.
         endpoint = self.docker("context","inspect","--format","{{json .Endpoints.docker.Host}}",timeout=10)
@@ -346,6 +390,9 @@ class Manager:
         s = self.state
         if s["db_mode"]=="external":
             return s["external_dsn"]
+        if s["db_mode"]=="native":
+            from native_db import NativeDatabase
+            return NativeDatabase(self).dsn(start=start)
         self.docker_ready()
         name,volume = self.db_names()
         present = self.volume_exists()
@@ -358,11 +405,20 @@ class Manager:
             if not present:
                 if s.get("db_volume_expected") or s.get("installed"):
                     raise InstallError("Volume PostgreSQL précédemment utilisé introuvable. Restaurer la sauvegarde ; aucune base vide créée.")
+                # Prove image availability before committing a persistent
+                # volume. A failed download can still use the native fallback.
+                try:
+                    self.docker("image","inspect",IMAGE,sensitive=True)
+                except InstallError:
+                    self.log("Téléchargement de l'image PostgreSQL.")
+                    self.docker("pull",IMAGE,timeout=900)
+                # Record ownership intent before a potentially ambiguous create.
+                s["db_volume_expected"]=True;s["db_backend_locked"]=True;self.save(s)
                 self.log("Création du volume PostgreSQL dédié.")
                 self.docker("volume","create","--label",f"{LABEL}={s['id']}",
                             "--label",f"{COMPONENT}=database",volume)
             # Do not recreate a lost persistent volume on a later repair.
-            s["db_volume_expected"]=True
+            s["db_volume_expected"]=True;s["db_backend_locked"]=True
             self.save(s)
             self.log("Création de PostgreSQL 16 + pgvector (image du projet pgvector).")
             env=self.env()
@@ -409,6 +465,14 @@ class Manager:
         deadline=time.monotonic()+120
         while time.monotonic()<deadline:
             try:
+                if self.state["db_mode"]=="native":
+                    result=self.helper("native-ping",dsn,timeout=10)
+                    s=self.state
+                    if (result["system_id"]!=s["native_system_id"] or
+                            result["port"]!=s["native_port"] or
+                            result["listen"]!="127.0.0.1"):
+                        raise InstallError("La base jointe ne correspond pas au cluster privé.")
+                    return result
                 return self.helper("db-ping",dsn,timeout=10)
             except InstallError:
                 time.sleep(2)
@@ -469,14 +533,32 @@ class Manager:
             except ValueError as exc:
                 raise InstallError("Clé de chiffrement invalide : restaurer la clé d'origine.") from exc
 
-    def install(self, *, email="", password="", rebuild=False):
+    def install(self, *, email="", password="", rebuild=False,
+                allow_docker_install=False, allow_native_fallback=False):
         """Requires lock and initialized state; repair never resets accounts."""
         if self.process():
             raise InstallError("Arrêter le serveur avant installation/réparation.")
         self.provision(rebuild=rebuild)
         self.path("data").mkdir(mode=0o700,exist_ok=True)
-        dsn=self.database(start=True)
+        if self.state["db_mode"]=="native" and rebuild:
+            from native_db import NativeDatabase
+            NativeDatabase(self).provision(rebuild=True)
+        try:
+            if self.state["db_mode"]=="docker":
+                from prerequisites import ensure_docker
+                ensure_docker(self,allow_install=allow_docker_install)
+            dsn=self.database(start=True)
+        except InstallError as exc:
+            if (self.state["db_mode"]!="docker" or not allow_native_fallback or
+                    not self.can_switch_backend()):
+                raise
+            self.log("Docker indisponible avant création de données : "+self.redact(str(exc)))
+            self.log("Secours autorisé : PostgreSQL privé, sans Docker.")
+            self.select_database("native")
+            dsn=self.database(start=True)
         self.wait_database(dsn)
+        # Seal even external DB identity before the first migration attempt.
+        s=self.state;s["db_backend_locked"]=True;self.save(s)
         self.log("Application des migrations PostgreSQL.")
         self.helper("migrate",dsn,timeout=300)
         report=self.helper("db-check",dsn)
@@ -744,11 +826,23 @@ class Manager:
         check("Import du serveur",lambda: self.command([self.python,"-c","import double_miroir.cli;print('OK')"],timeout=20))
         def db():
             dsn=self.database()
+            if self.state["db_mode"]=="native":
+                info=self.helper("native-ping",dsn,timeout=10)
+                s=self.state
+                if info["system_id"]!=s["native_system_id"] or info["port"]!=s["native_port"] or info["listen"]!="127.0.0.1":
+                    self.fail("Identité ou écoute de la base privée différente")
             report=self.helper("db-check",dsn,timeout=15)
             self.verify_key(report)
             if report.get("missing") or report.get("unknown") or not report.get("admin_count"):
                 self.fail("Migrations ou administrateur incomplets")
             return "PostgreSQL durable ; migrations à jour ; "+("pgvector actif" if report["vector"] else "pgvector absent (optionnel)")
+        s=self.state
+        if s["db_mode"]=="docker":
+            check("Docker local",self.docker_ready)
+        elif s["db_mode"]=="native":
+            from native_db import NativeDatabase
+            check("Runtime PostgreSQL privé",NativeDatabase(self).runtime_ok)
+            check("Identité du cluster",lambda: bool(NativeDatabase(self).verify()) or self.fail("Identité manquante"))
         check("Base / migrations / clé",db)
         check("TLS",lambda: True if self.certificate_ok() else self.fail("Certificat expiré, absent ou incompatible"))
         def server():
@@ -794,13 +888,19 @@ class Manager:
                     self.docker("volume","rm",volume)
             except InstallError as exc:
                 db_error=exc
+        if s["db_mode"]=="native":
+            from native_db import NativeDatabase
+            try:
+                NativeDatabase(self).uninstall(purge=purge)
+            except InstallError as exc:
+                db_error=exc
         # No removal of shared Docker image, Docker engine, OS packages,
         # external database or arbitrary files chosen by the user.
         for name in (*RUNTIME_DIRS,"project-stage"):
             self.remove_dir(name)
         if db_error:
             s["installed"]=False;self.save(s)
-            raise InstallError("Environnement Python supprimé, nettoyage Docker non confirmé. Données et marqueur conservés ; relancer après réparation de Docker. "+str(db_error))
+            raise InstallError("Environnement Python supprimé, nettoyage de la base non confirmé. Données et marqueur conservés ; relancer après réparation. "+str(db_error))
         if purge:
             for name in ("data","logs"):
                 self.remove_dir(name)
