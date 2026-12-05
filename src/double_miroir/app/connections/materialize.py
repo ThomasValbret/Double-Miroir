@@ -32,7 +32,7 @@ def materialize_provider(
     wire = (model or (conn.models[0] if conn.models else "")).strip()
     if not wire:
         raise DomainError("modèle requis")
-    secret = connections.reveal_secret(conn.id)
+    secret = connections.reveal_secret(conn.id, expected_revision=conn.revision)
     kind = conn.kind
     base = (conn.base_url or "").strip()
 
