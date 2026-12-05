@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import hashlib
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+from double_miroir.app.connectors.runtime_state import serialized_connector, state_lock
 from double_miroir.domain.entities import Connector, ConnectorKind, ConnectorStatus
 from double_miroir.domain.errors import IsolationError, NotFoundError, PolicyDeniedError
 
@@ -69,6 +70,7 @@ class LocalFolderBinding:
     last_sync_at: datetime | None = None
     created_at: datetime = field(default_factory=_utcnow)
     revoked_at: datetime | None = None
+    revisions: dict[str, str] = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -117,9 +119,9 @@ class LocalSyncReceipt:
 class LocalFolderConnector:
     """Filesystem connector constrained to an authorized absolute root on the server."""
 
-    def __init__(self, *, allowed_roots: list[str] | None = None) -> None:
+    def __init__(self, *, allowed_roots: list[str] | None = None, state_store: Any | None = None, data_root: Path | None = None) -> None:
         # Default allowlist: workspace data dir + explicit DM_LOCAL_FOLDER_ROOTS.
-        defaults = [str((Path(".dm-data") / "local-folders").resolve())]
+        defaults = [str(((data_root or Path(os.environ.get("DM_DATA_ROOT") or ".dm-data")) / "local-folders").resolve())]
         env_roots = [
             p.strip()
             for p in (os.environ.get("DM_LOCAL_FOLDER_ROOTS") or "").split(os.pathsep)
@@ -130,8 +132,32 @@ class LocalFolderConnector:
         for root in self.allowed_roots:
             Path(root).mkdir(parents=True, exist_ok=True)
         self._bindings: dict[UUID, LocalFolderBinding] = {}
-        # Stable identity → last known revision for change detection.
-        self._revisions: dict[str, str] = {}
+        self.state_store = state_store
+        self._state_lock = state_lock()
+
+    @staticmethod
+    def _decode_binding(row: dict) -> LocalFolderBinding:
+        config = dict(row["config"])
+        config["extensions"] = tuple(config["extensions"])
+        return LocalFolderBinding(
+            id=UUID(row["id"]), profile_id=UUID(row["profile_id"]),
+            project_id=UUID(row["project_id"]) if row.get("project_id") else None,
+            config=LocalFolderConfig(**config), status=row["status"],
+            connector_id=UUID(row["connector_id"]) if row.get("connector_id") else None,
+            sync_cursor=row["sync_cursor"],
+            last_sync_at=datetime.fromisoformat(row["last_sync_at"]) if row.get("last_sync_at") else None,
+            created_at=datetime.fromisoformat(row["created_at"]),
+            revoked_at=datetime.fromisoformat(row["revoked_at"]) if row.get("revoked_at") else None,
+            revisions=dict(row.get("revisions", {})),
+        )
+
+    def _save(self, binding: LocalFolderBinding) -> None:
+        if self.state_store is not None:
+            payload = {**binding.to_dict(), "config": asdict(binding.config),
+                       "revisions": binding.revisions}
+            self.state_store.put(payload)
+        else:
+            self._bindings[binding.id] = binding
 
     def connect(
         self,
@@ -168,7 +194,7 @@ class LocalFolderConnector:
             status="connected",
             sync_cursor="0",
         )
-        self._bindings[binding.id] = binding
+        self._save(binding)
         return binding
 
     def attach_connector_entity(self, binding: LocalFolderBinding) -> Connector:
@@ -193,34 +219,38 @@ class LocalFolderConnector:
             },
         )
         binding.connector_id = connector.id
-        self._bindings[binding.id] = binding
+        self._save(binding)
         return connector
 
     def list_for_profile(self, *, actor: UUID, profile_id: UUID) -> list[LocalFolderBinding]:
         if actor != profile_id:
             raise IsolationError("Local folder list ACL")
+        if self.state_store is not None:
+            return [self._decode_binding(row) for row in self.state_store.list(profile_id)]
         return [b for b in self._bindings.values() if b.profile_id == profile_id]
 
     def get(self, binding_id: UUID, *, actor: UUID) -> LocalFolderBinding:
-        try:
-            binding = self._bindings[binding_id]
-        except KeyError as exc:
-            raise NotFoundError(f"Unknown local folder {binding_id}") from exc
+        if self.state_store is not None:
+            row = self.state_store.get(binding_id)
+            binding = self._decode_binding(row) if row is not None else None
+        else:
+            binding = self._bindings.get(binding_id)
+        if binding is None:
+            raise NotFoundError(f"Unknown local folder {binding_id}")
         if binding.profile_id != actor:
             raise IsolationError("Cross-profile local folder access denied")
         return binding
 
-    def revoke(self, binding_id: UUID, *, actor: UUID) -> LocalFolderBinding:
+    @serialized_connector
+    def revoke(self, binding_id: UUID, *, actor: UUID, consume=None) -> LocalFolderBinding:
         binding = self.get(binding_id, actor=actor)
         binding.status = "revoked"
         binding.revoked_at = _utcnow()
         binding.sync_cursor = "0"
-        self._bindings[binding_id] = binding
-        # Drop revision cache for this binding.
-        prefix = f"local:{binding_id}:"
-        for key in list(self._revisions):
-            if key.startswith(prefix):
-                del self._revisions[key]
+        binding.revisions = {}
+        if consume is not None:
+            consume(binding)
+        self._save(binding)
         return binding
 
     def list_files(
@@ -229,7 +259,7 @@ class LocalFolderConnector:
         binding = self.get(binding_id, actor=actor)
         if binding.status != "connected":
             raise PolicyDeniedError("Local folder revoked")
-        root = Path(binding.config.root)
+        root = self._authorize_root(binding.config.root, create=False)
         files: list[dict[str, Any]] = []
         for path in sorted(root.rglob("*")):
             if not path.is_file():
@@ -257,6 +287,7 @@ class LocalFolderConnector:
                 break
         return files
 
+    @serialized_connector
     def sync_bounded(
         self,
         binding_id: UUID,
@@ -264,6 +295,7 @@ class LocalFolderConnector:
         actor: UUID,
         cursor: str | None = None,
         limit: int | None = None,
+        consume=None,
     ) -> LocalSyncReceipt:
         """Bounded, resumable scan with stable file identity + content revision."""
         binding = self.get(binding_id, actor=actor)
@@ -280,12 +312,21 @@ class LocalFolderConnector:
         metas = self.list_files(binding_id, actor=actor)
         window = metas[start : start + batch]
         items: list[dict[str, Any]] = []
-        root = Path(binding.config.root)
+        root = self._authorize_root(binding.config.root, create=False)
+        revisions = dict(binding.revisions)
         for meta in window:
             path = root / meta["path"]
             identity = meta["file_id"]
             try:
-                raw = path.read_bytes() if meta["readable"] else b""
+                if path.is_symlink() or not path.resolve().is_relative_to(root):
+                    raise OSError("file outside authorized root or symbolic link")
+                if meta["readable"]:
+                    with path.open("rb") as stream:
+                        raw = stream.read(binding.config.max_file_bytes + 1)
+                    if len(raw) > binding.config.max_file_bytes:
+                        raise OSError("file exceeds configured byte limit")
+                else:
+                    raw = b""
             except OSError as exc:
                 items.append(
                     {
@@ -328,9 +369,9 @@ class LocalFolderConnector:
                 digest=digest,
                 size=len(raw),
             )
-            prev = self._revisions.get(identity)
+            prev = revisions.get(identity)
             changed = prev != revision
-            self._revisions[identity] = revision
+            revisions[identity] = revision
             text, unreadable_meta = self._decode_text(raw, path)
             item_meta: dict[str, Any] = {
                 "byte_size": len(raw),
@@ -358,10 +399,7 @@ class LocalFolderConnector:
 
         cursor_after = str(start + len(window))
         truncated = start + len(window) < len(metas)
-        binding.sync_cursor = cursor_after
-        binding.last_sync_at = _utcnow()
-        self._bindings[binding_id] = binding
-        return LocalSyncReceipt(
+        receipt = LocalSyncReceipt(
             binding_id=binding_id,
             cursor_before=str(start),
             cursor_after=cursor_after,
@@ -370,6 +408,13 @@ class LocalFolderConnector:
             truncated=truncated,
             items=items,
         )
+        if consume is not None:
+            consume(binding, receipt)
+        binding.sync_cursor = cursor_after
+        binding.last_sync_at = _utcnow()
+        binding.revisions = revisions
+        self._save(binding)
+        return receipt
 
     def read_files(
         self, binding_id: UUID, *, actor: UUID
@@ -389,7 +434,7 @@ class LocalFolderConnector:
             "available": True,
             "allowed_roots": list(self.allowed_roots),
             "default_read_only": True,
-            "bindings": len(self._bindings),
+            "bindings": len(self.state_store.list()) if self.state_store is not None else len(self._bindings),
             "origin": "server",
             "sees_remote_user_fs": False,
             "browser_import": "poste",
@@ -400,13 +445,16 @@ class LocalFolderConnector:
             ),
         }
 
-    def _authorize_root(self, root: str) -> Path:
+    def _authorize_root(self, root: str, *, create: bool = True) -> Path:
         candidate = Path(root).expanduser().resolve()
         for allowed in self.allowed_roots:
             allowed_path = Path(allowed).resolve()
             try:
                 candidate.relative_to(allowed_path)
-                candidate.mkdir(parents=True, exist_ok=True)
+                if create:
+                    candidate.mkdir(parents=True, exist_ok=True)
+                elif not candidate.is_dir():
+                    raise PolicyDeniedError("Authorized folder is no longer available")
                 return candidate
             except ValueError:
                 continue
