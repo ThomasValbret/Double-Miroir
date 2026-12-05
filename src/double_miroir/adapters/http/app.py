@@ -110,6 +110,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 **svc.snapshot(),
                 "auth": svc.auth.snapshot(),
                 "tls_hint": "use dm serve --tls for encrypted channel",
+                "install_instance": os.environ.get("DM_INSTALL_INSTANCE", ""),
             }
         )
 

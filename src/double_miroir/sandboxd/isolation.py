@@ -46,6 +46,12 @@ def microvm_driver_ready() -> bool:
 
 def detect_isolation() -> IsolationCapabilities:
     """Pick the strongest realistic backend for this host."""
+    if os.name == "nt":
+        return IsolationCapabilities(
+            backend=IsolationBackend.REINFORCED_SUBPROCESS,
+            network_isolation="unproven", filesystem="unavailable",
+            notes=["Windows native server supported; generated code and subprocess demo refused until a qualified Windows isolation driver exists."],
+        )
     if os.environ.get("DM_EXEC_BACKEND", "").strip().lower() == "bubblewrap":
         from double_miroir.sandboxd.linux import probe_bubblewrap
         binary = shutil.which("bwrap") or ""
@@ -141,7 +147,7 @@ def generated_code_execution_status(
 
 def demo_exec_allowed() -> bool:
     """Explicit demo opt-in (env). Never implied by reinforced_subprocess alone."""
-    return (os.environ.get("DM_EXEC_DEMO") or "").strip().lower() in {
+    return os.name == "posix" and (os.environ.get("DM_EXEC_DEMO") or "").strip().lower() in {
         "1",
         "true",
         "yes",
