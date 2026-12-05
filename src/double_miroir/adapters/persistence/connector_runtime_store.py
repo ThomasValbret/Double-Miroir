@@ -16,11 +16,21 @@ class PostgresConnectorRuntimeStore:
 
     @contextmanager
     def locked(self, identity: UUID):
-        # One transaction and advisory lock for sync/revoke + corpus ingestion.
-        # Nested pg.execute/fetchall use savepoints on the same connection.
+        # Hold a dedicated session lock while fetching external bytes.
+        # Do not keep the application's shared connection locked during I/O.
+        import psycopg
+
+        with psycopg.connect(self.pg.dsn, autocommit=True, connect_timeout=5) as lease:
+            lease.execute("SET lock_timeout = '30s'")
+            lease.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))",
+                          (f"connector:{self.kind}:{identity}",))
+            yield
+
+    @contextmanager
+    def atomic(self):
+        # Only the commit of cursor + corpus changes uses the shared connection.
+        # Nested pg.execute/fetchall use savepoints on the same transaction.
         with self.pg._lock, self.pg._conn.transaction():
-            self.pg.fetchall("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                             (f"connector:{self.kind}:{identity}",))
             yield
 
     def get(self, identity: UUID) -> dict | None:
@@ -39,12 +49,15 @@ class PostgresConnectorRuntimeStore:
         return [dict(row[0]) for row in self.pg.fetchall(sql + " ORDER BY id", params)]
 
     def put(self, payload: dict) -> None:
-        self.pg.execute(
+        rows = self.pg.fetchall(
             """INSERT INTO connector_runtime_state (kind,id,profile_id,project_id,payload)
                VALUES (%s,%s,%s,%s,%s::jsonb)
                ON CONFLICT (kind,id) DO UPDATE SET payload=EXCLUDED.payload,updated_at=now()
                WHERE connector_runtime_state.profile_id=EXCLUDED.profile_id
-                 AND connector_runtime_state.project_id IS NOT DISTINCT FROM EXCLUDED.project_id""",
+                 AND connector_runtime_state.project_id IS NOT DISTINCT FROM EXCLUDED.project_id
+               RETURNING id""",
             (self.kind, payload["id"], payload["profile_id"], payload.get("project_id"),
              json.dumps(payload)),
         )
+        if not rows:
+            raise RuntimeError("Connector identity scope changed")
