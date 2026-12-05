@@ -1579,7 +1579,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     items=items,
                     source_kind="local",
                 )
-                    if body.get("also_upload"):
+                if body.get("also_upload"):
                     for item in items:
                         if item.get("metadata", {}).get("unreadable"):
                             continue
