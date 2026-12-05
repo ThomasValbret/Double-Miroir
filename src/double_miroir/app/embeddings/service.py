@@ -151,6 +151,11 @@ class EmbeddingService:
             space = f"{conn.id}:{conn.revision}"
         elif connection_id is not None:
             raise DomainError("Embedding connection authority unavailable")
+        if conn is not None and not model:
+            env_name = {"openai": "OPENAI_EMBEDDING_MODEL", "mistral": "MISTRAL_EMBEDDING_MODEL",
+                        "ollama": "OLLAMA_EMBEDDING_MODEL", "openai-compatible": "OPENAI_COMPAT_EMBEDDING_MODEL",
+                        "gemini": "GEMINI_EMBEDDING_MODEL"}.get(name)
+            model = (os.environ.get(env_name) or None) if env_name else None
         model_key = model or ""
         if name == "local-semantic":
             model_key = (os.environ.get("DM_MEMORY_MODEL_PATH", "") + ":" +
@@ -159,6 +164,8 @@ class EmbeddingService:
         cache_k = content_key(name, model_key, space, str(profile_id or ""), text, version="embed-v3")
         cached = EMBED_CACHE.get(cache_k)
         if isinstance(cached, EmbeddingResult):
+            if conn is not None:
+                self.connections.reveal_secret(conn.id, expected_revision=conn.revision)
             return cached
 
         t0 = time.perf_counter()
@@ -187,9 +194,7 @@ class EmbeddingService:
                 "openai",
                 "openai-compatible",
                 "ollama",
-                "azure-openai",
                 "mistral",
-                "groq",
             }:
                 result = self._embed_openai_compat(text, provider=name, model=model)
             else:
@@ -332,7 +337,10 @@ class EmbeddingService:
             raise DomainError("Embeddings unsupported for this connection kind")
         default_base, default_model = defaults[conn.kind]
         base = (conn.base_url or default_base).rstrip("/")
-        wire = (model or default_model).strip()
+        model_env = {"openai": "OPENAI_EMBEDDING_MODEL", "mistral": "MISTRAL_EMBEDDING_MODEL",
+                     "ollama": "OLLAMA_EMBEDDING_MODEL", "openai-compatible": "OPENAI_COMPAT_EMBEDDING_MODEL",
+                     "gemini": "GEMINI_EMBEDDING_MODEL"}
+        wire = (model or os.environ.get(model_env[conn.kind]) or default_model).strip()
         if not base or not wire:
             raise DomainError("Explicit embedding model and endpoint required")
         key = self.connections.reveal_secret(conn.id, expected_revision=conn.revision)
