@@ -38,6 +38,7 @@ def installed(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "wait_database", lambda dsn: None)
     monkeypatch.setattr(m, "helper", lambda *a, **k: {"admin_count": 1})
     monkeypatch.setattr(m, "verify_key", lambda r: None)
+    monkeypatch.setattr(upgrade, "database_identity", lambda *args: "a" * 64)
     monkeypatch.setattr(upgrade, "dump_database", lambda m, dsn, target: target.write_bytes(b"PGDMP-fixture"))
     return m
 
