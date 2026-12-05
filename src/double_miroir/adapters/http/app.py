@@ -1151,6 +1151,28 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             return _json_error(exc, status)
         return JSONResponse(run.model_dump(mode="json"))
 
+    async def run_postprocess(request: Request) -> Response:
+        """Owner-only status and deliberate resume; GET never starts inference."""
+        try:
+            sess = _require_session(request, svc)
+            rid = UUID(request.path_params["run_id"])
+            run = svc.assert_run_access(rid, actor=sess.profile_id)
+            if run.profile_id != sess.profile_id:
+                raise IsolationError("Postprocess is owner-only")
+            status = svc.postprocess_for(rid)
+            if request.method == "POST":
+                plan = status.get("plan") or {}
+                if run.state.value != "COMPLETE" or plan.get("version") != 1:
+                    return JSONResponse({"ok": False, "error": "No resumable postprocess"}, status_code=409)
+                if not any(row.get("status") in {"pending", "running"}
+                           for row in plan.get("phases", {}).values()):
+                    return JSONResponse({"ok": True, "started": False, "postprocess": status})
+                started = svc.ensure_executor(rid, resume_postprocess=True)
+                return JSONResponse({"ok": True, "started": started, "postprocess": status}, status_code=202)
+            return JSONResponse({"ok": True, "postprocess": status})
+        except (ValueError, DomainError) as exc:
+            return _json_error(exc, 403 if isinstance(exc, IsolationError) else 400)
+
     async def resume_run(request: Request) -> Response:
         run_id = UUID(request.path_params["run_id"])
         body: dict[str, Any] = {}
@@ -2874,6 +2896,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/runs/{run_id}/events", stream_events),
         Route("/runs/{run_id}/cancel", cancel_run, methods=["POST"]),
         Route("/runs/{run_id}/resume", resume_run, methods=["POST"]),
+        Route("/runs/{run_id}/postprocess", run_postprocess, methods=["GET", "POST"]),
         Route("/runs/{run_id}/citations", run_citations, methods=["GET"]),
         Route("/capabilities", list_capabilities, methods=["GET"]),
         Route("/attachments", upload_attachment, methods=["POST"]),
