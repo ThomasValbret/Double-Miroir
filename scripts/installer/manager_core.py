@@ -974,7 +974,9 @@ class Manager:
             self.verify_key(report)
             if report.get("missing") or report.get("unknown") or report.get("drift") or report.get("nonprefix") or not report.get("admin_count"):
                 self.fail("Migrations ou administrateur incomplets")
-            return "PostgreSQL durable ; migrations à jour ; "+("pgvector actif" if report["vector"] else "pgvector absent (optionnel)")
+            return ("PostgreSQL durable ; migrations à jour ; "
+                    + str(len(report.get("legacy_unverified", []))) + " historiques sans empreinte ; "
+                    + ("pgvector actif" if report["vector"] else "pgvector absent (optionnel)"))
         s=self.state
         if s["db_mode"]=="docker":
             check("Docker local",self.docker_ready)
@@ -1051,4 +1053,6 @@ class Manager:
         else:
             s["installed"]=False;self.save(s)
         self.log("Dépendances et environnement privés supprimés. "+
-                 ("Données locales supprimées." if purge else "Données et configuration conservées."))
+                 ("Données actives supprimées." if purge else "Données et configuration conservées."))
+        if any(self.root.glob("backup-*")):
+            self.log("Sauvegardes de mise à niveau conservées ; les gérer séparément.")
