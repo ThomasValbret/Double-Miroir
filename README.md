@@ -28,18 +28,26 @@ Ce script :
 
 1. crée un venv et installe les deps ;
 2. copie `.env.example` → `.env` si besoin ;
-3. démarre Postgres+pgvector via `docker compose` (si Docker est dispo) ;
+3. utilise le `DATABASE_URL` explicite (PostgreSQL natif/externe), ou démarre PostgreSQL via Docker Compose en mode auto sans DSN ;
 4. applique `db/migrations/*.sql` (`dm migrate`) ;
 5. seed un admin minimal (`dm seed-admin`) ;
 6. génère un certificat TLS local ;
 7. démarre `dm serve --tls` (UI sur HTTPS).
 
-Sans Docker, le serveur tourne quand même en mémoire ; branchez `DATABASE_URL` plus tard puis :
+Sans Docker, configurez PostgreSQL natif et exportez son DSN avant le lancement. Le script refuse de démarrer si la base est indisponible : aucun repli volatil implicite. Une variable `DATABASE_URL` exportée non vide est prioritaire sur `.env`.
+
+Sur Debian/Ubuntu, pour une nouvelle base locale dédiée (ne pas recréer une base existante) :
 
 ```bash
-./scripts/init_db.sh
-dm seed-admin
+sudo apt install postgresql
+sudo service postgresql start
+sudo -u postgres createuser "$USER"
+sudo -u postgres createdb -O "$USER" double_miroir
+export DATABASE_URL=postgresql:///double_miroir
+./scripts/install.sh
 ```
+
+Pour une ancienne installation Docker dont `.env` contient le DSN par défaut, utilisez `DM_INSTALL_DB_MODE=docker ./scripts/install.sh`. Un DSN personnalisé ne peut pas être remplacé par le mode Docker.
 
 ### Manuel
 
@@ -47,7 +55,8 @@ dm seed-admin
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 cp .env.example .env
-docker compose up -d db   # optionnel
+docker compose up -d db
+export DATABASE_URL=postgresql://double_miroir:double_miroir@localhost:5432/double_miroir
 dm migrate
 dm seed-admin --email admin@localhost --password 'change-me-now'
 openssl req -x509 -newkey rsa:2048 -nodes -keyout .dm-data/certs/key.pem \

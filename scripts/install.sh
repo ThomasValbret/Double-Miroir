@@ -30,12 +30,20 @@ if [[ ! -f .env ]]; then
   cp .env.example .env
 fi
 # shellcheck disable=SC1091
+# An explicit DSN from the calling shell wins over the legacy .env template.
+inherited_dsn="${DATABASE_URL:-}"
 set -a
 source .env
 set +a
-
+if [[ -n "$inherited_dsn" ]]; then
+  export DATABASE_URL="$inherited_dsn"
+fi
 export DM_ALLOW_PLAIN_PASSWORD="${DM_ALLOW_PLAIN_PASSWORD:-1}"
-export DATABASE_URL="${DATABASE_URL:-postgresql://double_miroir:double_miroir@localhost:5432/double_miroir}"
+default_dsn="postgresql://double_miroir:double_miroir@localhost:5432/double_miroir"
+mode="${DM_INSTALL_DB_MODE:-auto}"
+if [[ "$mode" == auto ]]; then
+  if [[ -n "${DATABASE_URL:-}" ]]; then mode=external; else mode=docker; fi
+fi
 
 echo "==> Connexions live (facultatives — zéro OK)"
 _check_opt() {
@@ -60,24 +68,43 @@ _check_opt "mistral" MISTRAL_API_KEY
 _check_opt "openai-compatible" OPENAI_COMPAT_BASE_URL OPENAI_COMPAT_API_KEY
 echo "    (les secrets restent côté serveur ; jamais coller de valeurs dans le chat)"
 
-if command -v docker >/dev/null 2>&1; then
-  echo "==> Starting Postgres (docker compose)"
-  docker compose up -d db
-  echo "==> Waiting for Postgres"
-  for _ in $(seq 1 40); do
-    if docker compose exec -T db pg_isready -U double_miroir -d double_miroir >/dev/null 2>&1; then
-      break
+case "$mode" in
+  docker)
+    if [[ -n "${DATABASE_URL:-}" && "$DATABASE_URL" != "$default_dsn" ]]; then
+      echo "Docker mode conflicts with a configured external DATABASE_URL; refusing to switch databases." >&2
+      exit 1
     fi
-    sleep 1
-  done
-  echo "==> Applying migrations"
-  dm migrate --database-url "$DATABASE_URL" || dm migrate
-  echo "==> Seeding admin"
-  dm seed-admin --email "${DM_ADMIN_EMAIL:-admin@localhost}" --password "${DM_ADMIN_PASSWORD:-change-me-now}"
-else
-  echo "==> docker not found — skipping Postgres. In-memory auth/chat still work."
-  echo "    Set DATABASE_URL and install Postgres/pgvector when ready, then: dm migrate && dm seed-admin"
+    if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+      echo "Docker Compose unavailable. Configure native PostgreSQL and DATABASE_URL, or use the managed console installer (native mode)." >&2
+      exit 1
+    fi
+    export DATABASE_URL="$default_dsn"
+    echo "==> Starting Postgres (docker compose)"
+    docker compose up -d db
+    echo "==> Waiting for Postgres"
+    ready=0
+    for _ in $(seq 1 40); do
+      if docker compose exec -T db pg_isready -U double_miroir -d double_miroir >/dev/null 2>&1; then
+        ready=1; break
+      fi
+      sleep 1
+    done
+    if [[ "$ready" != 1 ]]; then echo "PostgreSQL not ready; refusing to start." >&2; exit 1; fi
+    ;;
+  external)
+    if [[ -z "${DATABASE_URL:-}" ]]; then echo "DATABASE_URL required for existing PostgreSQL." >&2; exit 1; fi
+    export DATABASE_URL
+    echo "==> Using configured PostgreSQL (no Docker startup)"
+    ;;
+  *) echo "Invalid DM_INSTALL_DB_MODE (auto, docker or external expected)." >&2; exit 1 ;;
+esac
+echo "==> Applying migrations"
+if ! dm migrate; then
+  echo "PostgreSQL migration/connection failed. Start the configured database and check DATABASE_URL. No volatile fallback or database switch." >&2
+  exit 1
 fi
+echo "==> Seeding admin"
+dm seed-admin --email "${DM_ADMIN_EMAIL:-admin@localhost}" --password "${DM_ADMIN_PASSWORD:-change-me-now}"
 
 CERT_DIR="${DM_CERT_DIR:-$ROOT/.dm-data/certs}"
 mkdir -p "$CERT_DIR"
