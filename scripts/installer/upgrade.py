@@ -32,7 +32,7 @@ def files_under(root):
 def protect(path):
     if not WINDOWS:
         path.chmod(0o600)
-    with path.open("rb") as stream:
+    with path.open("rb+") as stream:
         os.fsync(stream.fileno())
 
 
@@ -187,5 +187,6 @@ def upgrade(m):
         m.install(rebuild=True, _upgrade=True)
         state = m.state
         state["last_upgrade"] = state.pop("upgrade")
+        state["installed"] = True
         m.save(state)
     return m.state["last_upgrade"]["backup"]
