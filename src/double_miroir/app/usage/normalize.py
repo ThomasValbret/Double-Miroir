@@ -7,6 +7,7 @@ already included in output are not double-counted.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from math import isfinite
 from typing import Any
 
 from double_miroir.domain.entities import Budget
@@ -53,8 +54,9 @@ def _as_int(value: Any) -> int | None:
     if value is None:
         return None
     try:
-        return int(value)
-    except (TypeError, ValueError):
+        parsed = int(value)
+        return parsed if parsed >= 0 else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -158,11 +160,12 @@ def normalize_usage(
 
 
 def estimate_cost_usd(usage: NormalizedUsage, *, cost_per_1k: float = 0.0) -> float | None:
-    if cost_per_1k <= 0:
-        # Still allow 0 cost for mocks — measured as 0.0 when tokens known.
-        if usage.quality == "unknown" and usage.total_tokens is None:
-            return None
-        cost_per_1k = 0.0
+    if not isfinite(cost_per_1k) or cost_per_1k < 0:
+        return None
+    if cost_per_1k == 0:
+        return 0.0 if usage.provider.startswith("mock-") else None
+    if usage.input_tokens is None and usage.output_tokens is None and usage.total_tokens is None:
+        return None
     billable = 0
     if usage.input_tokens is not None:
         # Cache reads are often cheaper; count full input for conservative estimate
@@ -170,7 +173,7 @@ def estimate_cost_usd(usage: NormalizedUsage, *, cost_per_1k: float = 0.0) -> fl
         billable += usage.input_tokens
         if usage.cache_read_tokens:
             # Conservative: treat cache read as 10% of full rate.
-            billable -= int(usage.cache_read_tokens * 0.9)
+            billable -= int(min(usage.cache_read_tokens, usage.input_tokens) * 0.9)
     out = usage.billable_output_tokens()
     if out is not None:
         billable += out
