@@ -20,11 +20,11 @@ from double_miroir.domain.permissions import assert_untrusted_payload
 
 
 def test_cited_search_registers_untrusted_spans_and_citations():
-    stack = build_read_tool_stack()
+    stack = build_read_tool_stack(allow_search_fixtures=True)
     run_id = uuid4()
     inv = stack.invoker.invoke(
         "search.cited",
-        {"query": "policy decides", "run_id": str(run_id)},
+        {"source": "fixture", "query": "policy decides", "run_id": str(run_id)},
         run_id=run_id,
         idempotency_key="search-1",
     )
@@ -46,13 +46,13 @@ def test_cited_search_registers_untrusted_spans_and_citations():
 
 
 def test_citation_requires_retrieved_span():
-    stack = build_read_tool_stack()
+    stack = build_read_tool_stack(allow_search_fixtures=True)
     with pytest.raises(NotFoundError):
         stack.evidence.cite(span_id=uuid4(), claim="fabricated")
 
 
 def test_file_detect_and_read_into_evidence():
-    stack = build_read_tool_stack()
+    stack = build_read_tool_stack(allow_search_fixtures=True)
     stack.files.put_fixture("notes.md", b"# Hello\n\nCitations must match spans.\n")
     detect = stack.invoker.invoke(
         "files.detect",
@@ -74,7 +74,7 @@ def test_file_detect_and_read_into_evidence():
 
 
 def test_pdf_ocr_reports_exact_status():
-    stack = build_read_tool_stack()
+    stack = build_read_tool_stack(allow_search_fixtures=True)
     stack.files.put_fixture("doc.pdf", b"%PDF-1.4 stub")
     out = stack.files.read("doc.pdf")
     assert out["detection"]["format"] == "pdf"
@@ -83,15 +83,15 @@ def test_pdf_ocr_reports_exact_status():
 
 
 def test_read_tool_idempotent_receipt():
-    stack = build_read_tool_stack()
+    stack = build_read_tool_stack(allow_search_fixtures=True)
     a = stack.invoker.invoke(
         "search.cited",
-        {"query": "assembly hash"},
+        {"source": "fixture", "query": "assembly hash"},
         idempotency_key="idem-search",
     )
     b = stack.invoker.invoke(
         "search.cited",
-        {"query": "assembly hash"},
+        {"source": "fixture", "query": "assembly hash"},
         idempotency_key="idem-search",
     )
     assert a.receipt_id == b.receipt_id
@@ -119,7 +119,7 @@ def test_artifact_versions_outside_messages():
 
 
 def test_context_builder_acl_budgets_and_hash():
-    stack = build_read_tool_stack()
+    stack = build_read_tool_stack(allow_search_fixtures=True)
     profile = Profile(account_id=uuid4(), display_name="Ada", instructions="Be precise.")
     project = Project(owner_profile_id=profile.id, name="P", instructions="Use citations.")
     other = Profile(account_id=uuid4(), display_name="Eve")
@@ -128,6 +128,7 @@ def test_context_builder_acl_budgets_and_hash():
         "search.cited",
         {
             "query": "untrusted",
+            "source": "fixture",
             "profile_id": str(profile.id),
             "project_id": str(project.id),
         },
@@ -136,6 +137,7 @@ def test_context_builder_acl_budgets_and_hash():
     # Foreign evidence should be dropped by ACL
     stack.search.search(
         "policy",
+        source="fixture",
         profile_id=other.id,
         project_id=uuid4(),
     )
