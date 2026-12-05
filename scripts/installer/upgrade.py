@@ -10,6 +10,7 @@ import os
 import shutil
 import stat
 import zipfile
+from urllib.parse import urlsplit, parse_qsl, unquote
 from pathlib import Path
 from uuid import uuid4
 
@@ -71,6 +72,27 @@ def check_history(m, bundle):
                 raise InstallError("Migration historique modifiée : " + path.name)
 
 
+def libpq_env(dsn, base):
+    """Expand the accepted URI into libpq settings, without putting secrets in argv."""
+    parsed = urlsplit(dsn)
+    if parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname:
+        raise InstallError("URI PostgreSQL invalide pour la sauvegarde.")
+    env = dict(base)
+    env.update(PGHOST=unquote(parsed.hostname), PGDATABASE=unquote(parsed.path[1:]),
+               PGPORT=str(parsed.port or 5432), PGCONNECT_TIMEOUT="10")
+    if parsed.username is not None:
+        env["PGUSER"] = unquote(parsed.username)
+    if parsed.password is not None:
+        env["PGPASSWORD"] = unquote(parsed.password)
+    allowed = {"sslmode": "PGSSLMODE", "sslrootcert": "PGSSLROOTCERT",
+               "connect_timeout": "PGCONNECT_TIMEOUT", "application_name": "PGAPPNAME"}
+    for key, value in parse_qsl(parsed.query, strict_parsing=True):
+        if key not in allowed:
+            raise InstallError("Paramètre PostgreSQL non autorisé pour la sauvegarde.")
+        env[allowed[key]] = value
+    return env
+
+
 def dump_database(m, dsn, target):
     """pg_dump custom format and pg_restore TOC check, credentials only in env."""
     mode = m.state["db_mode"]
@@ -95,8 +117,7 @@ def dump_database(m, dsn, target):
             if not dump or not restore:
                 raise InstallError("Base externe : installer pg_dump et pg_restore compatibles dans PATH.")
             env = m.env()
-        env["PGDATABASE"] = dsn
-        m.command([dump, "--no-password", "-Fc", "-f", target], env=env, timeout=1800, sensitive=True)
+        m.command([dump, "--no-password", "-Fc", "-f", target], env=libpq_env(dsn, env), timeout=1800, sensitive=True)
         m.command([restore, "--list", target], env=env, timeout=120, sensitive=True)
     if linked(target) or not target.is_file():
         raise InstallError("Sauvegarde PostgreSQL absente.")
@@ -125,6 +146,13 @@ def create_backup(m, dsn, target_release):
     atomic_json(root / "manifest.json", manifest)
     protect(root / "manifest.json")
     # Verify read-back; backup is not claimed to have undergone a test restore.
+    if not WINDOWS:
+        for directory, _, _ in os.walk(root, topdown=False):
+            fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
     digest = file_hash(root / "manifest.json")
     validate_backup(root, digest)
     return root.name, digest
