@@ -37,18 +37,17 @@ class Postgres:
             self._conn.close()
 
     def execute(self, sql: str, params: tuple[Any, ...] | None = None) -> None:
-        with self._lock:
+        # The transaction context rolls back on SQL or commit failure before
+        # releasing the shared connection lock. Never replay a failed write.
+        with self._lock, self._conn.transaction():
             with self._conn.cursor() as cur:
                 cur.execute(sql, params)
-            self._conn.commit()
 
     def fetchall(self, sql: str, params: tuple[Any, ...] | None = None) -> list[tuple]:
-        with self._lock:
+        with self._lock, self._conn.transaction():
             with self._conn.cursor() as cur:
                 cur.execute(sql, params)
-                rows = cur.fetchall()
-            self._conn.commit()
-            return rows
+                return cur.fetchall()
 
     def upsert_run(self, run: Run) -> None:
         self.execute(
@@ -153,29 +152,36 @@ class Postgres:
 
 def apply_migrations(dsn: str | None = None) -> list[str]:
     """Apply SQL files in db/migrations in lexical order. Returns applied names."""
+    paths = sorted(MIGRATIONS_DIR.glob("*.sql"))
+    if not paths:
+        raise RuntimeError("No SQL migrations found; installation incomplete")
     pg = Postgres(dsn)
-    pg.execute(
-        """
-        CREATE TABLE IF NOT EXISTS schema_migrations (
-          filename TEXT PRIMARY KEY,
-          applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
-        )
-        """
-    )
-    applied_rows = pg.fetchall("SELECT filename FROM schema_migrations")
-    applied = {r[0] for r in applied_rows}
-    done: list[str] = []
-    for path in sorted(MIGRATIONS_DIR.glob("*.sql")):
-        if path.name in applied:
-            continue
-        sql = path.read_text(encoding="utf-8")
-        with pg._conn.cursor() as cur:
-            cur.execute(sql)
-            cur.execute(
-                "INSERT INTO schema_migrations (filename) VALUES (%s)",
-                (path.name,),
+    try:
+        # Serialize migrators on a single database. The session lock is
+        # released on close, even after an unsuccessful migration.
+        pg.fetchall("SELECT pg_advisory_lock(473672839192715)")
+        pg.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+              filename TEXT PRIMARY KEY,
+              applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
             )
-        pg._conn.commit()
-        done.append(path.name)
-    pg.close()
-    return done
+            """
+        )
+        applied_rows = pg.fetchall("SELECT filename FROM schema_migrations")
+        applied = {r[0] for r in applied_rows}
+        done: list[str] = []
+        for path in paths:
+            if path.name in applied:
+                continue
+            sql = path.read_text(encoding="utf-8")
+            with pg._lock, pg._conn.transaction(), pg._conn.cursor() as cur:
+                cur.execute(sql)
+                cur.execute(
+                    "INSERT INTO schema_migrations (filename) VALUES (%s)",
+                    (path.name,),
+                )
+            done.append(path.name)
+        return done
+    finally:
+        pg.close()
