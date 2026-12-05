@@ -29,4 +29,4 @@ DM_MAX_AUX_CALLS : 16 par défaut, borné 0..128. Le plafond admis au lancement 
 pip install -e ".[dev]"
 python -m pytest -q tests/test_consolidation_c_core.py tests/test_consolidation_c_integration.py
 ```
-22 cas isolés réussis sous Python 3.13.5 avec les blobs exacts schema_validate.py, postprocess_state.py, domain/errors.py et test_consolidation_c_core.py (empreintes git vérifiées). 11 cas d'intégration supplémentaires écrits, non exécutés dans le conteneur : accès réseau GitHub indisponible, pas de checkout complet ni PostgreSQL. Aucun appel payant. La suite intégrale, les reprises PostgreSQL et les transports réels restent à qualifier avant validation.
+22 cas isolés réussis sous Python 3.13.5 avec les blobs exacts schema_validate.py, postprocess_state.py, domain/errors.py et test_consolidation_c_core.py (empreintes git vérifiées). 10 cas d'intégration supplémentaires écrits, non exécutés dans le conteneur : accès réseau GitHub indisponible, pas de checkout complet ni PostgreSQL. Aucun appel payant. La suite intégrale, les reprises PostgreSQL et les transports réels restent à qualifier avant validation.
