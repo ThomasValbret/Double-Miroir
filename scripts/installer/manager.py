@@ -141,6 +141,20 @@ class Window:
                 self.summary.set(("Installation prête" if s["installed"] else "Installation incomplète")+
                     "  ·  "+browser_url(s["host"],s["port"]))
                 self.rb_docker.state(["disabled"]);self.rb_external.state(["disabled"])
+                # Non-blocking, passive process status on reopening the manager.
+                chosen=str(m.root)
+                def probe():
+                    try:
+                        p=m.process()
+                        if p is None:
+                            text="Serveur arrêté  ·  "+browser_url(s["host"],s["port"])
+                        else:
+                            m.health()
+                            text=f"Serveur HTTPS actif · PID {p.pid} · "+browser_url(s["host"],s["port"])
+                    except Exception:
+                        text="État incertain · consulter Docteur / journal"
+                    self.events.put(("status",(chosen,text)))
+                threading.Thread(target=probe,daemon=True).start()
             else:
                 self.summary.set("Aucune installation dans ce dossier.")
                 self.rb_docker.state(["!disabled"]);self.rb_external.state(["!disabled"])
@@ -203,6 +217,13 @@ class Window:
                 kind,value=self.events.get_nowait()
                 if kind=="log":
                     self.append(value);continue
+                if kind=="status":
+                    try:
+                        if not self.busy and str(self.get_manager().root)==value[0]:
+                            self.summary.set(value[1])
+                    except InstallError:
+                        pass
+                    continue
                 self.busy=False
                 self.root.configure(cursor="")
                 self.dir_entry.state(["!disabled"])

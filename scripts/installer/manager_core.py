@@ -441,11 +441,15 @@ class Manager:
                 stage.rename(self.path("project"))
             finally:
                 self.remove_dir(stage_name)
+        if rebuild:
+            # A damaged interpreter/archive must not survive a full repair.
+            # These paths contain only this installation's environment.
+            for name in ("venv","python","uv-cache","uv-bin"):
+                self.remove_dir(name)
         self.log("Installation du Python 3.12 privé (aucun Python système modifié).")
         self.command([self.uv,"python","install","3.12"],timeout=900)
-        if rebuild:
-            self.remove_dir("venv")
         if not self.python.is_file():
+            self.remove_dir("venv")  # recover an interrupted venv creation
             self.command([self.uv,"venv","--python","3.12","--managed-python",self.path("venv")],timeout=300)
         self.log("Installation des dépendances dans le venv privé.")
         self.command([self.uv,"pip","install","--python",self.python,"-e",str(self.path("project"))+"[ocr]"],timeout=900)

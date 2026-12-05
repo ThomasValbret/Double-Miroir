@@ -4,8 +4,12 @@ on:
   pull_request:
     paths:
       - "scripts/installer/**"
-      - "src/**"
-      - "db/**"
+      - "src/double_miroir/sandboxd/**"
+      - "src/double_miroir/app/exec/**"
+      - "src/double_miroir/adapters/http/app.py"
+      - "src/double_miroir/app/compose.py"
+      - "src/double_miroir/cli.py"
+      - "db/migrations/**"
       - "pyproject.toml"
       - "tests/test_desktop_installer.py"
       - ".github/workflows/desktop-installers.yml"
@@ -13,8 +17,12 @@ on:
     branches: [main]
     paths:
       - "scripts/installer/**"
-      - "src/**"
-      - "db/**"
+      - "src/double_miroir/sandboxd/**"
+      - "src/double_miroir/app/exec/**"
+      - "src/double_miroir/adapters/http/app.py"
+      - "src/double_miroir/app/compose.py"
+      - "src/double_miroir/cli.py"
+      - "db/migrations/**"
       - "pyproject.toml"
       - "tests/test_desktop_installer.py"
       - ".github/workflows/desktop-installers.yml"
@@ -22,6 +30,12 @@ on:
 
 permissions:
   contents: read
+
+# Packaging is also dispatchable at any commit; do not spend three complete
+# native installs on every unrelated application edit.
+concurrency:
+  group: desktop-installer-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   native:

@@ -66,7 +66,7 @@ confirmation de l'usage d'une base dédiée, ne supprime jamais une base externe
   PostgreSQL, migrations, clé, certificat, processus/port/HTTPS et
   capacités locales. Ne déclenche aucun appel LLM ni réparation.
 - Réparer : arrête le serveur, restaure le code du **même** paquet, recrée
-  le venv, réinstalle les dépendances, démarre/répare la base gérée et
+  le Python privé, son venv et ses caches, réinstalle les dépendances, démarre/répare la base gérée et
   applique les migrations manquantes, renouvelle le certificat si nécessaire,
   relance. Aucun reset de compte ni effacement de mémoire. En cas de perte
   de la clé Fernet avec connexions existantes, restaure la clé originale
@@ -119,5 +119,12 @@ Depuis un checkout Git avec Python 3.12, Tk et uv :
 Le build utilise le HEAD commité (git archive), pas les modifications locales
 non commitées. Les builds natifs doivent tourner sur chaque OS/architecture.
 Le workflow teste le moteur de gestion, le GUI et le paquet, et une recette
-d'installation complète avec PostgreSQL, arrêt/redémarrage, réparation et
-désinstallation. Aucun appel de fournisseur payant.
+d'installation complète du moteur de gestion avec PostgreSQL, arrêt/redémarrage,
+réparation et désinstallation. Les trois recettes natives s'exécutent sur les
+modifications de l'installateur, des migrations et des frontières de
+compatibilité ; déclencher manuellement Desktop installers pour construire
+les paquets d'un autre commit. Aucun appel de fournisseur payant. 
+Si Docker ne répond plus, la désinstallation retire quand même l'environnement
+privé, signale le nettoyage Docker incomplet et conserve le marqueur et les
+données pour une reprise. Un volume durable manquant n'est pas remplacé par
+une nouvelle base vide.
