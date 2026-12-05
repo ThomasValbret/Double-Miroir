@@ -774,6 +774,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--ssl-keyfile", default=None)
     p_serve.set_defaults(func=cmd_serve)
 
+    p_tui = sub.add_parser("tui", help="Interactive text-only authenticated chat")
+    p_tui.add_argument("--url",default="https://127.0.0.1:8443")
+    p_tui.add_argument("--ca",default=None,help="Trusted server certificate")
+    p_tui.add_argument("--email",default=None)
+    def tui(args):
+        from double_miroir.adapters.terminal import interactive
+        return interactive(args.url,args.ca,args.email)
+    p_tui.set_defaults(func=tui)
+
     p_seed = sub.add_parser("seed-admin", help="Bootstrap a local admin account")
     p_seed.add_argument("--email", default="admin@localhost")
     p_seed.add_argument("--password", default="change-me-now")

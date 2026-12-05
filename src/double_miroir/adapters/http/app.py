@@ -1036,11 +1036,11 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     "kind","purpose","provider","model","input_tokens","output_tokens",
                     "reflection_tokens","cache_read_tokens","cache_write_tokens",
                     "cost_usd","quality","latency_ms","ttft_ms"}})
-            elif kind in {"agent.route","agent.delegated","agent.result","tool.observation",
+            elif kind in {"run.context_authority_denied","run.failed","run.refused","run.output_limited","run.budget_exceeded","agent.route","agent.delegated","agent.result","tool.observation",
                           "cognition.selected","cognition.pass_finished","run.completion_outcome"}:
                 trace.append({"seq":event.seq,"type":kind, **{
                     k:v for k,v in data.items() if k in {"strategy","method","phase",
-                        "status","role","tool","ok","refused","outcome","finish_reason","count"}}})
+                        "status","role","tool","ok","refused","outcome","finish_reason","count","reason","error_type","phase"}}})
         return JSONResponse({"run_id":str(rid),"state":run.state.value,
             "provider":run.provider,"model":run.model,
             "budget":run.budget.model_dump(mode="json"),
@@ -1068,7 +1068,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
 
         # Multi-chat progression belongs exclusively to its durable cycle driver.
         # Viewing/reconnecting a speaker stream must never restart an executor.
-        if not svc.multi_runtime.is_multi(svc.get_run(run_id).conversation_id):
+        if request.query_params.get("passive") != "1" and not svc.multi_runtime.is_multi(svc.get_run(run_id).conversation_id):
             svc.ensure_executor(run_id)
 
         return StreamingResponse(
