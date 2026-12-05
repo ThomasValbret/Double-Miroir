@@ -63,8 +63,8 @@ SOURCE_FAMILIES: dict[str, tuple[SourceKind, list[dict[str, str]]]] = {
     "connector": (SourceKind.CONNECTOR, CONNECTOR_STUB_CORPUS),
 }
 
-# Default plan prefers public web (no paid API) then local corpus.
-DEFAULT_FAMILIES: list[str] = ["web_public", "corpus"]
+# Normal deep research never plans against demo corpora.
+DEFAULT_FAMILIES: list[str] = ["web_public"]
 
 
 def diversify_query_plan(question: str, *, families: list[str] | None = None) -> list[dict[str, Any]]:
@@ -170,6 +170,8 @@ def search_web_public(
     )
     out: list[tuple[Source, SourceSpan]] = []
     for hit in public_hits:
+        if hit.stub:
+            continue  # explicit demo families only, never a public result
         text = hit.excerpt or hit.title
         family = "web_crawl" if hit.provider == "web_crawl" else "web_public"
         source = Source(

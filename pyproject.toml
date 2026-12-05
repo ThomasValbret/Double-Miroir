@@ -19,12 +19,13 @@ dependencies = [
   "cryptography>=42.0",
   "python-multipart>=0.0.9",
   "pypdf>=4.0",
+  "jsonschema>=4.22,<5",
+  "referencing>=0.35",
 ]
 
 [project.optional-dependencies]
 dev = [
   "pytest>=8.0",
-  "jsonschema>=4.22",
 ]
 ocr = [
   "pillow>=10.0",

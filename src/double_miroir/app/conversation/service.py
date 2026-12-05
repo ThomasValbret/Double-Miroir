@@ -168,6 +168,7 @@ class ConversationService:
         from double_miroir.app.conversation.lifecycle import WorkspaceLifecycle
         self.lifecycle = WorkspaceLifecycle(self)
         self.call_port.record_sink = self._persist_call_record
+        self.call_port.before_aux = self._reserve_aux_call
         self.compiler = compiler or PromptCompiler()
         if connections is None:
             from double_miroir.app.connections import ConnectionService
@@ -252,6 +253,8 @@ class ConversationService:
             if getattr(corpus, "attachments", None) is None:
                 corpus.attachments = self.attachments
         self.corpus = corpus
+        self.tools.search.personal_search = self._search_personal_corpus
+        self.tools.search.personal_authority = self._personal_corpus_authority
         if local_folders is None:
             from double_miroir.app.connectors import LocalFolderConnector
 
@@ -1682,6 +1685,8 @@ class ConversationService:
         if worker_mode:
             working["transcript_snapshot"]["rights"]["memory_policy"] = mem_policy.as_dict()
         working["locked_inference"] = {
+            "max_aux_calls": self.inference.max_aux_calls,
+            "postprocess_version": 1,
             "enable_rewrite": self.inference.enable_rewrite,
             "enable_intake_aux": self.inference.enable_intake_aux,
             "enable_cognitive_aux": self.inference.enable_cognitive_aux,
@@ -1691,6 +1696,9 @@ class ConversationService:
             "enable_async_memory": self.inference.enable_async_memory
             and mem_policy.allow_write,
             "enable_async_postprocess": self.inference.enable_async_postprocess,
+            "enable_suggestions": self.inference.enable_suggestions,
+            "local_title": self.inference.local_title,
+            "compaction_after_commit": self.inference.compaction_after_commit,
             "aux_provider": self.inference.aux_provider,
             "main_temperature": preferences["temperature"] if preferences.get("temperature") is not None else self.inference.main.temperature,
             "main_max_tokens": gen_budget.output_tokens,
@@ -1755,13 +1763,13 @@ class ConversationService:
             self.ensure_executor(run.id)
         return run, user_msg
 
-    def ensure_executor(self, run_id: UUID) -> bool:
+    def ensure_executor(self, run_id: UUID, *, resume_postprocess: bool = False) -> bool:
         """Start at most one background executor for the run (bail / lease)."""
         run = self.orchestrator.get(run_id)
         multi_turn=self.orchestrator.working_memory(run_id).get("multi_turn")
         if multi_turn:
             self.multi_runtime.assert_run_link(run,multi_turn)
-        if run.state in TERMINAL_STATES and run.assistant_message_id is not None:
+        if run.state in TERMINAL_STATES and run.assistant_message_id is not None and not resume_postprocess:
             if any(e.event_type in {"run.completed","run.failed","run.cancelled","run.budget_exceeded",
                                     "run.output_limited","run.refused"}
                    for e in self.orchestrator.journal.list_events(run_id)):
@@ -1775,7 +1783,9 @@ class ConversationService:
 
             def _worker() -> None:
                 try:
-                    for _ in self.stream_run(run_id):
+                    iterator = (self.stream_run(run_id, resume_postprocess=True)
+                                if resume_postprocess else self.stream_run(run_id))
+                    for _ in iterator:
                         pass
                 finally:
                     with self._executor_lock:
@@ -2033,7 +2043,7 @@ class ConversationService:
                 return True
         return False
 
-    def stream_run(self, run_id: UUID) -> Iterator[RunEvent]:
+    def stream_run(self, run_id: UUID, *, resume_postprocess: bool = False) -> Iterator[RunEvent]:
         """One process and one session-owned database lock may advance a run."""
         lock=self._advance_locks.setdefault(run_id,threading.Lock())
         if not lock.acquire(blocking=False):
@@ -2048,6 +2058,8 @@ class ConversationService:
             if run.state in TERMINAL_STATES:
                 self._restore_stream_text(run_id)
                 self._finalize_assistant_message(run_id)
+                if resume_postprocess and run.state is RunState.COMPLETE:
+                    self._spawn_end_of_turn_aux(run_id)
                 return
             working=self.orchestrator.working_memory(run_id)
             if run.cancel_requested:
@@ -2227,6 +2239,11 @@ class ConversationService:
         if terminal_override is RunState.COMPLETE:
             terminal_override = None
 
+        if (self.orchestrator.get(run_id).state is RunState.COMMIT_MEMORY
+                and (working.get("locked_inference") or {}).get("postprocess_version") == 1
+                and not working.get("postprocess_plan") and terminal_override is None
+                and not working.get("multi_turn") and not mode_from_route(str(working.get("command_route") or ""))):
+            yield self._queue_local_title(run_id)
         for target in _POST_STREAM:
             run = self.orchestrator.get(run_id)
             if run.state in TERMINAL_STATES:
@@ -2244,7 +2261,7 @@ class ConversationService:
             yield self._latest_transition_event(run_id, step)
             if target is RunState.COMMIT_MEMORY and working.get("multi_turn") and terminal_override is None:
                 self.multi_memory.extract(self.orchestrator.get(run_id),working)
-            if target is RunState.COMMIT_MEMORY and not working.get("multi_turn") and not mode_from_route(str(working.get("command_route") or "")):
+            if target is RunState.COMMIT_MEMORY and terminal_override is None and not working.get("multi_turn") and not mode_from_route(str(working.get("command_route") or "")):
                 # Local title immediately; heavy aux after finalize (Lot 3).
                 yield self._queue_local_title(run_id)
 
@@ -2463,6 +2480,7 @@ class ConversationService:
                     meta_out=compact_meta,
                 )
                 if compact_meta.get("fallback") == "transcript":
+                    summary = ""  # keep the original history; do not mark it as summarized
                     working["compaction_fallback"] = "transcript"
                     self.orchestrator.journal.append(
                         run_id,
@@ -4311,8 +4329,8 @@ class ConversationService:
                 seen_call_ids.add(call_id)
                 try:
                     args = json.loads(tc.arguments or "{}")
-                except json.JSONDecodeError:
-                    args = {"raw": tc.arguments}
+                except (json.JSONDecodeError, TypeError):
+                    args = None  # Invalid wire JSON must not execute a no-required-args tool.
                 run = self.orchestrator.get(run_id)
                 if isinstance(args, dict):
                     args = inject_host_identity(
@@ -4331,7 +4349,7 @@ class ConversationService:
                 try:
                     invocation = self.tools.invoker.invoke(
                         canonical,
-                        args if isinstance(args, dict) else {"value": args},
+                        args,
                         run_id=run_id,
                         idempotency_key=f"{run_id}:{tool_round}:{call_id}",
                         allowed_tools=allowed,
@@ -4487,7 +4505,7 @@ class ConversationService:
         working = self.orchestrator.working_memory(run_id)
         text = self._stream_buffers.get(run_id, "")
         exchange = f"USER: {working.get('raw_user_message') or run.goal}\nASSISTANT: {text}"
-        result = dict(self._postprocess.get(run_id) or {})
+        result = dict(working.get("postprocess") or self._postprocess.get(run_id) or {})
         title = ""
         title_source = result.get("title_source") or ""
         if self.inference.local_title:
@@ -4515,13 +4533,30 @@ class ConversationService:
                     ):
                         try:
                             self.chat_store.upsert_conversation(conv)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            self.orchestrator.journal.append(run_id, "run.aux_failed",
+                                payload={"phase": "local_title", "error": type(exc).__name__})
         if title:
             result["title"] = title
             result["title_source"] = title_source or "local"
         self._postprocess[run_id] = result
         working["postprocess"] = result
+        # Freeze the deferred plan before the COMPLETE transition. Temporary
+        # turns never acquire a restartable postprocess job.
+        from double_miroir.app.conversation.postprocess_state import make_plan
+        locked = working.get("locked_inference") or {}
+        policy = locked.get("memory_policy") or working.get("memory_policy") or {}
+        if not policy.get("temporary") and "postprocess_plan" not in working:
+            user_text = str(working.get("raw_user_message") or run.goal)
+            working["postprocess_plan"] = make_plan(
+                presentation=bool(locked.get("enable_suggestions") or locked.get("enable_async_postprocess")),
+                memory=bool(locked.get("enable_async_memory") and policy.get("allow_write")
+                            and policy.get("durable_persist") and has_durable_memory_signal(user_text)),
+                compaction=bool(locked.get("enable_compaction") and locked.get("compaction_after_commit", True)
+                                and working.get("compaction_pending_old_ids")),
+            )
+            result["memory_extract_skipped"] = working["postprocess_plan"]["phases"]["memory"]["status"] == "skipped"
+        self.orchestrator.save_checkpoint(run_id)
         return self.orchestrator.journal.append(
             run_id,
             "run.postprocess",
@@ -4534,259 +4569,219 @@ class ConversationService:
         )
 
     def _spawn_end_of_turn_aux(self, run_id: UUID) -> None:
-        """Post-commit aux: suggestions, memory extract, delta compaction (Lot 3).
-
-        Runs after assistant finalize so the critical path stays a single main
-        stream. Failures never reopen the run.
-        """
+        """Run deferred phases under the existing execution lease."""
         try:
             self._run_end_of_turn_aux(run_id)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:
+            self._execution_guard(run_id)
+            self.orchestrator.journal.append(run_id, "run.postprocess_failed",
+                state=self.orchestrator.get(run_id).state,
+                payload={"error": type(exc).__name__})
 
     def _run_end_of_turn_aux(self, run_id: UUID) -> None:
+        from double_miroir.app.conversation.postprocess_state import PHASES, TERMINALS, run_phase
+
         run = self.orchestrator.get(run_id)
         working = self.orchestrator.working_memory(run_id)
-        if run.state is not RunState.COMPLETE:
+        plan = working.get("postprocess_plan")
+        if run.state is not RunState.COMPLETE or not run.assistant_message_id or not plan:
             return
-        self.context_authority.check(run,working,"postprocess")
-        text = self._stream_buffers.get(run_id, "")
-        exchange = f"USER: {working.get('raw_user_message') or run.goal}\nASSISTANT: {text}"
-        aux = self._aux_for_run(run_id, self.inference.aux_provider)
-        result = dict(self._postprocess.get(run_id) or {})
+        if (all(row.get("status") in TERMINALS for row in plan["phases"].values())
+                and any(e.event_type == "run.aux_complete" for e in self.orchestrator.journal.list_events(run_id))):
+            return
+        locked = working.get("locked_inference") or {}
+        result = dict(working.get("postprocess") or {})
+        user_text = str(working.get("raw_user_message") or run.goal)
+        # Reconstruct the committed response, never depend on process-local buffers.
+        history = self.workspace.list_messages(run.conversation_id, actor=run.profile_id)
+        assistant = next((m for m in history if m.id == run.assistant_message_id and not m.hidden), None)
 
-        want_suggestions = bool(
-            self.inference.enable_suggestions or self.inference.enable_async_postprocess
-        )
-        want_aux_title = bool(
-            (self.inference.enable_async_postprocess or want_suggestions)
-            and (not self.inference.local_title or not result.get("title"))
-        )
-        if want_suggestions or want_aux_title:
+        def admit(phase):
+            self._execution_guard(run_id)
+            if assistant is None or self.orchestrator.get(run_id).cancel_requested:
+                raise DomainError("Postprocess source unavailable or cancelled")
+            self.context_authority.check(run, working, "postprocess_" + phase)
+            return self._aux_for_run(run_id, locked.get("aux_provider"))
+
+        def persist(phase, row):
+            self._execution_guard(run_id)
+            working["postprocess"] = result
+            working["postprocess_plan"] = plan
+            self.orchestrator.save_checkpoint(run_id)
+            self._postprocess[run_id] = dict(result)
+            self.orchestrator.journal.append(run_id, "run.postprocess_phase",
+                state=RunState.COMPLETE, payload={"phase": phase, **row})
+
+        def presentation():
+            aux = admit("presentation")
+            want_suggestions = bool(locked.get("enable_suggestions") or locked.get("enable_async_postprocess"))
+            want_title = bool(not locked.get("local_title", True) or not result.get("title"))
+            if not (self.inference.enable_suggestions or self.inference.enable_async_postprocess):
+                raise DomainError("Presentation auxiliary disabled by current configuration")
             post = generate_title_and_suggestions(
-                aux,
-                exchange=exchange,
-                params=self.inference.title_suggestions,
-                suggestion_count=self.inference.suggestion_count,
-                want_title=want_aux_title,
-                want_suggestions=want_suggestions,
-                call_port=self.call_port,
-                run_id=run_id,
-            )
-            if want_aux_title:
+                aux, exchange=f"USER: {user_text}\nASSISTANT: {assistant.content}",
+                params=self.inference.title_suggestions, suggestion_count=self.inference.suggestion_count,
+                want_title=want_title, want_suggestions=want_suggestions, call_port=self.call_port,
+                run_id=run_id, strict=True)
+            self.context_authority.check(run, working, "postprocess_presentation_commit")
+            if want_title:
                 result["title"] = post.title
                 result["title_source"] = "aux"
             if want_suggestions:
                 result["suggestions"] = post.suggestions
 
-        locked = working.get("locked_inference") or {}
-        mem_pol_raw = locked.get("memory_policy") or working.get("memory_policy") or {}
-        mem_policy = self.context_authority.policy(run,working,"postprocess_memory")
-        if (locked.get("enable_async_memory", self.inference.enable_async_memory)
-                and mem_policy.allow_write and mem_policy.durable_persist):
-            user_text = str(working.get("raw_user_message") or run.goal)
-            # Étape 8: no extract aux without a durable-memory signal.
-            if has_durable_memory_signal(user_text):
-                extract_exchange = user_text
-                self.context_authority.check(run,working,"memory_extract")
-                items = extract_memories(
-                    aux,
-                    exchange=extract_exchange,
-                    params=self.inference.memory_extract,
-                    call_port=self.call_port,
-                    run_id=run_id,
-                )
-                uid = None
-                try:
-                    if run.user_message_id:
-                        uid = run.user_message_id
-                    elif (working.get("transcript_snapshot") or {}).get("user_message_id"):
-                        uid = UUID(str(working["transcript_snapshot"]["user_message_id"]))
-                except ValueError:
-                    uid = None
-                # Archive and extraction share the durable thread lock.
-                # A delayed extraction cannot repopulate an archived thread.
-                with self.lifecycle.thread_lock(run.conversation_id):
-                    mem_policy = self.context_authority.policy(run,working,"memory_commit")
-                    if self.workspace.get_conversation(run.conversation_id,actor=run.profile_id).archived:
-                        writes = []
-                    else:
-                        writes = commit_extracted(
-                            self.memory,
-                            actor=run.profile_id,
-                            profile_id=run.profile_id,
-                            project_id=run.project_id,
-                            items=items,
-                            run_id=run_id,
-                            user_message=user_text,
-                            user_message_id=uid,
-                            conversation_id=run.conversation_id,
-                            source_message_created_at=run.created_at.isoformat(),
-                            policy=mem_policy,
-                        )
-                result["memory_writes"] = [
-                    {
-                        "id": str(w.item.id),
-                        "pending": w.pending_resolution,
-                        "content": w.item.content[:120],
-                        "subject_key": w.item.subject_key,
-                        "blocked": bool(getattr(w, "blocked", False)),
-                        "scope": w.item.scope.value,
-                        "project_id": str(w.item.project_id) if w.item.project_id else None,
-                    }
-                    for w in writes
-                ]
-                result["memory_proposals"] = [
-                    {
-                        "quote": getattr(p, "quote", ""),
-                        "accepted": bool(getattr(p, "accepted", False)),
-                        "reason": getattr(p, "reason", ""),
-                        "subject_key": getattr(p, "subject_key", ""),
-                    }
-                    for p in self.memory.list_proposals()[-len(items) :]
-                ]
-                result["memory_extract_skipped"] = False
-            else:
-                result["memory_writes"] = []
-                result["memory_proposals"] = []
-                result["memory_extract_skipped"] = True
-            result["memory_policy"] = mem_policy.as_dict()
-        elif not mem_policy.allow_write:
-            result["memory_writes"] = []
-            result["memory_policy"] = mem_policy.as_dict()
+        def memory():
+            if not self.inference.enable_async_memory:
+                raise DomainError("Memory extraction disabled by current configuration")
+            aux = admit("memory")
+            policy = self.context_authority.policy(run, working, "postprocess_memory")
+            if not policy.allow_write or not policy.durable_persist:
+                raise DomainError("Memory write policy narrowed")
+            items = extract_memories(aux, exchange=user_text, params=self.inference.memory_extract,
+                                     call_port=self.call_port, run_id=run_id, strict=True)
+            with self.lifecycle.thread_lock(run.conversation_id):
+                self.context_authority.check(run, working, "memory_commit")
+                policy = self.context_authority.policy(run, working, "memory_commit")
+                writes = commit_extracted(self.memory, actor=run.profile_id, profile_id=run.profile_id,
+                    project_id=run.project_id, items=items, run_id=run_id,
+                    user_message=user_text, user_message_id=run.user_message_id,
+                    conversation_id=run.conversation_id,
+                    source_message_created_at=run.created_at.isoformat(), policy=policy)
+            result["memory_writes"] = [{
+                "id": str(w.item.id), "pending": w.pending_resolution, "content": w.item.content[:120],
+                "subject_key": w.item.subject_key, "blocked": bool(getattr(w, "blocked", False)),
+                "scope": w.item.scope.value,
+                "project_id": str(w.item.project_id) if w.item.project_id else None,
+            } for w in writes]
+            # Do not slice a global proposal list shared by other concurrent runs.
+            result["memory_extract_skipped"] = False
+            result["memory_policy"] = policy.as_dict()
 
-        if self.inference.enable_compaction and self.inference.compaction_after_commit:
-            pending_ids = {
-                UUID(str(x))
-                for x in (working.get("compaction_pending_old_ids") or [])
-                if x
-            }
-            if pending_ids:
-                history = self.workspace.list_messages(
-                    run.conversation_id, actor=run.profile_id
-                )
-                # Preserve transcript order for a stable fingerprint / prefix.
-                old = [m for m in history if m.id in pending_ids]
-                if old:
-                    fp = _history_fingerprint(old)
-                    job_key = (str(run.conversation_id), fp)
-                    # Idempotent: same fil/prefix already compacted → no second LLM.
-                    if job_key not in self._compaction_jobs_done:
-                        try:
-                            durable = self.compaction_store.latest(run.conversation_id)
-                        except Exception:
-                            durable = None
-                        if durable and durable.fingerprint == fp and durable.summary:
-                            self._compaction_by_conv[run.conversation_id] = durable.summary
-                            self._compaction_jobs_done.add(job_key)
-                            result["compaction_refreshed"] = False
-                            result["compaction_idempotent_hit"] = True
-                        else:
-                            prior = ""
-                            covered: list = []
-                            # Reuse only the prefix admitted by this run, and
-                            # recheck its fingerprint against the current history.
-                            admitted_ids = set(working.get("compaction_covered_ids") or [])
-                            if (durable and durable.profile_id == run.profile_id
-                                    and durable.message_ids and durable.summary
-                                    and set(durable.message_ids) == admitted_ids):
-                                candidate = [m for m in history if str(m.id) in admitted_ids]
-                                if ([str(m.id) for m in candidate] == list(durable.message_ids)
-                                        and _history_fingerprint(candidate) == durable.fingerprint):
-                                    covered = candidate
-                                    prior = durable.summary
-                            compact_msgs = list(covered) + [
-                                m for m in old if m not in covered
-                            ]
-                            if not covered:
-                                # A formerly valid prefix can become invalid
-                                # between admission and the background task.
-                                # Rebuild from the complete frozen old segment.
-                                admitted_old = set(working.get("compaction_old_ids") or [])
-                                compact_msgs = [m for m in history if str(m.id) in admitted_old] or old
-                            self.context_authority.check(run,working,"postprocess_compaction")
-                            compact_meta: dict[str, Any] = {}
-                            summary = compact_history(
-                                aux,
-                                old_messages=compact_msgs,
-                                params=self.inference.compaction,
-                                enabled=True,
-                                prior_summary=prior,
-                                conversation_id=run.conversation_id,
-                                profile_id=run.profile_id,
-                                call_port=self.call_port,
-                                run_id=run_id,
-                                meta_out=compact_meta,
-                            )
-                            if compact_meta.get("fallback") == "transcript":
-                                result["compaction_fallback"] = "transcript"
-                                self.orchestrator.journal.append(
-                                    run_id,
-                                    "run.aux_failed",
-                                    state=run.state,
-                                    payload={
-                                        "phase": "compaction",
-                                        "compaction_fallback": "transcript",
-                                    },
-                                )
-                            if summary:
-                                self._compaction_by_conv[run.conversation_id] = summary
-                                result["compaction_refreshed"] = True
-                                out_fp = _history_fingerprint(compact_msgs)
-                                try:
-                                    row = self.compaction_store.append(
-                                        conversation_id=run.conversation_id,
-                                        profile_id=run.profile_id,
-                                        summary=summary,
-                                        fingerprint=out_fp,
-                                        message_ids=[str(m.id) for m in compact_msgs],
-                                    )
-                                    result["compaction_version"] = int(row.version)
-                                    working["compaction_version"] = int(row.version)
-                                    working["compaction_fingerprint"] = row.fingerprint
-                                    self._compaction_jobs_done.add(
-                                        (str(run.conversation_id), out_fp)
-                                    )
-                                    self._compaction_jobs_done.add(job_key)
-                                except Exception:
-                                    self._compaction_jobs_done.add(job_key)
+        def compaction():
+            if not self.inference.enable_compaction or not self.inference.compaction_after_commit:
+                raise DomainError("Compaction disabled by current configuration")
+            aux = admit("compaction")
+            frozen = list(working.get("compaction_old_ids") or [])
+            if not frozen:
+                return
+            all_messages = self.workspace.list_messages(run.conversation_id, actor=run.profile_id)
+            old = [m for m in all_messages if str(m.id) in set(frozen) and not m.hidden]
+            if [str(m.id) for m in old] != frozen:
+                raise DomainError("Compaction source selection changed")
+            fp = _history_fingerprint(old)
+            latest = self.compaction_store.latest(run.conversation_id)
+            if latest and latest.profile_id != run.profile_id:
+                raise IsolationError("Compaction scope mismatch")
+            if latest and latest.fingerprint == fp and latest.message_ids == frozen:
+                result.update(compaction_refreshed=False, compaction_idempotent_hit=True,
+                              compaction_version=int(latest.version))
+                return
+            prior, delta = "", old
+            if latest and latest.message_ids and frozen[:len(latest.message_ids)] == list(latest.message_ids):
+                covered = old[:len(latest.message_ids)]
+                if _history_fingerprint(covered) == latest.fingerprint:
+                    prior, delta = latest.summary, old[len(covered):]
+            if latest and list(latest.message_ids)[:len(frozen)] == frozen and len(latest.message_ids) > len(frozen):
+                result.update(compaction_refreshed=False, compaction_superseded=True)
+                return
+            summary = compact_history(aux, old_messages=delta, prior_summary=prior,
+                params=self.inference.compaction, conversation_id=None, profile_id=run.profile_id,
+                call_port=self.call_port, run_id=run_id, strict=True, cache_result=False)
+            with self.lifecycle.thread_lock(run.conversation_id):
+                self.context_authority.check(run, working, "postprocess_compaction_commit")
+                current = [m for m in self.workspace.list_messages(run.conversation_id, actor=run.profile_id)
+                           if str(m.id) in set(frozen) and not m.hidden]
+                if [str(m.id) for m in current] != frozen or _history_fingerprint(current) != fp:
+                    raise DomainError("Compaction transcript changed")
+                fresh = self.compaction_store.latest(run.conversation_id)
+                if (fresh.id if fresh else None) != (latest.id if latest else None):
+                    raise DomainError("Compaction version changed during inference")
+                row = self.compaction_store.append(conversation_id=run.conversation_id,
+                    profile_id=run.profile_id, summary=summary, fingerprint=fp, message_ids=frozen)
+                working["compaction_version"] = int(row.version)
+                working["compaction_fingerprint"] = row.fingerprint
+                self._compaction_by_conv[run.conversation_id] = summary
+                self._compaction_jobs_done.add((str(run.conversation_id), fp))
+                result.update(compaction_refreshed=True, compaction_version=int(row.version))
 
-        # Recompute aux_calls from the central port (source of truth).
-        run_recs = [r for r in self.call_port.records() if r.run_id == str(run_id)]
-        aux_calls = sum(1 for r in run_recs if r.phase != "main" and not r.phase.startswith("main"))
-        port_summary = self.call_port.summary()
+        actions = {"presentation": presentation, "memory": memory, "compaction": compaction}
+        for phase in PHASES:
+            run_phase(plan, phase, actions[phase], persist)
+
+        records = [e.payload for e in self.orchestrator.journal.list_events(run_id)
+                   if e.event_type == "run.call_record"]
+        aux_calls = sum(1 for r in records if r.get("kind") in {"aux", "retry"}
+                        and not str(r.get("phase") or "").startswith("main"))
         working["aux_calls"] = aux_calls
+        costs = [r.get("cost_usd") for r in records]
         working["call_port_summary"] = {
-            "calls": len(run_recs),
-            "main_calls": sum(1 for r in run_recs if r.phase.startswith("main")),
-            "aux_calls": aux_calls,
-            "embedding_calls": sum(
-                1 for r in run_recs if r.kind == "embedding" or r.phase.startswith("embed")
-            ),
-            "error_calls": sum(1 for r in run_recs if not r.ok or r.error),
-            "retry_calls": sum(1 for r in run_recs if r.kind == "retry" or r.attempt > 1),
-            "cost_usd_total": port_summary.get("cost_usd_total"),
-            "by_phase": {
-                p: sum(1 for r in run_recs if r.phase == p)
-                for p in sorted({r.phase for r in run_recs})
-            },
+            "calls": len(records), "main_calls": sum(1 for r in records if str(r.get("phase") or "").startswith("main")),
+            "aux_calls": aux_calls, "embedding_calls": sum(1 for r in records if r.get("kind") == "embedding"),
+            "error_calls": sum(1 for r in records if not r.get("ok")),
+            "cost_usd_total": sum(costs) if all(x is not None for x in costs) else None,
+            "by_phase": {p: sum(1 for r in records if r.get("phase") == p)
+                         for p in sorted({str(r.get("phase") or "") for r in records})},
         }
-        self._postprocess[run_id] = result
         working["postprocess"] = result
-        self.orchestrator.journal.append(
-            run_id,
-            "run.aux_complete",
-            state=run.state,
-            payload={
-                "title": result.get("title"),
-                "suggestions": result.get("suggestions") or [],
-                "memory_writes": len(result.get("memory_writes") or []),
-                "aux_calls": aux_calls,
-                "compaction_refreshed": bool(result.get("compaction_refreshed")),
-                "compaction_version": result.get("compaction_version"),
-                "call_port": working.get("call_port_summary"),
-            },
-        )
+        self._postprocess[run_id] = dict(result)
+        self.orchestrator.save_checkpoint(run_id)
+        self.orchestrator.journal.append(run_id, "run.aux_complete", state=run.state, payload={
+            "title": result.get("title"), "suggestions": result.get("suggestions") or [],
+            "memory_writes": len(result.get("memory_writes") or []), "aux_calls": aux_calls,
+            "compaction_refreshed": bool(result.get("compaction_refreshed")),
+            "compaction_version": result.get("compaction_version"),
+            "phases": plan["phases"], "call_port": working["call_port_summary"],
+        })
+
+    def _reserve_aux_call(self, provider, messages, max_tokens, phase, run_id, rate):
+        """One shared admission gate for every metered auxiliary on a chat run."""
+        from math import isfinite
+        from double_miroir.domain.errors import BudgetExceededError
+        self._execution_guard(run_id)
+        run = self.orchestrator.get(run_id)
+        working = self.orchestrator.working_memory(run_id)
+        locked = working.get("locked_inference") or {}
+        events = self.orchestrator.journal.list_events(run_id)
+        self.context_authority.check(run, working, "aux:" + phase)
+        reservations = [e.payload for e in events if e.event_type == "run.aux_reserved"]
+        cap = min(self.inference.max_aux_calls, int(locked.get("max_aux_calls", self.inference.max_aux_calls)))
+        elapsed = (datetime.now(timezone.utc) - run.budget.started_at).total_seconds() if run.budget.started_at else 0
+        def deny(reason):
+            self.orchestrator.journal.append(run_id, "run.aux_denied", payload={"phase": phase, "reason": reason})
+            raise BudgetExceededError(reason)
+        if run.cancel_requested or elapsed >= run.budget.max_duration_seconds:
+            deny("cancelled_or_deadline")
+        if len(reservations) >= cap or run.budget.steps_used >= run.budget.max_steps:
+            deny("auxiliary_call_or_step_limit")
+        pack = provider.pack
+        if not isfinite(rate) or rate < 0 or (rate == 0 and not pack.provider.startswith("mock-") and pack.provider != "ollama"):
+            deny("unknown_auxiliary_tariff")
+        if not isinstance(max_tokens, int) or max_tokens <= 0:
+            deny("unbounded_auxiliary_output")
+        prepared = prepare_request_body(dialect=pack.tool_dialect, provider=pack.provider, model=pack.model,
+            messages=messages, tools=None, max_tokens=max_tokens, temperature=0.0, options={}, stream=False)
+        if (prepared.tokens_est + max_tokens > pack.capabilities.context_tokens
+                or max_tokens > (getattr(pack.capabilities, "max_output_tokens", None) or pack.capabilities.context_tokens)):
+            deny("auxiliary_context_limit")
+        estimate = (prepared.tokens_est + max_tokens) * rate / 1000
+        # A durable reservation floor survives interruption between journal and budget update.
+        floor = max([float(r.get("budget_floor", 0)) for r in reservations] + [run.budget.cost_usd_used])
+        main_reserve = 0.0
+        if run.state not in TERMINAL_STATES and not any(e.event_type == "run.call_record" and str(e.payload.get("phase", "")).startswith("main") for e in events):
+            main_pack = self._provider_for_run(run_id).pack
+            main_rate = float(getattr(main_pack, "cost_per_1k_tokens_usd", 0) or 0)
+            if isfinite(main_rate) and main_rate > 0:
+                main_reserve = (int(locked.get("main_max_tokens") or self.inference.main.max_tokens)
+                                + int(working.get("provider_body_tokens_est") or 0)) * main_rate / 1000
+        if floor + estimate + main_reserve > run.budget.max_cost_usd:
+            deny("auxiliary_cost_limit")
+        reservation = {"reservation_id": str(uuid4()), "reserved_cost_usd": estimate}
+        floor += estimate
+        self.orchestrator.journal.append(run_id, "run.aux_reserved", payload={
+            **reservation, "phase": phase, "budget_floor": floor, "provider": pack.provider, "model": pack.model})
+        self.orchestrator.update_run(run.model_copy(update={"budget": run.budget.model_copy(
+            update={"cost_usd_used": floor})}))
+        return reservation
 
     def _persist_call_record(self, record):
         if not record.run_id:
@@ -4795,15 +4790,21 @@ class ConversationService:
             rid = UUID(record.run_id)
         except (ValueError,TypeError):
             return
+        if record.reservation_id:
+            run = self.orchestrator.get(rid)
+            reserved = float(record.reserved_cost_usd or 0)
+            charge = max(reserved, float(record.cost_usd or 0))
+            record.budget_charge_usd = charge
+            if charge > reserved:
+                self.orchestrator.update_run(run.model_copy(update={"budget": run.budget.model_copy(
+                    update={"cost_usd_used": run.budget.cost_usd_used + charge - reserved})}))
         # Only metadata, not request text, tool outputs, endpoint or errors.
         payload = {k:v for k,v in record.to_dict().items() if k in {
             "phase","provider","model","kind","attempt","ok","interrupted","input_tokens",
             "output_tokens","reflection_tokens","cache_read_tokens","cache_write_tokens",
-            "quality","cost_usd","latency_ms","ttft_ms"}}
+            "quality","cost_usd","latency_ms","ttft_ms","reservation_id","reserved_cost_usd","budget_charge_usd","embedding_dims"}}
         if record.kind == "embedding":
             payload["input_tokens"] = None  # CallPort embedding records may contain vector dimensions
-        if payload.get("cost_usd") == 0 and not record.provider.startswith("mock-"):
-            payload["cost_usd"] = None  # absence of a known tariff is not free usage
         self.orchestrator.journal.append(rid,"run.call_record",payload=payload)
         if record.ok and record.phase.startswith("main"):
             self.multi_chat.record_participation(rid,record.provider)
@@ -4837,11 +4838,14 @@ class ConversationService:
             latency_ms=latency_ms,
             ttft_ms=ttft_ms,
         )
-        # Mocks often only report output_tokens — treat measured cost 0 as valid.
-        if usage.cost_usd is None and usage.output_tokens is not None:
-            usage.cost_usd = 0.0
-            usage.quality = usage.quality if usage.quality != "unknown" else "measured"
-        run = run.model_copy(update={"budget": apply_usage_to_budget(run.budget, usage)})
+        # Auxiliary calls have already been charged at the common port boundary.
+        from dataclasses import replace
+        prior = next((r for r in reversed(self.call_port.records()) if r.run_id == str(run_id) and r.phase == kind), None)
+        charged = prior is not None and bool(prior.reservation_id)
+        if charged:
+            usage.cost_usd = prior.cost_usd
+            usage.provider, usage.model, usage.quality = prior.provider, prior.model, prior.quality
+        run = run.model_copy(update={"budget": apply_usage_to_budget(run.budget, replace(usage, cost_usd=0.0) if charged else usage)})
         self.orchestrator.update_run(run)
         entry = usage.to_dict()
         entry["connection_id"] = working.get("connection_id")
@@ -5275,7 +5279,15 @@ class ConversationService:
         return out
 
     def postprocess_for(self, run_id: UUID) -> dict[str, Any]:
-        return dict(self._postprocess.get(run_id) or {})
+        run = self.orchestrator.get(run_id)
+        working = self.orchestrator.working_memory(run_id)
+        if self.chat_store is not None:
+            fresh = self.chat_store.get_run(run_id)
+            if fresh and fresh.checkpoint_id:
+                cp = self.chat_store.get_run_checkpoint(fresh.checkpoint_id)
+                if cp is not None and cp.run_id == run_id:
+                    working = cp.working_memory
+        return {**(working.get("postprocess") or {}), "plan": working.get("postprocess_plan")}
 
     def _latest_transition_event(self, run_id: UUID, state: RunState) -> RunEvent:
         events = self.orchestrator.journal.list_events(run_id)
@@ -5611,6 +5623,66 @@ class ConversationService:
         self.orchestrator.journal.append(run_id,"corpus.documentary",state=run.state,
             payload={k:v for k,v in report.items() if k not in {"documents","candidate_conflicts","missing_sources","themes"}})
         return report,ledger
+
+    def _search_personal_corpus(self, query, *, run_id, profile_id, project_id, limit):
+        """Only search the sources admitted for this specific turn."""
+        from double_miroir.domain.entities import Source, SourceKind, SourceSpan
+
+        if run_id is None:
+            raise IsolationError("Personal corpus search requires a run")
+        run = self.orchestrator.get(run_id)
+        if (run.profile_id, run.project_id) != (profile_id, project_id):
+            raise IsolationError("Personal corpus scope mismatch")
+        working = self.orchestrator.working_memory(run_id)
+        self.context_authority.check(run, working, "corpus_search")
+        admitted = list(working.get("source_ids") or [])
+        if not admitted:
+            return []
+        rows = self.corpus.retrieve(
+            actor=profile_id, profile_id=profile_id, project_id=project_id,
+            query=query, budget_chars=4000, limit=limit, selected_source_ids=admitted,
+        )
+        result = []
+        for hit in rows:
+            text = hit.text
+            if not text.strip():
+                continue
+            source = Source(uri=f"corpus://{hit.source_id}", title=hit.title,
+                kind=SourceKind.CORPUS, profile_id=profile_id, project_id=project_id,
+                untrusted=True, metadata={"family": "personal_corpus", "stub": False,
+                    "entry_id": str(hit.entry_id), "source_ref": hit.source_id,
+                    "revision": hit.digest, "admitted_run_id": str(run_id)})
+            span = SourceSpan(source_id=source.id, start=hit.char_start,
+                              end=hit.char_start + len(text), text=text, locator=hit.locator)
+            if self._personal_corpus_authority(source, {"run_id": str(run_id),
+                    "profile_id": str(profile_id), "project_id": str(project_id) if project_id else None}):
+                result.append((source, span))
+        return result
+
+    def _personal_corpus_authority(self, source, payload):
+        """Reread and citation must observe the live corpus and original run scope."""
+        try:
+            rid = UUID(str(payload.get("run_id")))
+            run = self.orchestrator.get(rid)
+            meta = source.metadata or {}
+            if (str(rid) != meta.get("admitted_run_id")
+                    or source.profile_id != run.profile_id or source.project_id != run.project_id
+                    or str(run.profile_id) != payload.get("profile_id")
+                    or (str(run.project_id) if run.project_id else None) != payload.get("project_id")):
+                return False
+            working = self.orchestrator.working_memory(rid)
+            self.context_authority.check(run, working, "corpus_reread")
+            admitted = set(working.get("source_ids") or [])
+            return any(str(entry.id) == meta.get("entry_id")
+                       and entry.source_id == meta.get("source_ref")
+                       and entry.digest == meta.get("revision") and entry.revoked_at is None
+                       and not entry.metadata.get("unreadable")
+                       and (entry.source_id in admitted or str(entry.id) in admitted
+                            or str(entry.attachment_id) in admitted
+                            or str(entry.metadata.get("project_source_id") or "") in admitted)
+                       for entry in self.corpus._candidates(run.profile_id, run.project_id))
+        except (DomainError, ValueError, TypeError):
+            return False
 
     def _admit_corpus_passages(
         self, run: Run, working: dict[str, Any]

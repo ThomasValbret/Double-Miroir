@@ -8,6 +8,7 @@ from uuid import UUID
 from double_miroir.adapters.providers.openai_compatible import OpenAICompatibleProvider
 from double_miroir.adapters.providers.packs import (
     anthropic_pack,
+    gemini_pack,
     mistral_pack,
     ollama_pack,
     openai_compatible_pack,
@@ -15,7 +16,6 @@ from double_miroir.adapters.providers.packs import (
 )
 from double_miroir.app.connections.service import ConnectionService, ProviderConnection
 from double_miroir.domain.errors import DomainError
-from double_miroir.app.tools.execution_allowlist import CHAT_SUPPORTED_TOOLS
 
 
 def connection_alias(connection_id: UUID) -> str:
@@ -71,27 +71,9 @@ def materialize_provider(
             base_url=base or "https://api.anthropic.com",
         )
     if kind == "gemini":
-        from double_miroir.adapters.providers.base import (
-            CompatibilityPack,
-            ProviderCapabilities,
-        )
         from double_miroir.adapters.providers.gemini import GeminiProvider
 
-        pack = CompatibilityPack(
-            provider="gemini",
-            model=wire,
-            capabilities=ProviderCapabilities(
-                streaming=True,
-                tools=True,
-                structured_json=True,
-                vision=True,
-                context_tokens=1_000_000,
-            ),
-            prompt_adaptation=f"PROVIDER ADAPTATION gemini/{wire}",
-            tool_dialect="gemini-tools",
-            supported_tools=CHAT_SUPPORTED_TOOLS,
-            available=True,
-        )
+        pack = gemini_pack(model=wire)
         return GeminiProvider(pack=pack, api_key=secret,
                               base_url=base or "https://generativelanguage.googleapis.com/v1beta")
     raise DomainError(f"kind non matérialisable: {kind}")

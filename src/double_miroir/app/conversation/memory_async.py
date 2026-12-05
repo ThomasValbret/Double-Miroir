@@ -172,6 +172,7 @@ def extract_memories(
     params: InferenceParams,
     call_port: Any | None = None,
     run_id: UUID | None = None,
+    strict: bool = False,
 ) -> list[MemoryExtractItem]:
     try:
         req = CompletionRequest(
@@ -203,6 +204,18 @@ def extract_memories(
             )
         else:
             result = provider.complete(req)
+        if strict:
+            if result.tool_calls or result.finish_reason not in {"stop", "STOP"}:
+                raise ValueError("Invalid memory completion")
+            parsed = json.loads(result.text)
+            if isinstance(parsed, dict):
+                parsed = parsed.get("items")
+            if not isinstance(parsed, list) or any(not isinstance(row, dict) for row in parsed):
+                raise ValueError("Invalid memory extraction shape")
+            items = _parse_items(json.dumps(parsed))
+            if len(items) != len(parsed):
+                raise ValueError("Invalid memory extraction items")
+            return items
         # Model may return a bare list or {"items": [...]}.
         text = result.text.strip()
         if text.startswith("{"):
@@ -218,6 +231,8 @@ def extract_memories(
                 pass
         return _parse_items(text)
     except Exception:
+        if strict:
+            raise
         return []
 
 

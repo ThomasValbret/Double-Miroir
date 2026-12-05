@@ -39,9 +39,10 @@ def build_read_tool_stack(
     *, allow_sensitive: bool = False, evidence: EvidenceRegister | None = None,
     workers: DurableWorkerStore | None = None,
     ledger: ReceiptLedger | None = None,
+    allow_search_fixtures: bool = False,
 ) -> ReadToolStack:
     evidence = evidence if evidence is not None else EvidenceRegister()
-    search = CitedSearchTool(evidence)
+    search = CitedSearchTool(evidence, allow_fixtures=allow_search_fixtures)
     files = FileReadTool(evidence)
     artifacts = ArtifactManager()
     workers = workers if workers is not None else DurableWorkerStore()
@@ -54,18 +55,19 @@ def build_read_tool_stack(
             version="0.5.0",
             description=(
                 "Cited search via limited public web (DuckDuckGo/Wikipedia), "
-                "corpus fallback when the engine is down. Hits are consulted only; "
+                "or explicitly selected personal corpus. No fixture fallback. Hits are consulted only; "
                 "affirmations require evidence.cite."
             ),
             input_schema={
                 "type": "object",
                 "required": ["query"],
                 "properties": {
-                    "query": {"type": "string"},
-                    "limit": {"type": "integer", "minimum": 1},
+                    "query": {"type": "string", "minLength": 1, "maxLength": 4000},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 8},
                     "source": {
                         "type": "string",
-                        "description": "web_public | corpus (optional force)",
+                        "enum": ["web", "web_public", "corpus"] + (["fixture"] if allow_search_fixtures else []),
+                        "description": "Public web or explicitly admitted personal corpus; never automatic fallback",
                     },
                     "run_id": {"type": "string"},
                     "profile_id": {"type": "string"},
@@ -153,9 +155,17 @@ def build_read_tool_stack(
             max_no_progress_steps=max(1, min(defaults.max_no_progress_steps, int(budget_raw.get("max_no_progress_steps", 3)))),
         )
         families = payload.get("families")
+        if not allow_search_fixtures and families and set(families) - {"web_public", "web_crawl"}:
+            return {"ok": False, "untrusted": True, "refused": True,
+                    "reason": "public_research_only; use documentary analysis for personal sources"}
         job_id = _uuid(payload.get("job_id"))
         if job_id is not None and not _job_allowed(job_id, payload):
             return _scope_denied()
+        if not allow_search_fixtures and job_id is not None:
+            plan = research.workers.get(job_id).working_memory.get("plan") or []
+            if any(step.get("family") not in {"web_public", "web_crawl"} for step in plan):
+                return {"ok": False, "untrusted": True, "refused": True,
+                        "reason": "legacy_fixture_plan_not_admitted"}
         result = research.run(
             question,
             run_id=_uuid(payload.get("run_id")),
@@ -188,8 +198,15 @@ def build_read_tool_stack(
             if sid is None:
                 return _scope_denied()
             source = research.evidence.get_source(sid)
+            if ((source.metadata or {}).get("family") in {"corpus", "fixture_corpus", "fixture"}
+                    or (source.metadata or {}).get("stub") or source.uri.startswith("corpus://architecture/")
+                    or source.uri.startswith("corpus://security/")):
+                return _scope_denied()
             if not _scope_matches(source, payload):
                 return _scope_denied()
+            if (source.metadata or {}).get("family") == "personal_corpus":
+                if search.personal_authority is None or not search.personal_authority(source, payload):
+                    return _scope_denied()
             # This route serves research results, not attachment bytes or
             # revoked project documents. Those have their own ACL-aware reader.
             if (source.metadata or {}).get("attachment_id") or not any(
@@ -234,10 +251,15 @@ def build_read_tool_stack(
             span = evidence.get_span(span_id)
             source = evidence.get_source(span.source_id)
             if (not _scope_matches(source,payload) or (source.metadata or {}).get("stub")
+                    or (source.metadata or {}).get("family") in {"corpus", "fixture_corpus", "fixture"}
+                    or source.uri.startswith(("corpus://architecture/", "corpus://security/"))
                     or not any(e.span_id==span_id and e.tool_name=="research.evidence"
                                for e in evidence.list_entries(run_id=run_id))
                     or quote not in span.text):
                 return _scope_denied()
+            if (source.metadata or {}).get("family") == "personal_corpus":
+                if search.personal_authority is None or not search.personal_authority(source, payload):
+                    return _scope_denied()
             # Preserve the exact supporting quotation as an immutable span.
             offset = span.text.index(quote)
             proof = SourceSpan(source_id=source.id, start=span.start+offset,
@@ -287,8 +309,15 @@ def build_read_tool_stack(
                 "properties": {
                     "question": {"type": "string"},
                     "query": {"type": "string"},
-                    "budget": {"type": "object"},
-                    "families": {"type": "array", "items": {"type": "string"}},
+                    "budget": {"type": "object", "properties": {
+                        "max_queries": {"type": "integer", "minimum": 0},
+                        "max_steps": {"type": "integer", "minimum": 0},
+                        "max_cost_usd": {"type": "number", "minimum": 0},
+                        "min_coverage": {"type": "number", "minimum": 0, "maximum": 1},
+                        "max_no_progress_steps": {"type": "integer", "minimum": 1},
+                    }, "additionalProperties": False},
+                    "families": {"type": "array", "minItems": 1, "maxItems": 5, "uniqueItems": True,
+                                 "items": {"enum": ["web_public", "web_crawl"] + (["corpus", "web", "connector"] if allow_search_fixtures else [])}},
                     "job_id": {"type": "string"},
                     "run_id": {"type": "string"},
                     "profile_id": {"type": "string"},

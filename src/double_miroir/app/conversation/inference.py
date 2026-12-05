@@ -51,6 +51,7 @@ class ChatInferenceConfig:
     )
 
     max_tool_iterations: int = 8
+    max_aux_calls: int = 16
     recent_turns_keep: int = 6
     compaction_trigger_turns: int = 12
     # Minimum uncovered suffix size before a delta compaction aux is worth it.
@@ -123,6 +124,7 @@ def config_from_env() -> ChatInferenceConfig:
         memory_update=base.memory_update,
         title_suggestions=base.title_suggestions,
         max_tool_iterations=max_iter,
+        max_aux_calls=max(0, min(128, int(os.environ.get("DM_MAX_AUX_CALLS") or base.max_aux_calls))),
         recent_turns_keep=base.recent_turns_keep,
         compaction_trigger_turns=base.compaction_trigger_turns,
         compaction_min_delta=int(

@@ -177,7 +177,10 @@ def handle(service, payload):
         actual = usage.get("cost_usd")
         # Incomplete metering cannot free the reserved allowance. Charge the
         # conservative estimate, explicitly recorded as estimated, if larger.
-        if usage.get("quality") != "measured" and (actual or 0)<estimate:
+        if record.reservation_id:
+            attempt["budget_charge_usd"] = record.budget_charge_usd
+            attempt["usage_quality"] = usage.get("quality")
+        elif usage.get("quality") != "measured" and (actual or 0)<estimate:
             fresh = service.orchestrator.get(run_id)
             service.orchestrator.update_run(fresh.model_copy(update={"budget":fresh.budget.model_copy(
                 update={"cost_usd_used":fresh.budget.cost_usd_used+estimate-(actual or 0)})}))

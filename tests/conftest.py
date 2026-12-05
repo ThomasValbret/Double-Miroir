@@ -24,3 +24,6 @@ if "NO_PROXY" not in os.environ and "no_proxy" not in os.environ:
 # Keep ASR/TTS deterministic in the suite — live samples opt in via monkeypatch/env.
 os.environ.setdefault("DM_ASR_MODE", "preview")
 os.environ.setdefault("DM_TTS_MODE", "preview")
+
+# No unsolicited live search during unit tests. Explicit injected transports still work.
+os.environ.setdefault("DM_RESEARCH_OFFLINE", "1")
