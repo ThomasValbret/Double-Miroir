@@ -168,6 +168,7 @@ class ConversationService:
         from double_miroir.app.conversation.lifecycle import WorkspaceLifecycle
         self.lifecycle = WorkspaceLifecycle(self)
         self.call_port.record_sink = self._persist_call_record
+        self.call_port.before_aux = self._reserve_aux_call
         self.compiler = compiler or PromptCompiler()
         if connections is None:
             from double_miroir.app.connections import ConnectionService
@@ -1684,6 +1685,8 @@ class ConversationService:
         if worker_mode:
             working["transcript_snapshot"]["rights"]["memory_policy"] = mem_policy.as_dict()
         working["locked_inference"] = {
+            "max_aux_calls": self.inference.max_aux_calls,
+            "postprocess_version": 1,
             "enable_rewrite": self.inference.enable_rewrite,
             "enable_intake_aux": self.inference.enable_intake_aux,
             "enable_cognitive_aux": self.inference.enable_cognitive_aux,
@@ -1780,7 +1783,9 @@ class ConversationService:
 
             def _worker() -> None:
                 try:
-                    for _ in self.stream_run(run_id, resume_postprocess=resume_postprocess):
+                    iterator = (self.stream_run(run_id, resume_postprocess=True)
+                                if resume_postprocess else self.stream_run(run_id))
+                    for _ in iterator:
                         pass
                 finally:
                     with self._executor_lock:
@@ -2234,6 +2239,11 @@ class ConversationService:
         if terminal_override is RunState.COMPLETE:
             terminal_override = None
 
+        if (self.orchestrator.get(run_id).state is RunState.COMMIT_MEMORY
+                and (working.get("locked_inference") or {}).get("postprocess_version") == 1
+                and not working.get("postprocess_plan") and terminal_override is None
+                and not working.get("multi_turn") and not mode_from_route(str(working.get("command_route") or ""))):
+            yield self._queue_local_title(run_id)
         for target in _POST_STREAM:
             run = self.orchestrator.get(run_id)
             if run.state in TERMINAL_STATES:
@@ -2251,7 +2261,7 @@ class ConversationService:
             yield self._latest_transition_event(run_id, step)
             if target is RunState.COMMIT_MEMORY and working.get("multi_turn") and terminal_override is None:
                 self.multi_memory.extract(self.orchestrator.get(run_id),working)
-            if target is RunState.COMMIT_MEMORY and not working.get("multi_turn") and not mode_from_route(str(working.get("command_route") or "")):
+            if target is RunState.COMMIT_MEMORY and terminal_override is None and not working.get("multi_turn") and not mode_from_route(str(working.get("command_route") or "")):
                 # Local title immediately; heavy aux after finalize (Lot 3).
                 yield self._queue_local_title(run_id)
 
@@ -4569,12 +4579,15 @@ class ConversationService:
                 payload={"error": type(exc).__name__})
 
     def _run_end_of_turn_aux(self, run_id: UUID) -> None:
-        from double_miroir.app.conversation.postprocess_state import PHASES, run_phase
+        from double_miroir.app.conversation.postprocess_state import PHASES, TERMINALS, run_phase
 
         run = self.orchestrator.get(run_id)
         working = self.orchestrator.working_memory(run_id)
         plan = working.get("postprocess_plan")
         if run.state is not RunState.COMPLETE or not run.assistant_message_id or not plan:
+            return
+        if (all(row.get("status") in TERMINALS for row in plan["phases"].values())
+                and any(e.event_type == "run.aux_complete" for e in self.orchestrator.journal.list_events(run_id))):
             return
         locked = working.get("locked_inference") or {}
         result = dict(working.get("postprocess") or {})
@@ -4720,6 +4733,54 @@ class ConversationService:
             "phases": plan["phases"], "call_port": working["call_port_summary"],
         })
 
+    def _reserve_aux_call(self, provider, messages, max_tokens, phase, run_id, rate):
+        """One shared admission gate for every metered auxiliary on a chat run."""
+        from math import isfinite
+        from double_miroir.domain.errors import BudgetExceededError
+        self._execution_guard(run_id)
+        run = self.orchestrator.get(run_id)
+        working = self.orchestrator.working_memory(run_id)
+        locked = working.get("locked_inference") or {}
+        events = self.orchestrator.journal.list_events(run_id)
+        reservations = [e.payload for e in events if e.event_type == "run.aux_reserved"]
+        cap = min(self.inference.max_aux_calls, int(locked.get("max_aux_calls", self.inference.max_aux_calls)))
+        elapsed = (datetime.now(timezone.utc) - run.budget.started_at).total_seconds() if run.budget.started_at else 0
+        def deny(reason):
+            self.orchestrator.journal.append(run_id, "run.aux_denied", payload={"phase": phase, "reason": reason})
+            raise BudgetExceededError(reason)
+        if run.cancel_requested or elapsed >= run.budget.max_duration_seconds:
+            deny("cancelled_or_deadline")
+        if len(reservations) >= cap or run.budget.steps_used >= run.budget.max_steps:
+            deny("auxiliary_call_or_step_limit")
+        pack = provider.pack
+        if not isfinite(rate) or rate < 0 or (rate == 0 and not pack.provider.startswith("mock-") and pack.provider != "ollama"):
+            deny("unknown_auxiliary_tariff")
+        if not isinstance(max_tokens, int) or max_tokens <= 0:
+            deny("unbounded_auxiliary_output")
+        prepared = prepare_request_body(dialect=pack.tool_dialect, provider=pack.provider, model=pack.model,
+            messages=messages, tools=None, max_tokens=max_tokens, temperature=0.0, options={}, stream=False)
+        if prepared.tokens_est + max_tokens > pack.capabilities.context_tokens:
+            deny("auxiliary_context_limit")
+        estimate = (prepared.tokens_est + max_tokens) * rate / 1000
+        # A durable reservation floor survives interruption between journal and budget update.
+        floor = max([float(r.get("budget_floor", 0)) for r in reservations] + [run.budget.cost_usd_used])
+        main_reserve = 0.0
+        if run.state not in TERMINAL_STATES and not any(e.event_type == "run.call_record" and str(e.payload.get("phase", "")).startswith("main") for e in events):
+            main_pack = self._provider_for_run(run_id).pack
+            main_rate = float(getattr(main_pack, "cost_per_1k_tokens_usd", 0) or 0)
+            if isfinite(main_rate) and main_rate > 0:
+                main_reserve = (int(locked.get("main_max_tokens") or self.inference.main.max_tokens)
+                                + int(working.get("provider_body_tokens_est") or 0)) * main_rate / 1000
+        if floor + estimate + main_reserve > run.budget.max_cost_usd:
+            deny("auxiliary_cost_limit")
+        reservation = {"reservation_id": str(uuid4()), "reserved_cost_usd": estimate}
+        floor += estimate
+        self.orchestrator.journal.append(run_id, "run.aux_reserved", payload={
+            **reservation, "phase": phase, "budget_floor": floor, "provider": pack.provider, "model": pack.model})
+        self.orchestrator.update_run(run.model_copy(update={"budget": run.budget.model_copy(
+            update={"cost_usd_used": floor})}))
+        return reservation
+
     def _persist_call_record(self, record):
         if not record.run_id:
             return
@@ -4727,15 +4788,21 @@ class ConversationService:
             rid = UUID(record.run_id)
         except (ValueError,TypeError):
             return
+        if record.reservation_id:
+            run = self.orchestrator.get(rid)
+            reserved = float(record.reserved_cost_usd or 0)
+            charge = max(reserved, float(record.cost_usd or 0))
+            record.budget_charge_usd = charge
+            if charge > reserved:
+                self.orchestrator.update_run(run.model_copy(update={"budget": run.budget.model_copy(
+                    update={"cost_usd_used": run.budget.cost_usd_used + charge - reserved})}))
         # Only metadata, not request text, tool outputs, endpoint or errors.
         payload = {k:v for k,v in record.to_dict().items() if k in {
             "phase","provider","model","kind","attempt","ok","interrupted","input_tokens",
             "output_tokens","reflection_tokens","cache_read_tokens","cache_write_tokens",
-            "quality","cost_usd","latency_ms","ttft_ms"}}
+            "quality","cost_usd","latency_ms","ttft_ms","reservation_id","reserved_cost_usd","budget_charge_usd","embedding_dims"}}
         if record.kind == "embedding":
             payload["input_tokens"] = None  # CallPort embedding records may contain vector dimensions
-        if payload.get("cost_usd") == 0 and not record.provider.startswith("mock-"):
-            payload["cost_usd"] = None  # absence of a known tariff is not free usage
         self.orchestrator.journal.append(rid,"run.call_record",payload=payload)
         if record.ok and record.phase.startswith("main"):
             self.multi_chat.record_participation(rid,record.provider)
@@ -4769,11 +4836,14 @@ class ConversationService:
             latency_ms=latency_ms,
             ttft_ms=ttft_ms,
         )
-        # Mocks often only report output_tokens — treat measured cost 0 as valid.
-        if usage.cost_usd is None and usage.output_tokens is not None:
-            usage.cost_usd = 0.0
-            usage.quality = usage.quality if usage.quality != "unknown" else "measured"
-        run = run.model_copy(update={"budget": apply_usage_to_budget(run.budget, usage)})
+        # Auxiliary calls have already been charged at the common port boundary.
+        from dataclasses import replace
+        prior = next((r for r in reversed(self.call_port.records()) if r.run_id == str(run_id) and r.phase == kind), None)
+        charged = prior is not None and bool(prior.reservation_id)
+        if charged:
+            usage.cost_usd = prior.cost_usd
+            usage.provider, usage.model, usage.quality = prior.provider, prior.model, prior.quality
+        run = run.model_copy(update={"budget": apply_usage_to_budget(run.budget, replace(usage, cost_usd=0.0) if charged else usage)})
         self.orchestrator.update_run(run)
         entry = usage.to_dict()
         entry["connection_id"] = working.get("connection_id")
