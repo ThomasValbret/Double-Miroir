@@ -88,11 +88,9 @@ class AuthService:
         profile = Profile(account_id=account.id, display_name=display_name.strip() or email_n)
         encoded = self.hasher.hash(plain)
         if self.chat_store is not None:
-            account = self.chat_store.upsert_account(
-                account, password_hash=encoded, is_admin=is_admin
+            account, profile = self.chat_store.create_auth_identity(
+                account, profile, password_hash=encoded, is_admin=is_admin
             )
-            profile = profile.model_copy(update={"account_id": account.id})
-            profile = self.chat_store.upsert_profile(profile)
         self._accounts[account.id] = account
         self._by_email[email_n] = account.id
         self._password_hashes[account.id] = encoded
@@ -212,36 +210,25 @@ class AuthService:
         self,
         *,
         email: str = "admin@localhost",
-        password: str = "change-me-now",
+        password: str | None = None,
         display_name: str = "Admin",
     ) -> tuple[Account, Profile]:
-        """Bootstrap admin — uses plaintext only via DM_ALLOW_PLAIN_PASSWORD.
-
-        On email conflict, returns the identity already present in the shared
-        store (PostgreSQL when configured) and refreshes the password hash.
-        """
-        os.environ["DM_ALLOW_PLAIN_PASSWORD"] = "1"
+        """Idempotent bootstrap; never reset an existing password or elevate a user."""
         email_n = email.strip().lower()
-        encoded = self.hasher.hash(password)
         existing = self._load_email(email_n)
         if existing is not None:
-            account, _hash, _admin = existing
-            if self.chat_store is not None:
-                account = self.chat_store.upsert_account(
-                    account, password_hash=encoded, is_admin=True
-                )
-            self._password_hashes[account.id] = encoded
-            self._admins.add(account.id)
-            profile = self._profile_for_account(account.id)
-            if profile.display_name != display_name and self.chat_store is not None:
-                profile = profile.model_copy(update={"display_name": display_name})
-                profile = self.chat_store.upsert_profile(profile)
-                self._profiles[profile.id] = profile
-            return account, profile
+            account, _hash, is_admin = existing
+            if not is_admin:
+                raise DomainError("existing account is not an administrator")
+            return account, self._profile_for_account(account.id)
+        if not password:
+            raise DomainError("initial administrator password required")
+        # Use the same registration policy without enabling plaintext HTTP
+        # passwords through a process-wide environment mutation.
         account, profile, _ = self.register(
             email=email,
             display_name=display_name,
-            password=password,
+            password_cipher=ChannelCrypto.encrypt_with_pem(self.public_key_pem(), password),
             is_admin=True,
         )
         return account, profile
