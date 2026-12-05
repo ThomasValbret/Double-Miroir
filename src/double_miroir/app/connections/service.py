@@ -41,8 +41,8 @@ def _fernet() -> Fernet:
 class SecretBox:
     """Symmetric wrap for API keys — never log plaintext."""
 
-    def __init__(self) -> None:
-        self._f = _fernet()
+    def __init__(self, *, key: bytes | None = None) -> None:
+        self._f = Fernet(key) if key is not None else _fernet()
 
     def seal(self, plaintext: str) -> str:
         if not plaintext:
@@ -244,10 +244,7 @@ class ConnectionService:
     def _reload_from_store(self) -> None:
         if self._store is None:
             return
-        try:
-            rows = self._store.list_all()
-        except Exception:
-            return
+        rows = self._store.list_all()
         self._items = {c.id: c for c in rows}
 
     def bootstrap_from_env(self) -> list[ProviderConnection]:
