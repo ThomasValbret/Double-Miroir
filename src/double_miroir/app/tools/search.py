@@ -1,4 +1,4 @@
-"""Cited search — limited public web first, local corpus fallback.
+"""Cited search — public web, authorized personal corpus, explicit fixtures.
 
 Hits are *consulted* receipts only. Affirmations require ``evidence.cite``.
 """
@@ -19,19 +19,12 @@ from double_miroir.domain.permissions import assert_untrusted_payload
 
 
 def _should_attempt_web(backend: Any, *, force: str) -> bool:
-    """Live web is the product default; unit tests stay corpus unless mocked."""
-    if force in {"web", "web_public"}:
-        return True
+    # An injected transport is explicit test/deployment configuration.
     if getattr(backend, "_fetch_fn", None) is not None:
         return True
-    if not getattr(backend, "allow_network", False):
-        return False
-    if os.environ.get("DM_RESEARCH_OFFLINE", "0") == "1":
-        return False
-    # Pytest without an injected fetch stays offline-deterministic.
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        return os.environ.get("DM_CITED_SEARCH_LIVE", "0") == "1"
-    return os.environ.get("DM_CITED_SEARCH_LIVE", "1") != "0"
+    return (getattr(backend, "allow_network", False)
+            and os.environ.get("DM_RESEARCH_OFFLINE", "0") != "1"
+            and os.environ.get("DM_CITED_SEARCH_LIVE", "1") != "0")
 
 
 # Tiny in-process corpus for demos / offline fallback (not a live web search).
@@ -90,9 +83,12 @@ class CitedSearchTool:
         corpus: list[dict[str, str]] | None = None,
         prefer_web: bool = True,
         web_limit: int = 5,
+        allow_fixtures: bool = False,
     ) -> None:
         self.evidence = evidence
         self.corpus = corpus if corpus is not None else list(DEFAULT_CORPUS)
+        self.allow_fixtures = allow_fixtures or corpus is not None
+        self.personal_search = None
         self.prefer_web = prefer_web
         self.web_limit = max(1, min(int(web_limit), 8))
 
@@ -110,56 +106,43 @@ class CitedSearchTool:
         limit = max(1, min(int(limit), 8))
         force = (source or "").strip().lower()
 
-        if force == "corpus":
+        if force not in {"", "web", "web_public", "corpus", "fixture"}:
+            return {"ok": False, "untrusted": True, "reason": "unknown_search_source"}
+        if force == "fixture":
+            if not self.allow_fixtures:
+                return {"ok": False, "untrusted": True, "reason": "fixture_search_disabled"}
             return self._from_corpus(
-                query,
-                run_id=run_id,
-                profile_id=profile_id,
-                project_id=project_id,
-                limit=limit,
-                engine_down=False,
-                attempted_web=False,
-            )
+                query, run_id=run_id, profile_id=profile_id, project_id=project_id,
+                limit=limit, engine_down=False, attempted_web=False)
+        if force == "corpus" or (not force and not self.prefer_web):
+            return self._from_personal(query, run_id=run_id, profile_id=profile_id,
+                                       project_id=project_id, limit=limit)
+        from double_miroir.app.research.web_public import get_public_backend
+        backend = get_public_backend()
+        if _should_attempt_web(backend, force=force):
+            return self._from_web(query, run_id=run_id, profile_id=profile_id,
+                                  project_id=project_id, limit=limit, backend=backend)
+        return self._pack(query=query, hits=[], backend="web_public",
+                          engine_down=True, detail="engine_disabled", project_id=project_id)
 
-        if force in {"web", "web_public"} or (self.prefer_web and force != "corpus"):
-            from double_miroir.app.research.web_public import get_public_backend
-
-            backend = get_public_backend()
-            if _should_attempt_web(backend, force=force):
-                web = self._from_web(
-                    query,
-                    run_id=run_id,
-                    profile_id=profile_id,
-                    project_id=project_id,
-                    limit=limit,
-                    backend=backend,
-                )
-                if web.get("hit_count", 0) > 0:
-                    return web
-                if web.get("detail") == "engine_down" and force not in {
-                    "web",
-                    "web_public",
-                }:
-                    return self._from_corpus(
-                        query,
-                        run_id=run_id,
-                        profile_id=profile_id,
-                        project_id=project_id,
-                        limit=limit,
-                        engine_down=True,
-                        attempted_web=True,
-                    )
-                return web
-
-        return self._from_corpus(
-            query,
-            run_id=run_id,
-            profile_id=profile_id,
-            project_id=project_id,
-            limit=limit,
-            engine_down=False,
-            attempted_web=False,
-        )
+    def _from_personal(self, query, *, run_id, profile_id, project_id, limit):
+        if self.personal_search is None or profile_id is None:
+            return self._pack(query=query, hits=[], backend="personal_corpus",
+                              engine_down=True, detail="corpus_unavailable", project_id=project_id)
+        rows = self.personal_search(query, run_id=run_id, profile_id=profile_id,
+                                    project_id=project_id, limit=limit)
+        hits = []
+        for source, span in rows:
+            entry = self.evidence.record(source=source, span=span, run_id=run_id,
+                                         tool_name="search.cited", claim="")
+            hits.append({"source_id": str(source.id), "span_id": str(span.id),
+                         "evidence_id": str(entry.id), "citation_id": None,
+                         "uri": source.uri, "title": source.title, "excerpt": span.text[:500],
+                         "untrusted": True, "role": "consulted", "provider": "personal_corpus",
+                         "stub": False})
+        return self._pack(query=query, hits=hits, backend="personal_corpus",
+                          engine_down=False, detail="ok" if hits else "zero_results",
+                          project_id=project_id)
 
     def _from_web(
         self,
@@ -171,33 +154,24 @@ class CitedSearchTool:
         limit: int,
         backend: Any,
     ) -> dict[str, Any]:
+        from double_miroir.app.research.investigation import ENGINE_TRACE
+
+        trace = []
+        token = ENGINE_TRACE.set(trace)
         engine_down = False
-        public_hits: list[Any] = []
         try:
-            # Simple cited search: discovery only — no bounded crawl.
-            public_hits = backend.search(
-                query,
-                limit=min(limit, self.web_limit),
-                enrich_pages=True,
-                crawl=False,
-            )
+            public_hits = backend.search(query, limit=min(limit, self.web_limit),
+                                         enrich_pages=True, crawl=False)
         except Exception:
             engine_down = True
             public_hits = []
-
-        # Distinguish engine failure (no usable response) from an empty SERP.
-        if not public_hits and not engine_down:
-            if not backend.allow_network and backend._fetch_fn is None:  # noqa: SLF001
-                engine_down = True
-            else:
-                try:
-                    status, _ctype, body = backend._get(  # noqa: SLF001
-                        "https://html.duckduckgo.com/html/?q=probe"
-                    )
-                    if status in {0, None} or not body:
-                        engine_down = True
-                except Exception:
-                    engine_down = True
+        finally:
+            ENGINE_TRACE.reset(token)
+        # A discovery fixture is never a successful public search receipt.
+        public_hits = [hit for hit in public_hits if not hit.stub]
+        if not public_hits:
+            engine_down = engine_down or not any(
+                event.get("status") in {"ok", "empty"} for event in trace)
 
         hits: list[dict[str, Any]] = []
         for hit in public_hits:
@@ -293,9 +267,9 @@ class CitedSearchTool:
                 untrusted=True,
                 metadata={
                     "query": query,
-                    "family": "corpus",
-                    "provider": "local_corpus",
-                    "stub": False,
+                    "family": "fixture_corpus",
+                    "provider": "fixture_corpus",
+                    "stub": True,
                     "web_attempted": attempted_web,
                     "engine_down": engine_down,
                 },
@@ -325,8 +299,8 @@ class CitedSearchTool:
                     "excerpt": excerpt,
                     "untrusted": True,
                     "role": "consulted",
-                    "provider": "local_corpus",
-                    "stub": False,
+                    "provider": "fixture_corpus",
+                    "stub": True,
                 }
             )
             if len(hits) >= limit:
@@ -341,9 +315,9 @@ class CitedSearchTool:
         return self._pack(
             query=query,
             hits=hits,
-            backend="corpus",
+            backend="fixture_corpus",
             engine_down=engine_down and not hits,
-            detail=detail,
+            detail="demo_only" if hits else detail,
             project_id=project_id,
         )
 
@@ -368,11 +342,11 @@ class CitedSearchTool:
             for h in hits
         ]
         outcome = classify_cited_search_outcome(
-            hit_count=len(hits),
+            hit_count=sum(1 for h in hits if not h.get("stub")),
             engine_down=engine_down,
         )
         return {
-            "ok": True,
+            "ok": not engine_down,
             "untrusted": True,
             "tool": "search.cited",
             "query": query,
