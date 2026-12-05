@@ -10,10 +10,8 @@ import shutil
 import sys
 import tempfile
 import threading
-import tkinter as tk
 import webbrowser
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
 
 from manager_core import Manager, InstallError, WINDOWS, address, browser_url, default_root
 
@@ -208,7 +206,8 @@ class Window:
         self.append("\n"+label)
         def worker():
             try:
-                result=fn(m)
+                with m.operation(label):
+                    result=fn(m)
                 self.events.put(("done",result))
             except Exception as exc:
                 # The core sanitizes command diagnostics; never render an
@@ -409,6 +408,7 @@ class Window:
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--root",type=Path,default=default_root())
+    parser.add_argument("--no-gui",action="store_true",help="Interactive console installation and management")
     parser.add_argument("--smoke-gui",action="store_true",help=argparse.SUPPRESS)
     parser.add_argument("--verify-bundle",type=Path,help=argparse.SUPPRESS)
     args=parser.parse_args()
@@ -426,6 +426,12 @@ def main():
         args.verify_bundle.write_text(json.dumps({"archive_sha256":file_hash(bundle),"uv":result,"pixi":postgres}),encoding="utf-8")
         return
     try:
+        if args.no_gui:
+            from console_manager import menu
+            return menu(Manager(args.root,bundle=bundle,uv=uv,pixi=pixi,log=print))
+        global tk, filedialog, messagebox, ttk
+        import tkinter as tk
+        from tkinter import filedialog, messagebox, ttk
         root=tk.Tk()
         Window(root,bundle,uv,pixi,args.root)
         if args.smoke_gui:
@@ -437,4 +443,4 @@ def main():
 
 
 if __name__=="__main__":
-    main()
+    raise SystemExit(main())

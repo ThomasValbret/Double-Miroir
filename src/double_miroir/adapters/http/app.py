@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -96,6 +96,38 @@ def _journal_event_stream(svc: ConversationService, run_id: UUID, cursor: int):
         if idle_rounds > 6000:  # bounded idle disconnect, not completion
             return
         time.sleep(0.05)
+
+
+class RequestCorrelation:
+    """Correlation and safe failure envelope without buffering the SSE stream."""
+    def __init__(self,app):
+        self.app=app
+
+    async def __call__(self,scope,receive,send):
+        if scope["type"]!="http":
+            await self.app(scope,receive,send)
+            return
+        request_id=uuid4().hex
+        started=False
+        async def correlated(message):
+            nonlocal started
+            if message["type"]=="http.response.start":
+                started=True
+                message={**message,"headers":list(message.get("headers",[]))+
+                         [(b"x-request-id",request_id.encode("ascii"))]}
+            await send(message)
+        try:
+            await self.app(scope,receive,correlated)
+        except Exception as exc:
+            import logging
+            logging.getLogger("double_miroir.http").error(
+                "request=%s method=%s error_type=%s response_started=%s",
+                request_id,scope.get("method"),type(exc).__name__,started)
+            if started:
+                raise
+            response=JSONResponse({"type":type(exc).__name__,"error":"Internal request failure",
+                                   "request_id":request_id},status_code=500)
+            await response(scope,receive,correlated)
 
 
 def create_app(service: ConversationService | None = None) -> Starlette:
@@ -1006,7 +1038,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         try:
             sess = _require_session(request, svc)
             rid = UUID(request.path_params["run_id"])
-            run = svc.get_run(rid)
+            run = svc.assert_run_access(rid,actor=sess.profile_id)
             if run.profile_id != sess.profile_id:
                 raise IsolationError("Run inspection is owner-only")
             events = svc.events_since(rid)
@@ -1036,11 +1068,19 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     "kind","purpose","provider","model","input_tokens","output_tokens",
                     "reflection_tokens","cache_read_tokens","cache_write_tokens",
                     "cost_usd","quality","latency_ms","ttft_ms"}})
-            elif kind in {"agent.route","agent.delegated","agent.result","tool.observation",
+            elif kind in {"run.transition","run.executor_error","run.provider_error","run.context_authority_denied","run.failed","run.refused","run.output_limited","run.budget_exceeded","agent.route","agent.delegated","agent.result","tool.observation",
                           "cognition.selected","cognition.pass_finished","run.completion_outcome"}:
-                trace.append({"seq":event.seq,"type":kind, **{
-                    k:v for k,v in data.items() if k in {"strategy","method","phase",
-                        "status","role","tool","ok","refused","outcome","finish_reason","count"}}})
+                row={"seq":event.seq,"type":kind,"state":event.state.value if event.state else None,
+                    **{k:v for k,v in data.items() if k in {"strategy","method","phase",
+                        "status","role","tool","ok","refused","outcome","finish_reason","count","from","to"}}}
+                # Error details may contain credentials, prompts or remote URLs.
+                # Only expose bounded structured reason/type, not arbitrary detail.
+                import re
+                for key in ("reason","error_type","error"):
+                    value=data.get(key)
+                    if isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}",value):
+                        row[key]=value
+                trace.append(row)
         return JSONResponse({"run_id":str(rid),"state":run.state.value,
             "provider":run.provider,"model":run.model,
             "budget":run.budget.model_dump(mode="json"),
@@ -1068,7 +1108,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
 
         # Multi-chat progression belongs exclusively to its durable cycle driver.
         # Viewing/reconnecting a speaker stream must never restart an executor.
-        if not svc.multi_runtime.is_multi(svc.get_run(run_id).conversation_id):
+        if request.query_params.get("passive") != "1" and not svc.multi_runtime.is_multi(svc.get_run(run_id).conversation_id):
             svc.ensure_executor(run_id)
 
         return StreamingResponse(
@@ -2267,6 +2307,12 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         from double_miroir.app.artifacts.code_canvas import download_filename
 
         fname = download_filename(art.title, art.language, version=ver.version)
+        if request.query_params.get("download") == "1":
+            return Response(blob,media_type="application/octet-stream",headers={
+                "Content-Disposition":content_disposition_attachment(fname),
+                "X-Content-Hash":ver.content_hash,"X-Byte-Size":str(len(blob)),
+                "X-Artifact-Version":str(ver.version),
+            })
         return JSONResponse(
             {
                 "artifact_id": str(artifact_id),
@@ -2876,6 +2922,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
     ]
 
     middleware = [
+        Middleware(RequestCorrelation),
         Middleware(
             CORSMiddleware,
             allow_origins=["*"],

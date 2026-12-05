@@ -167,6 +167,9 @@ class Manager:
         self.uv = str(uv or shutil.which("uv") or "")
         self.pixi = str(pixi or shutil.which("pixi") or "")
         self.log = log
+        self.operation_id=None
+        self.current_stage="idle"
+        self.interactive_system=False
 
     def path(self, name):
         p = self.root / name
@@ -318,7 +321,72 @@ class Manager:
                 text = text.replace(secret,"[secret]")
         return re.sub(r"(?i)(postgres(?:ql)?://)[^\s]+",r"\1[secret]",text)
 
+    def checkpoint(self,stage,status,**details):
+        """Bounded diagnostic receipts; never raw args, output or secrets."""
+        if status=="begin":
+            self.current_stage=stage
+        if not self.exists:
+            return
+        record={"at":datetime.now(timezone.utc).isoformat(),"operation":self.operation_id,
+                "stage":stage,"status":status,**details}
+        logs=self.path("logs");logs.mkdir(mode=0o700,exist_ok=True)
+        path=logs/"diagnostics.jsonl"
+        if linked(path):
+            raise InstallError("Journal diagnostic lié : refus.")
+        if path.exists() and path.stat().st_size>2*1024*1024:
+            old=logs/"diagnostics.previous.jsonl"
+            if linked(old):
+                raise InstallError("Journal diagnostic précédent lié.")
+            os.replace(path,old)
+        with os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600),"a",encoding="utf-8") as out:
+            out.write(json.dumps(record,ensure_ascii=False)+"\n")
+            out.flush();os.fsync(out.fileno())
+
+    @contextmanager
+    def operation(self,name):
+        previous=self.operation_id
+        self.operation_id=uuid4().hex
+        self.checkpoint(name,"begin")
+        try:
+            yield
+        except BaseException as exc:
+            self.checkpoint(self.current_stage,"failed",error_type=type(exc).__name__)
+            self.checkpoint(name,"failed",error_type=type(exc).__name__)
+            raise
+        else:
+            self.checkpoint(name,"ok")
+        finally:
+            self.operation_id=previous
+
+    @contextmanager
+    def stage(self,name):
+        self.checkpoint(name,"begin")
+        self.log("["+name+"]")
+        try:
+            yield
+        except BaseException as exc:
+            self.checkpoint(name,"failed",error_type=type(exc).__name__)
+            raise
+        else:
+            self.checkpoint(name,"ok")
+
+    def diagnostic_tail(self):
+        path=self.path("logs")/"diagnostics.jsonl"
+        if not path.is_file() or linked(path):
+            return []
+        rows=[]
+        with path.open("rb") as f:
+            f.seek(max(0,path.stat().st_size-131072))
+            data=f.read().decode("utf-8",errors="replace")
+        for line in data.splitlines():
+            try:rows.append(json.loads(line))
+            except ValueError:continue
+        return rows[-60:]
+
     def command(self, args, *, env=None, cwd=None, timeout=120, stdin=None, sensitive=False):
+        executable=Path(str(args[0])).name
+        started=time.monotonic()
+        self.checkpoint(self.current_stage,"command_begin",executable=executable,timeout_seconds=timeout)
         try:
             with external_dlls():
                 r = subprocess.run([str(x) for x in args], cwd=cwd or self.root,
@@ -327,10 +395,28 @@ class Manager:
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
                     creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
         except (OSError, subprocess.SubprocessError) as exc:
-            raise InstallError(f"Commande indisponible ou délai dépassé ({Path(str(args[0])).name}).") from exc
+            self.checkpoint(self.current_stage,"command_failed",executable=executable,
+                error_type=type(exc).__name__,errno=getattr(exc,"errno",None),
+                elapsed_ms=round((time.monotonic()-started)*1000))
+            raise InstallError(f"{self.current_stage} / {executable} : {type(exc).__name__} (errno={getattr(exc,'errno',None)}, délai={timeout}s).") from exc
+        details={"executable":executable,"returncode":r.returncode,
+                 "elapsed_ms":round((time.monotonic()-started)*1000)}
         if r.returncode:
-            detail = "" if sensitive else self.redact((r.stderr or r.stdout)[-1400:])
-            raise InstallError(f"{Path(str(args[0])).name} : échec ({r.returncode}). {detail}")
+            typed=None
+            if sensitive:
+                for line in reversed(r.stderr.splitlines()):
+                    if line.startswith("DM_DIAGNOSTIC "):
+                        try:
+                            raw=json.loads(line[len("DM_DIAGNOSTIC "):])
+                            typed={k:str(raw[k])[:80] for k in ("stage","error_type","sqlstate","code") if k in raw
+                                   and re.fullmatch(r"[a-zA-Z0-9_.-]+",str(raw[k]))}
+                        except (ValueError,TypeError):pass
+                        break
+            if typed:details["helper"]=typed
+            self.checkpoint(self.current_stage,"command_failed",**details)
+            detail=json.dumps(typed) if typed else "" if sensitive else self.redact((r.stderr or r.stdout)[-1400:])
+            raise InstallError(f"{self.current_stage} / {executable} : échec ({r.returncode}). {detail}")
+        self.checkpoint(self.current_stage,"command_ok",**details)
         return r.stdout.strip()
 
     def docker(self, *args, env=None, timeout=120, sensitive=False):
@@ -463,11 +549,13 @@ class Manager:
 
     def wait_database(self, dsn):
         deadline=time.monotonic()+120
+        last_error=None
         while time.monotonic()<deadline:
             native=self.state["db_mode"]=="native"
             try:
                 result=self.helper("native-ping" if native else "db-ping",dsn,timeout=10)
-            except InstallError:
+            except InstallError as exc:
+                last_error=str(exc)
                 time.sleep(2)
                 continue
             if native:
@@ -477,7 +565,7 @@ class Manager:
                         result["listen"]!="127.0.0.1"):
                     raise InstallError("La base jointe ne correspond pas au cluster privé.")
             return result
-        raise InstallError("PostgreSQL ne répond pas avec les identifiants configurés.")
+        raise InstallError("PostgreSQL indisponible après 120 s. Dernier diagnostic : "+self.redact(last_error or "aucun reçu"))
 
     def remove_dir(self,name):
         path=self.path(name)
@@ -544,8 +632,10 @@ class Manager:
         """Requires lock and initialized state; repair never resets accounts."""
         if self.process():
             raise InstallError("Arrêter le serveur avant installation/réparation.")
-        self.provision(rebuild=rebuild)
+        with self.stage("runtime.provision"):
+            self.provision(rebuild=rebuild)
         self.path("data").mkdir(mode=0o700,exist_ok=True)
+        self.checkpoint("database.provision","begin")
         if self.state["db_mode"]=="native" and rebuild:
             from native_db import NativeDatabase
             NativeDatabase(self).provision(rebuild=True)
@@ -562,13 +652,17 @@ class Manager:
             self.log("Secours autorisé : PostgreSQL privé, sans Docker.")
             self.select_database("native")
             dsn=self.database(start=True)
-        self.wait_database(dsn)
+        self.checkpoint("database.provision","ok")
+        with self.stage("database.connect"):
+            self.wait_database(dsn)
         # Seal even external DB identity before the first migration attempt.
         s=self.state;s["db_backend_locked"]=True;self.save(s)
         self.log("Application des migrations PostgreSQL.")
-        self.helper("migrate",dsn,timeout=300)
-        report=self.helper("db-check",dsn)
-        self.verify_key(report)
+        with self.stage("database.migrate"):
+            self.helper("migrate",dsn,timeout=300)
+        with self.stage("database.schema_and_key"):
+            report=self.helper("db-check",dsn)
+            self.verify_key(report)
         if report.get("missing") or report.get("unknown"):
             raise InstallError("Schéma incompatible avec ce paquet ; aucun démarrage.")
         if not report.get("admin_count"):
@@ -576,12 +670,15 @@ class Manager:
                 raise InstallError("Premier démarrage : email et mot de passe administrateur de 12 caractères minimum requis.")
             if report.get("account_count"):
                 raise InstallError("Base non vide sans administrateur : intervention explicite requise.")
-            self.helper("seed",dsn,stdin=json.dumps({"email":email.strip(),"password":password}))
+            with self.stage("auth.seed"):
+                self.helper("seed",dsn,stdin=json.dumps({"email":email.strip(),"password":password}))
             self.log("Administrateur initial créé. Mot de passe non enregistré par l'installateur.")
         else:
             self.log("Compte existant conservé, aucun mot de passe réinitialisé.")
-        self.helper("key-init",dsn)
-        self.ensure_certificate()
+        with self.stage("auth.encryption_key"):
+            self.helper("key-init",dsn)
+        with self.stage("tls.certificate"):
+            self.ensure_certificate()
         s=self.state;s["installed"]=True;self.save(s)
         self.log("Installation durable prête.")
 
@@ -722,15 +819,20 @@ class Manager:
         if p:
             self.health()
             return browser_url(s["host"],s["port"])
-        if not self.binding_available():
-            raise InstallError("Adresse/port indisponible. Aucun processus tiers n'a été arrêté.")
-        dsn=self.database(start=True)
-        self.wait_database(dsn)
-        report=self.helper("db-check",dsn)
+        with self.stage("server.bind"):
+            if not self.binding_available():
+                raise InstallError("Adresse/port indisponible. Aucun processus tiers n'a été arrêté.")
+        with self.stage("database.start"):
+            dsn=self.database(start=True)
+        with self.stage("database.connect"):
+            self.wait_database(dsn)
+        with self.stage("database.check"):
+            report=self.helper("db-check",dsn)
         self.verify_key(report)
         if report.get("missing") or report.get("unknown") or not report.get("admin_count"):
             raise InstallError("Schéma ou compte incomplet : lancer Docteur/Réparer.")
         self.ensure_certificate()
+        self.checkpoint("server.spawn","begin")
         token=uuid4().hex
         receipt={"instance":s["id"],"token":token,"pid":None}
         atomic_json(self.path("server.json"),receipt)
@@ -752,17 +854,26 @@ class Manager:
             atomic_json(self.path("server.json"),receipt)
         except psutil.NoSuchProcess as exc:
             raise InstallError("Le serveur s'est arrêté au démarrage. Consulter le journal.") from exc
+        self.checkpoint("server.spawn","ok",pid=proc.pid)
+        self.checkpoint("server.https_health","begin")
         deadline=time.monotonic()+90
+        last_error=None
         while time.monotonic()<deadline:
             if proc.poll() is not None:
-                raise InstallError("Le serveur s'est arrêté au démarrage. Consulter le journal.")
+                self.checkpoint("server.https_health","failed",returncode=proc.returncode)
+                raise InstallError(f"Le serveur s'est arrêté au démarrage (code {proc.returncode}). Consulter logs/server.log et diagnostics.jsonl.")
             try:
                 self.health()
+                self.checkpoint("server.https_health","ok")
                 self.log("Serveur HTTPS prêt : "+browser_url(s["host"],s["port"]))
                 return browser_url(s["host"],s["port"])
-            except (OSError,ValueError,InstallError):
+            except (OSError,ValueError,InstallError) as exc:
+                last_error=type(exc).__name__
+                if isinstance(exc,urllib.error.URLError):
+                    last_error+="."+type(exc.reason).__name__
                 time.sleep(0.5)
-        raise InstallError("Délai de démarrage dépassé. Le processus reste identifiable ; Docteur ou Arrêter/Kill.")
+        self.checkpoint("server.https_health","failed",error_type=last_error,timeout_seconds=90)
+        raise InstallError("Délai de démarrage dépassé ("+str(last_error)+"). Processus identifiable ; Docteur ou Arrêter/Kill.")
 
     def stop(self, *, force=False):
         p=self.process()
@@ -873,6 +984,8 @@ class Manager:
                      "Tesseract détecté" if shutil.which("tesseract") else "Installer Tesseract sur l'OS pour l'OCR local."))
         rows.append(("Git","OK" if shutil.which("git") else "LIMITÉ",
                      "Git détecté" if shutil.which("git") else "Git système absent."))
+        for record in self.diagnostic_tail()[-12:]:
+            rows.append(("Checkpoint",record.get("status",""),json.dumps(record,ensure_ascii=False)))
         return rows
 
     @staticmethod

@@ -61,6 +61,8 @@ def main():
     parser.add_argument("action",choices=["serve","db-ping","native-ping","db-check","migrate","seed","key-init"])
     parser.add_argument("--token",default="")
     args=parser.parse_args()
+    global CURRENT_ACTION
+    CURRENT_ACTION=args.action
     if not os.environ.get("DATABASE_URL"):
         raise RuntimeError("Durable DATABASE_URL required")
     if args.action=="serve":
@@ -112,5 +114,21 @@ if __name__=="__main__":
     except Exception as exc:
         # Never print a DB URL, password, provider key or traceback from these
         # privileged local setup actions. The manager reports the failed step.
-        print("Managed setup error: "+type(exc).__name__,file=sys.stderr)
+        info={"stage":globals().get("CURRENT_ACTION","bootstrap"),"error_type":type(exc).__name__}
+        sqlstate=getattr(exc,"sqlstate",None)
+        if sqlstate:info["sqlstate"]=sqlstate
+        message=str(exc).lower()
+        for code,needles in {
+            "DB_AUTH":("password authentication failed","no password supplied"),
+            "DB_REFUSED":("connection refused",),
+            "DB_TIMEOUT":("timeout expired","connection timed out"),
+            "DB_DNS":("could not translate host name",),
+            "DB_TLS":("certificate verify failed","ssl error","root certificate file"),
+            "DB_MISSING":("database","does not exist"),
+            "DB_PERMISSION":("permission denied",),
+        }.items():
+            matches=all(n in message for n in needles) if code=="DB_MISSING" else any(n in message for n in needles)
+            if matches:
+                info["code"]=code;break
+        print("DM_DIAGNOSTIC "+json.dumps(info),file=sys.stderr)
         raise SystemExit(1)

@@ -15,6 +15,8 @@ par défaut. Builds Windows x64, Linux x64 et ARM64 dans le workflow
 `Desktop installers`. L'exécution isolée de code sur Windows natif reste
 désactivée jusqu'à un backend qualifié (pas de fallback non confiné).
 
+Le paquet console `Double-Miroir-Console-*` fournit un parcours sans GUI : `/install`, `/doctor`, `/repair`, `/chat`. Pour un serveur déjà installé, `dm tui --url https://127.0.0.1:8443 --ca <certificat>` ouvre le chat texte authentifié (configurations et artefacts partagés avec le web).
+
 ## Install clef en main (ancien script Linux, développement)
 
 ```bash

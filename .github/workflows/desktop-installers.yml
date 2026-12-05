@@ -12,6 +12,8 @@ on:
       - "db/migrations/**"
       - "pyproject.toml"
       - "tests/test_desktop_installer.py"
+      - "tests/test_terminal_journey.py"
+      - "src/double_miroir/adapters/terminal.py"
       - ".github/workflows/desktop-installers.yml"
   push:
     branches: [main]
@@ -25,6 +27,8 @@ on:
       - "db/migrations/**"
       - "pyproject.toml"
       - "tests/test_desktop_installer.py"
+      - "tests/test_terminal_journey.py"
+      - "src/double_miroir/adapters/terminal.py"
       - ".github/workflows/desktop-installers.yml"
   workflow_dispatch:
 
@@ -77,7 +81,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $exe = Get-ChildItem dist/installer/*.exe | Select-Object -First 1
+          $exe = Get-ChildItem dist/installer/Double-Miroir-Setup-*.exe | Select-Object -First 1
           if (-not $exe) { throw "missing installer" }
           $receipt = Join-Path $env:RUNNER_TEMP "dm-bundle.json"
           $p = Start-Process -FilePath $exe.FullName -ArgumentList @("--verify-bundle", ('"' + $receipt + '"')) -Wait -PassThru
@@ -91,10 +95,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb xauth
-          exe="$(find dist/installer -type f ! -name '*.sha256' | head -n 1)"
+          exe="$(find dist/installer -type f -name 'Double-Miroir-Setup-*' ! -name '*.sha256' | head -n 1)"
           "$exe" --verify-bundle "$RUNNER_TEMP/dm-bundle.json"
           cat "$RUNNER_TEMP/dm-bundle.json"
           xvfb-run -a "$exe" --smoke-gui
+      - name: Native console bundle and headless menu
+        shell: bash
+        run: |
+          exe="$(find dist/installer -type f -name 'Double-Miroir-Console-*' ! -name '*.sha256' | head -n 1)"
+          "$exe" --verify-bundle "$RUNNER_TEMP/dm-console-bundle.json"
+          cat "$RUNNER_TEMP/dm-console-bundle.json"
+          printf '/help\n/quit\n' | "$exe" --root "$RUNNER_TEMP/dm-console-smoke"
       - name: Windows PostgreSQL fixture (existing native service)
         if: runner.os == 'Windows'
         shell: pwsh

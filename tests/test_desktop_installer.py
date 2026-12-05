@@ -284,3 +284,19 @@ def test_native_sql_identity_mismatch_fails_before_migrations(tmp_path,monkeypat
     monkeypatch.setattr(m,"helper",lambda *a,**kw:{"system_id":"222","port":54500,"listen":"127.0.0.1"})
     with pytest.raises(InstallError,match="ne correspond pas"):
         m.wait_database("postgresql://localhost/test")
+
+
+
+def test_diagnostic_receipts_never_store_command_secrets(tmp_path):
+    m=make(tmp_path)
+    private="SENSITIVE_FIXTURE_27"
+    with pytest.raises(InstallError):
+        with m.operation("fixture"),m.stage("db.test"):
+            m.command([sys.executable,"-c",
+              "import sys;sys.stderr.write('DM_DIAGNOSTIC {\"stage\":\"db-ping\",\"error_type\":\"OperationalError\",\"code\":\"DB_AUTH\",\"sqlstate\":\"28P01\"}\\n'+sys.argv[1]);sys.exit(9)",
+              private],sensitive=True)
+    records=m.diagnostic_tail()
+    failed=next(r for r in records if r["status"]=="command_failed")
+    assert failed["returncode"]==9 and failed["helper"]["sqlstate"]=="28P01"
+    assert failed["stage"]=="db.test" and failed["operation"]
+    assert private not in (m.path("logs")/"diagnostics.jsonl").read_text()
