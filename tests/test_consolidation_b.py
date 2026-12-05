@@ -88,7 +88,7 @@ def test_embedding_explicit_connection_revision_and_acl(monkeypatch):
 
     monkeypatch.setattr(module.httpx, "Client",
                         lambda **kw: real_client(transport=httpx.MockTransport(request), **kw))
-    svc = EmbeddingService(connections=connections)
+    svc = EmbeddingService(connections=connections, default_provider="local")
     text = "fixture-" + uuid4().hex
     assert svc.embed(text).provider == "local"
     with pytest.raises(IsolationError):
@@ -113,6 +113,7 @@ def test_embedding_explicit_connection_revision_and_acl(monkeypatch):
 def test_embedding_errors_not_cached_and_mistral_endpoint(monkeypatch):
     from double_miroir.app.embeddings import service as module
 
+    monkeypatch.delenv("MISTRAL_EMBEDDING_MODEL", raising=False)
     owner = uuid4()
     connections = ConnectionService()
     conn = connections.add(kind="mistral", api_key="fixture-mistral", profile_id=owner)
