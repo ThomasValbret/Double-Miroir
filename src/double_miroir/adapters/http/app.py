@@ -1038,7 +1038,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         try:
             sess = _require_session(request, svc)
             rid = UUID(request.path_params["run_id"])
-            run = svc.get_run(rid)
+            run = svc.assert_run_access(rid,actor=sess.profile_id)
             if run.profile_id != sess.profile_id:
                 raise IsolationError("Run inspection is owner-only")
             events = svc.events_since(rid)
@@ -1068,11 +1068,19 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     "kind","purpose","provider","model","input_tokens","output_tokens",
                     "reflection_tokens","cache_read_tokens","cache_write_tokens",
                     "cost_usd","quality","latency_ms","ttft_ms"}})
-            elif kind in {"run.context_authority_denied","run.failed","run.refused","run.output_limited","run.budget_exceeded","agent.route","agent.delegated","agent.result","tool.observation",
+            elif kind in {"run.transition","run.executor_error","run.provider_error","run.context_authority_denied","run.failed","run.refused","run.output_limited","run.budget_exceeded","agent.route","agent.delegated","agent.result","tool.observation",
                           "cognition.selected","cognition.pass_finished","run.completion_outcome"}:
-                trace.append({"seq":event.seq,"type":kind, **{
-                    k:v for k,v in data.items() if k in {"strategy","method","phase",
-                        "status","role","tool","ok","refused","outcome","finish_reason","count","reason","error_type","phase"}}})
+                row={"seq":event.seq,"type":kind,"state":event.state.value if event.state else None,
+                    **{k:v for k,v in data.items() if k in {"strategy","method","phase",
+                        "status","role","tool","ok","refused","outcome","finish_reason","count","from","to"}}}
+                # Error details may contain credentials, prompts or remote URLs.
+                # Only expose bounded structured reason/type, not arbitrary detail.
+                import re
+                for key in ("reason","error_type","error"):
+                    value=data.get(key)
+                    if isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}",value):
+                        row[key]=value
+                trace.append(row)
         return JSONResponse({"run_id":str(rid),"state":run.state.value,
             "provider":run.provider,"model":run.model,
             "budget":run.budget.model_dump(mode="json"),

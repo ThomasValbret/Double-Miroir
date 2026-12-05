@@ -299,8 +299,10 @@ class TerminalClient:
                             self.output(text)
                     elif kind=="tool.observation":
                         self.say(f"[outil {payload.get('tool')} · ok={payload.get('ok')}]")
-                    elif kind=="run.context_authority_denied":
-                        self.say("[contexte refusé] "+safe_error(payload.get("reason","")))
+                    elif kind in {"run.context_authority_denied","run.provider_error","run.executor_error"}:
+                        value=str(payload.get("reason") or payload.get("error") or "")
+                        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}",value):value="voir /inspect"
+                        self.say(f"[{kind} · {value}]")
                     if kind in TERMINAL:
                         self.say(f"\n[{kind} · {rid} · seq {seq}]")
                         self.run_id=None
@@ -344,7 +346,9 @@ class TerminalClient:
     def guided_multi(self,ask):
         """Interactive creation/edit without a JSON file."""
         self.idle()
-        existing=self.request("GET",self.require_thread()+"/multi-chat").get("config")
+        current=self.request("GET",self.require_thread()+"/multi-chat")
+        existing=current.get("config")
+        previous=(existing or {}).get("participants",[])
         self.models()
         n=int(ask("Nombre de participants [2-5] : "))
         if not 2<=n<=5:raise TerminalError("Deux à cinq participants requis.")
@@ -352,25 +356,36 @@ class TerminalClient:
         participants=[]
         for i in range(n):
             self.say(f"Participant {i+1}")
-            name=ask("Nom : ").strip() or f"Participant {i+1}"
-            provider=ask("Provider : ").strip()
-            model=ask("Modèle exact : ").strip()
-            conn=ask("UUID de connexion (vide si aucune) : ").strip()
-            effort=ask("Effort [auto/rapide/approfondi] : ").strip() or "auto"
-            ceiling=ask("Plafond de sortie [auto] : ").strip() or "auto"
-            budget=float(ask("Budget individuel USD [1] : ").strip() or "1")
-            system=ask("Prompt système (vide = défaut) : ")
-            participants.append({"id":str(uuid4()),"name":name,"color":colors[i],
-                "provider":provider,"model":model,"connection_id":uid(conn) if conn else None,
+            old=previous[i] if i<len(previous) else {}
+            name=ask("Nom ["+str(old.get("name",f"Participant {i+1}"))+"] : ").strip() or old.get("name",f"Participant {i+1}")
+            provider=ask("Provider ["+str(old.get("provider",""))+"] : ").strip() or old.get("provider","")
+            model=ask("Modèle exact ["+str(old.get("model",""))+"] : ").strip() or old.get("model","")
+            conn=ask("UUID connexion (vide=conserver, -=aucune) : ").strip()
+            conn_id=None if conn=="-" else uid(conn) if conn else old.get("connection_id")
+            effort=ask("Effort [auto/rapide/approfondi] : ").strip() or old.get("effort","auto")
+            ceiling=ask("Plafond de sortie (vide=conserver) : ").strip() or str(old.get("max_output_tokens","auto"))
+            budget=float(ask("Budget individuel USD : ").strip() or str(old.get("max_cost_usd",1)))
+            system=ask("Prompt système (vide=conserver, -=défaut) : ")
+            settings=dict(old.get("settings") or {})
+            if system:settings["system_prompt"]=None if system=="-" else system
+            transport_unchanged=(provider,model,conn_id)==(old.get("provider"),old.get("model"),old.get("connection_id"))
+            participants.append({"id":old.get("id") or str(uuid4()),"name":name,"color":colors[i],
+                "provider":provider,"model":model,"connection_id":conn_id,
                 "effort":effort,"max_output_tokens":ceiling if ceiling=="auto" else int(ceiling),
-                "max_cost_usd":budget,"settings":{"system_prompt":system or None}})
+                "max_cost_usd":budget,"settings":settings,
+                "native_settings":old.get("native_settings",{}) if transport_unchanged else {}})
         indexes=[int(x)-1 for x in ask("Ordre (ex. 1 2 1, jusqu'à 7 interventions) : ").split()]
         if not 1<=len(indexes)<=7 or any(i<0 or i>=n for i in indexes):
             raise TerminalError("Ordre invalide.")
         mode=ask("Mémoire [fresh/shared/provider/biography] : ").strip() or "fresh"
         config={"participants":participants,"order":[participants[i]["id"] for i in indexes],"memory":mode}
         if existing and ask("Remplacer la configuration pour les prochains cycles ? OUI : ")!="OUI":return
-        return self.multi_config(config)
+        # Use the revision originally displayed, not a fresh read that could
+        # silently overwrite another client's edit while the wizard was open.
+        row=self.request("PATCH",self.require_thread()+"/multi-chat",
+                         json={"revision":current["revision"],"config":config})
+        self.say(json.dumps(row,ensure_ascii=False,indent=2))
+        return row
 
     def multi_config(self,config=None):
         path=self.require_thread()+"/multi-chat"

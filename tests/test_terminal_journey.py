@@ -35,6 +35,7 @@ def test_tui_three_turns_image_execution_and_context(monkeypatch,tmp_path):
         pytest.skip("dedicated real Linux sandbox job")
     from test_mission_supervisor import setup
     from double_miroir.adapters.providers.mock_alpha import MockAlphaProvider
+    from double_miroir.adapters.providers.base import StreamChunk
     from double_miroir.sandboxd.isolation import generated_code_execution_status
     from double_miroir.domain.states import RunState
     app,owner,token,project,conv,_=setup(monkeypatch,tmp_path)
@@ -45,8 +46,18 @@ def test_tui_three_turns_image_execution_and_context(monkeypatch,tmp_path):
     payloads=[]
     original=MockAlphaProvider.stream
     def capture(self,messages,**kwargs):
-        payloads.append(str(messages))
-        yield from original(self,messages,**kwargs)
+        blob=str(messages)
+        payloads.append(blob)
+        # Scripted oracle for the third response: no claim of live model
+        # reasoning. A wrong context cannot produce the expected witness.
+        if "Rappelle le repère du premier tour" in blob:
+            assert "LOT27_COBALT" in blob and "60" in blob
+            assert "result.txt" in blob or "result27.txt" in blob
+            yield StreamChunk(text="LOT27_COBALT : total vérifié 60.",index=0)
+            yield StreamChunk(text="",index=1,done=True,finish_reason="stop",
+                              usage={"input_tokens":100,"output_tokens":8})
+        else:
+            yield from original(self,messages,**kwargs)
     monkeypatch.setattr(MockAlphaProvider,"stream",capture)
     # Real ASGI endpoints and service; no fake HTTP responses.
     web=TestClient(create_app(app))
@@ -106,6 +117,7 @@ def test_tui_three_turns_image_execution_and_context(monkeypatch,tmp_path):
         messages=cli.history()
         assert sum(m["role"]=="user" for m in messages)==3
         assert sum(m["role"]=="assistant" for m in messages)==3
+        assert messages[-1]["content"]=="LOT27_COBALT : total vérifié 60."
         # Recompose from PostgreSQL, retrieve same history and file bytes.
         from double_miroir.app.compose import compose_service
         from helpers_ci import require_database_url
