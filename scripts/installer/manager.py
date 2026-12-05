@@ -78,7 +78,7 @@ class Window:
             e=ttk.Entry(install,textvariable=var,show=show or "")
             e.grid(row=row,column=1,sticky="ew",pady=4,padx=8)
             return e
-        entry("Dossier dédié",self.dir,0)
+        self.dir_entry=entry("Dossier dédié",self.dir,0)
         self.add_button(install,"Parcourir…",self.choose).grid(row=0,column=2)
         entry("Adresse d'écoute",self.host,1)
         entry("Port HTTPS",self.port,2)
@@ -157,7 +157,8 @@ class Window:
 
     def choose(self):
         path=filedialog.askdirectory(initialdir=str(Path.home()),mustexist=False)
-        if path:self.dir.set(path)
+        if path and messagebox.askyesno("Dossier privé","Le dossier contient les clés et données locales. Choisir uniquement un dossier accessible à votre compte et non partagé. Confirmer ?"):
+            self.dir.set(path)
 
     def network_ok(self):
         try:
@@ -178,6 +179,10 @@ class Window:
             messagebox.showerror("Erreur",str(exc));return
         self.busy=True;self.status.set(label+"…")
         for b in self.buttons:b.state(["disabled"])
+        # Capture the installation root at click time, and prevent it being
+        # edited while an operation is running.
+        self.root.configure(cursor="watch")
+        self.dir_entry.state(["disabled"])
         self.append("\n"+label)
         def worker():
             try:
@@ -199,6 +204,8 @@ class Window:
                 if kind=="log":
                     self.append(value);continue
                 self.busy=False
+                self.root.configure(cursor="")
+                self.dir_entry.state(["!disabled"])
                 for b in self.buttons:b.state(["!disabled"])
                 self.read_config()
                 if kind=="error":
@@ -353,11 +360,15 @@ def main():
         result=manager.command([uv,"--version"],timeout=20)
         args.verify_bundle.write_text(json.dumps({"archive_sha256":file_hash(bundle),"uv":result}),encoding="utf-8")
         return
-    root=tk.Tk()
-    Window(root,bundle,uv,args.root)
-    if args.smoke_gui:
-        root.update_idletasks();root.after(200,root.destroy)
-    root.mainloop()
+    try:
+        root=tk.Tk()
+        Window(root,bundle,uv,args.root)
+        if args.smoke_gui:
+            root.update_idletasks();root.after(200,root.destroy)
+        root.mainloop()
+    finally:
+        if not getattr(sys,"frozen",False):
+            shutil.rmtree(bundle.parent,ignore_errors=True)
 
 
 if __name__=="__main__":

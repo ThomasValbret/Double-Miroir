@@ -137,10 +137,21 @@ def clean_env():
             result["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH_ORIG"]
         else:
             result.pop("LD_LIBRARY_PATH", None)
-    if WINDOWS and getattr(sys, "frozen", False):
+    return result
+
+
+@contextmanager
+def external_dlls():
+    """Don't leak the frozen manager's DLL search path into native children."""
+    if WINDOWS and getattr(sys,"frozen",False):
         import ctypes
         ctypes.windll.kernel32.SetDllDirectoryW(None)
-    return result
+        try:
+            yield
+        finally:
+            ctypes.windll.kernel32.SetDllDirectoryW(str(sys._MEIPASS))
+    else:
+        yield
 
 
 class Manager:
@@ -267,11 +278,12 @@ class Manager:
 
     def command(self, args, *, env=None, cwd=None, timeout=120, stdin=None, sensitive=False):
         try:
-            r = subprocess.run([str(x) for x in args], cwd=cwd or self.root,
-                env=env if env is not None else self.env(), input=stdin,
-                stdin=subprocess.DEVNULL if stdin is None else None,
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
-                creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
+            with external_dlls():
+                r = subprocess.run([str(x) for x in args], cwd=cwd or self.root,
+                    env=env if env is not None else self.env(), input=stdin,
+                    stdin=subprocess.DEVNULL if stdin is None else None,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                    creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
         except (OSError, subprocess.SubprocessError) as exc:
             raise InstallError(f"Commande indisponible ou délai dépassé ({Path(str(args[0])).name}).") from exc
         if r.returncode:
@@ -377,9 +389,12 @@ class Manager:
         return env
 
     def helper(self, action, dsn, *, stdin=None, timeout=120):
-        result=self.command([self.python,self.server_script,action],
-            cwd=self.path("project"),env=self.server_env(dsn),stdin=stdin,
-            timeout=timeout,sensitive=True)
+        try:
+            result=self.command([self.python,self.server_script,action],
+                cwd=self.path("project"),env=self.server_env(dsn),stdin=stdin,
+                timeout=timeout,sensitive=True)
+        except InstallError as exc:
+            raise InstallError(f"Étape {action} : {exc}") from exc
         try:
             return json.loads(result.splitlines()[-1])
         except (ValueError,IndexError) as exc:
@@ -438,6 +453,12 @@ class Manager:
             raise InstallError("Clé locale liée : refus.")
         if report.get("encrypted_connections") and not key.is_file():
             raise InstallError("Clé de chiffrement manquante alors que la base contient des connexions. Restaurer la clé d'origine ; ne pas la régénérer.")
+        if key.is_file():
+            from cryptography.fernet import Fernet
+            try:
+                Fernet(key.read_bytes().strip())
+            except ValueError as exc:
+                raise InstallError("Clé de chiffrement invalide : restaurer la clé d'origine.") from exc
 
     def install(self, *, email="", password="", rebuild=False):
         """Requires lock and initialized state; repair never resets accounts."""
@@ -620,7 +641,7 @@ class Manager:
             raise InstallError("Journal lié : refus.")
         env=self.server_env(dsn)
         env.update(DM_MANAGER_ROOT=str(self.root),DM_MANAGER_HOST=s["host"],DM_MANAGER_PORT=str(s["port"]))
-        with log_path.open("ab") as log:
+        with log_path.open("ab") as log, external_dlls():
             proc=subprocess.Popen([str(self.python),str(self.server_script),"serve","--token",token],
                 cwd=self.path("project"),env=env,stdin=subprocess.DEVNULL,
                 stdout=log,stderr=subprocess.STDOUT,
@@ -648,6 +669,7 @@ class Manager:
         p=self.process()
         if p is None:
             self.path("server.json").unlink(missing_ok=True)
+            self.path("stop.json").unlink(missing_ok=True)
             self.log("Serveur arrêté.")
             return
         r=read_json(self.path("server.json"))
@@ -687,11 +709,25 @@ class Manager:
             except Exception as exc:
                 rows.append((name,"ERREUR",self.redact(str(exc)) if isinstance(exc,InstallError)
                              else type(exc).__name__))
-        check("Dossier / état",lambda: "installé" if self.state["installed"] else "installation incomplète")
+        check("Dossier / état",lambda: "installé" if self.state["installed"] else self.fail("Installation incomplète"))
         if not self.exists:
             return rows
-        check("Archive source",lambda: "SHA-256 "+file_hash(self.bundle) if self.bundle and self.bundle.is_file()
-              else self.fail("Paquet source absent"))
+        def source_integrity():
+            if not self.bundle or not self.bundle.is_file():
+                self.fail("Paquet source absent")
+            digest=file_hash(self.bundle)
+            if self.state["release"]!=digest:
+                self.fail("Version du paquet différente de l'installation")
+            with zipfile.ZipFile(self.bundle) as z:
+                for item in z.infolist():
+                    if item.is_dir():
+                        continue
+                    target=self.path("project")/item.filename
+                    if not target.is_file() or linked(target) or hashlib.sha256(z.read(item)).hexdigest()!=file_hash(target):
+                        self.fail("Fichier source manquant ou modifié : "+item.filename)
+            return "Code installé conforme au paquet"
+        check("Espace disque",lambda: f"{shutil.disk_usage(self.root).free//1024**2} Mio libres")
+        check("Archive / intégrité source",source_integrity)
         check("Runtime Python",lambda: self.command([self.python,"--version"],timeout=10))
         check("Dépendances",lambda: self.command([self.uv,"pip","check","--python",self.python],timeout=60))
         check("Import du serveur",lambda: self.command([self.python,"-c","import double_miroir.cli;print('OK')"],timeout=20))
@@ -712,11 +748,20 @@ class Manager:
             return f"HTTPS durable, PID {p.pid}"
         check("Serveur / port",server)
         if sys.platform=="linux":
-            check("Isolation Linux",lambda: self.command([self.python,"-c",
-              "from double_miroir.sandboxd.isolation import generated_code_execution_status as s; print(s()['status'])"],
-              env={**self.env(),"DM_EXEC_BACKEND":"bubblewrap"},timeout=15))
+            try:
+                result=self.command([self.python,"-c",
+                    "from double_miroir.sandboxd.isolation import generated_code_execution_status as s; print(s()['status'])"],
+                    env={**self.env(),"DM_EXEC_BACKEND":"bubblewrap"},timeout=15)
+                rows.append(("Isolation Linux","OK" if result=="available" else "LIMITÉ",
+                             "Bubblewrap vérifié" if result=="available" else "Installer bubblewrap et util-linux ; le noyau doit autoriser les namespaces. Aucun fallback dangereux."))
+            except InstallError as exc:
+                rows.append(("Isolation Linux","ERREUR",str(exc)))
         else:
             rows.append(("Isolation","LIMITÉ","Exécution de code généré indisponible nativement ; chat et outils de fichiers actifs."))
+        rows.append(("OCR local","OK" if shutil.which("tesseract") else "LIMITÉ",
+                     "Tesseract détecté" if shutil.which("tesseract") else "Installer Tesseract sur l'OS pour l'OCR local."))
+        rows.append(("Git","OK" if shutil.which("git") else "LIMITÉ",
+                     "Git détecté" if shutil.which("git") else "Git système absent."))
         return rows
 
     @staticmethod
