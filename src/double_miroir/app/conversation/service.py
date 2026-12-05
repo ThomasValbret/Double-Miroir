@@ -178,7 +178,7 @@ class ConversationService:
         if embeddings is None:
             from double_miroir.app.embeddings import EmbeddingService
 
-            embeddings = EmbeddingService(self.gateway, call_port=self.call_port)
+            embeddings = EmbeddingService(self.gateway, call_port=self.call_port, connections=self.connections)
         else:
             # Prefer the shared CallPort when the embedding service accepts one.
             if getattr(embeddings, "call_port", None) is None:
@@ -275,7 +275,7 @@ class ConversationService:
         if connectors is None:
             from double_miroir.app.connectors import ConnectorService
 
-            connectors = ConnectorService()
+            connectors = ConnectorService(evidence=self.tools.evidence)
         self.connectors = connectors
         self._commands = chat_store if chat_store is not None else InMemoryCommandStore()
         self._ensure_memory_recall_tool()
@@ -1804,10 +1804,12 @@ class ConversationService:
         raise IsolationError("run belongs to another profile")
 
     def _provider_for_run(self, run_id: UUID) -> Any:
+        working = self.orchestrator.working_memory(run_id)
         bound = self._run_bound_providers.get(run_id)
         if bound is not None:
+            # Even a cached transport needs a current authority check.
+            self.context_authority.connection(self.orchestrator.get(run_id), working, "provider")
             return bound
-        working = self.orchestrator.working_memory(run_id)
         conn_raw = working.get("connection_id")
         model = str(working.get("bound_model") or "")
         if conn_raw:
@@ -1850,16 +1852,30 @@ class ConversationService:
         return base
 
     def _aux_for_run(self, run_id: UUID, preferred: str | None = None) -> Any:
-        """Use the admitted transport by default; never pick an unrelated live key."""
+        """Explicit auxiliary selection is scoped to the run's profile."""
         bound = self._provider_for_run(run_id)
-        if preferred:
-            # An explicitly configured auxiliary is an operator decision.
-            if not self.gateway.is_available(preferred):
-                raise DomainError(f"Configured auxiliary {preferred} is unavailable")
-            return self.gateway.get(preferred)
-        if bound.pack.provider.startswith("mock-"):
-            return self.gateway.resolve_aux()
-        return bound
+        if not preferred:
+            return bound
+        run = self.orchestrator.get(run_id)
+        from double_miroir.app.connections.materialize import materialize_provider
+
+        if preferred.startswith("conn:"):
+            try:
+                cid = UUID(preferred[5:])
+            except ValueError as exc:
+                raise DomainError("Invalid auxiliary connection identity") from exc
+            conn, kind, model = self.connections.resolve_wire(
+                provider="", connection_id=cid, profile_id=run.profile_id
+            )
+        else:
+            conn, kind, model = self.connections.resolve_wire(
+                provider=preferred, profile_id=run.profile_id
+            )
+        if conn is not None:
+            return materialize_provider(self.connections, conn, model=model)
+        if not self.gateway.is_available(kind):
+            raise DomainError("Configured auxiliary unavailable")
+        return self.gateway.get(kind)
 
     def _portable_history(
         self, history: list[Message], *, new_provider: str
