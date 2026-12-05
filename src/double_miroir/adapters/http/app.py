@@ -362,6 +362,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 {"ok": False, "error": "Invalid or unavailable provider connection",
                  "inference": False}, status_code=400
             )
+        revision = conn.revision if conn is not None else None
         missing = missing_env_for(name)
         try:
             if conn is not None:
@@ -413,7 +414,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             if connection_id:
                 try:
                     svc.connections.mark_inference(
-                        UUID(str(connection_id)), ok=False, actor=actor
+                        UUID(str(connection_id)), ok=False, actor=actor, expected_revision=revision
                     )
                 except DomainError:
                     pass
@@ -447,9 +448,13 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     actor=actor,
                     model=pack.model,
                     probe_kind="text_inference",
+                    expected_revision=revision,
                 )
             except DomainError:
-                pass
+                return JSONResponse(
+                    {"ok": False, "error": "Connection changed or probe could not be recorded",
+                     "inference": False}, status_code=409
+                )
         return JSONResponse(
             {
                 "ok": True,
