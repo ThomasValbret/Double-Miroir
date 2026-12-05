@@ -89,6 +89,7 @@ class CitedSearchTool:
         self.corpus = corpus if corpus is not None else list(DEFAULT_CORPUS)
         self.allow_fixtures = allow_fixtures or corpus is not None
         self.personal_search = None
+        self.personal_authority = None
         self.prefer_web = prefer_web
         self.web_limit = max(1, min(int(web_limit), 8))
 
@@ -171,7 +172,7 @@ class CitedSearchTool:
         public_hits = [hit for hit in public_hits if not hit.stub]
         if not public_hits:
             engine_down = engine_down or not any(
-                event.get("status") in {"ok", "empty"} for event in trace)
+                event.get("status") in {"hits", "empty"} for event in trace)
 
         hits: list[dict[str, Any]] = []
         for hit in public_hits:
