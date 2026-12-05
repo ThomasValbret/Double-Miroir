@@ -16,6 +16,7 @@ HELP="""/install       Installer/configurer la base et démarrer
 /config        Adresse et port, serveur arrêté
 /doctor        Diagnostic et derniers checkpoints
 /repair        Restaurer le runtime et relancer
+/upgrade       Sauvegarder puis mettre à niveau avec ce paquet
 /docker        Installer/démarrer Docker avec consentement
 /docker-access Autoriser le groupe Docker (Linux, équivalent root)
 /stop          Arrêt gracieux
@@ -90,6 +91,14 @@ def menu(m):
             if cmd=="/install":install(m);continue
             if cmd=="/repair":
                 if yes("Reconstruire les environnements privés et redémarrer, garder les données ?"):install(m,True)
+                continue
+            if cmd=="/upgrade":
+                if yes("Arrêter, sauvegarder la base et les données privées, puis mettre à niveau avec ce paquet ? La sauvegarde reste sur disque. Base externe dédiée sans autre écrivain ?"):
+                    with m.lock():
+                        with m.operation("upgrade"):
+                            m.stop()
+                            print("Sauvegarde : "+m.upgrade())
+                            print(m.start())
                 continue
             if cmd=="/chat":chat(m);continue
             if cmd=="/doctor":

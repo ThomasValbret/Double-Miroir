@@ -15,8 +15,7 @@ SmartScreen peut signaler un exécutable non signé.
 Le gestionnaire installe son propre CPython 3.12 via uv (Python standalone),
 son venv et les dépendances du projet. Connexion réseau requise au premier
 install et pour reconstruire les dépendances. Aucun pip global ni changement
-du PATH. Le paquet embarque uniquement le code et migrations du commit,
-pas les clés, la base ou les fichiers .env.
+du PATH. Le paquet embarque le code, les migrations, les recettes sandbox, les évaluations et la licence du commit, pas les clés, la base ou les fichiers .env. Le runtime installe un wheel non éditable ; les ressources sont accessibles sans dépôt Git. Les dépendances sont résolues lors de l’installation et ne sont pas encore verrouillées intégralement pour les trois plateformes.
 
 La persistance est obligatoire. Trois modes :
 
@@ -119,15 +118,14 @@ Références : [Docker Windows](https://docs.docker.com/desktop/setup/install/wi
   relance. Aucun reset de compte ni effacement de mémoire. En cas de perte
   de la clé Fernet avec connexions existantes, restaure la clé originale
   depuis une sauvegarde ; la réparation refuse d'en inventer une autre.
-  Une mise à niveau de version ou une migration de base reste une
-  opération distincte, non automatisée par cette version.
+  La mise à niveau de version est une opération distincte (voir ci-dessous). Le changement de moteur ou de version majeure PostgreSQL reste manuel.
 - Désinstaller : arrête le serveur et sa base privée, supprime le conteneur
   identifié par les labels d'installation ou l'environnement PostgreSQL
   privé et ses caches, le code, CPython privé, venv et caches uv.
   Conserve le volume ou pg-data, objets, clés et configuration pour réinstallation.
 - Purge totale : confirmation textuelle EFFACER, supprime aussi le volume
   ou cluster appartenant à l'installation et les données locales. Ne touche jamais les
-  données externes, Docker système, images potentiellement partagées,
+  données externes, sauvegardes de mise à niveau, Docker système, images potentiellement partagées,
   dépendances d'autres applications ni fichiers étrangers dans le dossier.
   Supprimer ensuite l'exécutable téléchargé si désiré. Le marqueur de
   verrouillage vide peut subsister. Ne pas utiliser docker system prune.
@@ -193,3 +191,37 @@ Le TUI conserve la session en mémoire uniquement ; les conversations et réglag
 Points de contrôle : `logs/diagnostics.jsonl` journalise les phases et codes de sortie, délais, erreurs typées, SQLSTATE et causes libpq reconnues, sans arguments de commandes ni sorties brutes. Rotation à 2 Mio. `/doctor` affiche les derniers reçus. Les requêtes HTTP portent un X-Request-ID ; `/inspect` expose les reçus du run. Pas de diagnostic garanti pour une panne avant toute création de dossier, une coupure d'alimentation ou un disque plein. Les journaux serveur bruts peuvent contenir des informations privées : ne pas les partager sans examen.
 
 La recette de trois tours est configurée dans le job Linux namespace execution : upload PNG valide, vision native du transport mock, code exécuté dans Bubblewrap produisant résultat texte et un PNG réel, publication et téléchargement vérifié octet par octet, troisième tour et contexte historique, persistance PostgreSQL. Le fournisseur d'images génératives existant reste un stub ; cette recette produit le PNG par calcul réel, pas par ce stub. La réponse du troisième tour est une réponse de fixture conditionnée par la présence effective du repère et du résultat dans le payload fournisseur. Un fournisseur mock ne qualifie pas la compréhension visuelle ni la qualité sémantique d'un modèle payant ; Windows natif conserve le refus explicite d'exécution non isolée.
+
+
+### Mise à niveau explicite (lot D)
+
+Depuis le **nouveau paquet**, choisir Mise à niveau dans le gestionnaire graphique
+ou `/upgrade` dans le gestionnaire console. L'ancien runtime doit être complet ;
+réparer d'abord avec son paquet d'origine si nécessaire. Arrêter le serveur.
+Pour une base externe, elle doit rester dédiée et sans autre écrivain pendant
+la sauvegarde et l'opération ; installer pg_dump/pg_restore de version compatible
+dans PATH. Le mode privé utilise ses binaires PostgreSQL, Docker ses binaires internes.
+
+Le gestionnaire vérifie l'historique SQL, la clé Fernet et l'identité logique
+de la base, puis écrit un dossier privé `backup-<identifiant>` dans le dossier
+d'installation : dump PostgreSQL au format custom, données locales (dont les clés),
+marqueur d'installation, manifeste SHA-256. Le dump est contrôlé avec
+`pg_restore --list` ; ce n'est pas un test de restauration intégrale.
+La sauvegarde contient des secrets et des données personnelles en clair :
+utiliser un dossier personnel protégé, ne pas la partager, prévoir un espace
+disque suffisant et une copie de secours chiffrée hors machine.
+
+Après validation de la sauvegarde, le marqueur interdit le démarrage et le
+changement de paquet, le nouveau runtime est installé, l'identité logique
+PostgreSQL recontrôlée, et les migrations manquantes appliquées en une transaction.
+Les identités de comptes et la clé sont conservées. En cas d'interruption,
+reprendre avec **exactement le même nouveau paquet** ; le dump n'est pas refait,
+l'archive est revérifiée. Aucun retour arrière automatique, aucune restauration
+automatique sur la base de production, aucun changement de moteur, aucune purge.
+Une sauvegarde altérée interdit la reprise. Un changement de version majeure
+de PostgreSQL nécessite une procédure séparée.
+
+La purge de l'application conserve volontairement les dossiers de sauvegarde
+et les données externes. Déplacer ou supprimer manuellement ces sauvegardes
+seulement après vérification ; elles peuvent empêcher la réinstallation dans
+un dossier désormais dépourvu de marqueur. Voir [qualification du lot D](consolidation-d-distribution.md).

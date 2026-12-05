@@ -4,7 +4,7 @@ Durable **agentic execution** platform (Python modular monolith) with a single R
 
 ## Installateur graphique (Windows et Linux)
 
-Voir [Installation et maintenance](docs/desktop_installer.md). Le gestionnaire
+Voir [Installation et maintenance](docs/desktop_installer.md) et [qualification distribution / mise à niveau](docs/consolidation-d-distribution.md). Le gestionnaire
 natif embarque le code du commit, uv et Pixi, installe Python 3.12 et les dépendances
 dans un répertoire privé, démarre une base PostgreSQL persistante et le serveur HTTPS.
 Installation Docker/WSL automatisée sur consentement ; secours PostgreSQL privé
@@ -15,7 +15,7 @@ par défaut. Builds Windows x64, Linux x64 et ARM64 dans le workflow
 `Desktop installers`. L'exécution isolée de code sur Windows natif reste
 désactivée jusqu'à un backend qualifié (pas de fallback non confiné).
 
-Le paquet console `Double-Miroir-Console-*` fournit un parcours sans GUI : `/install`, `/doctor`, `/repair`, `/chat`. Pour un serveur déjà installé, `dm tui --url https://127.0.0.1:8443 --ca <certificat>` ouvre le chat texte authentifié (configurations et artefacts partagés avec le web).
+Le paquet console `Double-Miroir-Console-*` fournit un parcours sans GUI : `/install`, `/doctor`, `/repair`, `/upgrade`, `/chat`. Pour un serveur déjà installé, `dm tui --url https://127.0.0.1:8443 --ca <certificat>` ouvre le chat texte authentifié (configurations et artefacts partagés avec le web).
 
 ## Install clef en main (ancien script Linux, développement)
 

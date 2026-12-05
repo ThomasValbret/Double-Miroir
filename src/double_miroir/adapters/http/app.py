@@ -133,7 +133,8 @@ class RequestCorrelation:
 def create_app(service: ConversationService | None = None) -> Starlette:
     svc = service or compose_service()
     static_dir = Path(__file__).resolve().parent / "static"
-    web_dist = Path(__file__).resolve().parents[4] / "web" / "dist"
+    from double_miroir.resources import resource_path
+    web_dist = resource_path("web/dist")
 
     async def health(_: Request) -> JSONResponse:
         return JSONResponse(

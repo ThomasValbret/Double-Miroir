@@ -11,21 +11,30 @@ from pathlib import Path
 
 def database_check():
     import psycopg
-    from double_miroir.adapters.persistence.postgres import MIGRATIONS_DIR
-    expected={p.name for p in MIGRATIONS_DIR.glob("*.sql")}
-    if not expected:
-        raise RuntimeError("Missing migrations")
+    from double_miroir.adapters.persistence.postgres import Postgres, migration_status
+    pg = Postgres(os.environ["DATABASE_URL"])
+    try:
+        status = migration_status(pg)
+    finally:
+        pg.close()
     with psycopg.connect(os.environ["DATABASE_URL"],connect_timeout=5) as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT filename FROM schema_migrations")
-            applied={row[0] for row in cur.fetchall()}
             cur.execute("SELECT count(*), count(*) FILTER(WHERE is_admin) FROM accounts")
             accounts,admins=cur.fetchone()
-            cur.execute("SELECT count(*) FROM provider_connections WHERE api_key_sealed <> ''")
-            encrypted=cur.fetchone()[0]
+            cur.execute("SELECT api_key_sealed FROM provider_connections WHERE api_key_sealed <> ''")
+            tokens = [row[0] for row in cur.fetchall()]
+            encrypted = len(tokens)
+            if tokens:
+                from double_miroir.app.connections.service import SecretBox
+                key = Path(os.environ["DM_DATA_ROOT"]) / "fernet.key"
+                if key.is_symlink() or key.is_junction() or not key.is_file():
+                    raise RuntimeError("Original encryption key required")
+                box = SecretBox(key=key.read_bytes().strip())
+                for token in tokens:
+                    box.open(token)  # verify original key; never print plaintext
             cur.execute("SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname='vector')")
             vector=cur.fetchone()[0]
-    return {"missing":sorted(expected-applied),"unknown":sorted(applied-expected),
+    return {**status,
             "account_count":accounts,"admin_count":admins,"encrypted_connections":encrypted,"vector":vector}
 
 

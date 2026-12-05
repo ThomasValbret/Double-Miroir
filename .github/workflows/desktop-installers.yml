@@ -11,6 +11,13 @@ on:
       - "src/double_miroir/cli.py"
       - "db/migrations/**"
       - "pyproject.toml"
+      - "LICENSE"
+      - "src/double_miroir/resources.py"
+      - "sandbox/images/**"
+      - "evals/**"
+      - "src/double_miroir/adapters/persistence/**"
+      - "src/double_miroir/adapters/http/static/**"
+      - "tests/test_consolidation_d*.py"
       - "tests/test_desktop_installer.py"
       - "tests/test_terminal_journey.py"
       - "src/double_miroir/adapters/terminal.py"
@@ -26,6 +33,13 @@ on:
       - "src/double_miroir/cli.py"
       - "db/migrations/**"
       - "pyproject.toml"
+      - "LICENSE"
+      - "src/double_miroir/resources.py"
+      - "sandbox/images/**"
+      - "evals/**"
+      - "src/double_miroir/adapters/persistence/**"
+      - "src/double_miroir/adapters/http/static/**"
+      - "tests/test_consolidation_d*.py"
       - "tests/test_desktop_installer.py"
       - "tests/test_terminal_journey.py"
       - "src/double_miroir/adapters/terminal.py"
@@ -74,7 +88,7 @@ jobs:
           python -m pip install -e ".[dev]"
           python -c "import tkinter,psutil,cryptography"
       - name: Manager and platform security tests
-        run: python -m pytest -q tests/test_desktop_installer.py
+        run: python -m pytest -q tests/test_desktop_installer.py tests/test_consolidation_d_core.py tests/test_consolidation_d_upgrade.py
       - name: Build native installer
         run: python scripts/installer/build.py --output dist/installer
       - name: Frozen Windows bundle and GUI
@@ -114,6 +128,7 @@ jobs:
           Set-Service $svc.Name -StartupType Manual
           Start-Service $svc.Name
           $env:PGPASSWORD = 'root'
+          $env:Path = "$env:PGBIN;$env:Path"
           & "$env:PGBIN\createdb.exe" -h 127.0.0.1 -U postgres dm_installer_ci
           if ($LASTEXITCODE -ne 0) { throw "fixture PostgreSQL failed" }
           python scripts/installer/acceptance.py --mode external --dsn postgresql://postgres:root@127.0.0.1:5432/dm_installer_ci

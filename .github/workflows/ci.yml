@@ -4,6 +4,12 @@ on:
   push:
     branches: [main, "cursor/**"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_live_smokes:
+        description: "Explicitly authorize optional paid provider smoke tests"
+        type: boolean
+        default: false
 
 env:
   # Loopback providers A/B must not be swallowed by inherited proxies.
@@ -11,6 +17,27 @@ env:
   NO_PROXY: "127.0.0.1,localhost,::1"
 
 jobs:
+  distribution:
+    name: wheel from sdist / isolated install
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build source distribution and wheel
+        run: |
+          python -m pip install "build>=1.2,<2"
+          python -m build --outdir "$RUNNER_TEMP/dm-dist"
+      - name: Verify resource bytes and installed runtime
+        run: python scripts/verify_distribution.py --wheel "$RUNNER_TEMP"/dm-dist/*.whl
+      - name: Upload qualified Python distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: Double-Miroir-Python-distribution
+          path: ${{ runner.temp }}/dm-dist/*
+          if-no-files-found: error
   # --- 13.2 Tests rapides sans DB ---
   unit:
     name: unit (no DB)
@@ -80,6 +107,7 @@ jobs:
       - name: PG durable recipes (compose restart + shared volume + cout fkey)
         run: |
           pytest -q \
+            tests/test_consolidation_d_pg.py \
             tests/test_realign_sources_durables.py \
             tests/test_chat_reliability.py \
             tests/test_chat_personal_controls.py \
@@ -269,6 +297,7 @@ jobs:
   # --- 13.2 Smokes live facultatifs (séparés, non bloquants) ---
   live-smokes:
     name: live smokes (optional)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_live_smokes
     runs-on: ubuntu-latest
     # Never block merge on missing keys / provider outage.
     continue-on-error: true

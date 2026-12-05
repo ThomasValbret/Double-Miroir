@@ -78,6 +78,12 @@ def atomic_json(path, value):
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        if os.name == "posix":
+            directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -109,6 +115,7 @@ def safe_extract(archive, target):
             kind = stat.S_IFMT(i.external_attr >> 16)
             if (not p.parts or p.is_absolute() or w.drive or "\\" in i.filename or
                     ".." in p.parts or any(":" in x or PureWindowsPath(x).is_reserved() for x in p.parts)
+                    or any(x.endswith((".", " ")) or any(ord(ch) < 32 for ch in x) for x in p.parts)
                     or kind not in {0, stat.S_IFDIR, stat.S_IFREG}):
                 raise InstallError("Archive source non sûre.")
             key = p.as_posix().casefold()
@@ -610,9 +617,11 @@ class Manager:
             self.remove_dir("venv")  # recover an interrupted venv creation
             self.command([self.uv,"venv","--python","3.12","--managed-python",self.path("venv")],timeout=300)
         self.log("Installation des dépendances dans le venv privé.")
-        self.command([self.uv,"pip","install","--python",self.python,"-e",str(self.path("project"))+"[ocr]"],timeout=900)
+        self.command([self.uv,"pip","install","--python",self.python,str(self.path("project"))+"[ocr]"],timeout=900)
         self.command([self.uv,"pip","check","--python",self.python],timeout=120)
-        self.command([self.python,"-c","import double_miroir.cli, starlette, psycopg, uvicorn"],timeout=60)
+        self.command([self.python,"-c","import double_miroir.cli, starlette, psycopg, uvicorn; "
+                      "from double_miroir.adapters.persistence.postgres import MIGRATIONS_DIR; "
+                      "assert (MIGRATIONS_DIR / '001_init.sql').is_file()"],cwd=self.root,timeout=60)
 
     def verify_key(self, report):
         key=self.path("data")/"fernet.key"
@@ -628,15 +637,17 @@ class Manager:
                 raise InstallError("Clé de chiffrement invalide : restaurer la clé d'origine.") from exc
 
     def install(self, *, email="", password="", rebuild=False,
-                allow_docker_install=False, allow_native_fallback=False):
+                allow_docker_install=False, allow_native_fallback=False, _upgrade=False):
         """Requires lock and initialized state; repair never resets accounts."""
+        if self.state.get("upgrade") and not _upgrade:
+            raise InstallError("Mise à niveau interrompue : reprendre avec le même paquet via Mise à niveau.")
         if self.process():
             raise InstallError("Arrêter le serveur avant installation/réparation.")
         with self.stage("runtime.provision"):
             self.provision(rebuild=rebuild)
         self.path("data").mkdir(mode=0o700,exist_ok=True)
         self.checkpoint("database.provision","begin")
-        if self.state["db_mode"]=="native" and rebuild:
+        if self.state["db_mode"]=="native" and rebuild and not _upgrade:
             from native_db import NativeDatabase
             NativeDatabase(self).provision(rebuild=True)
         try:
@@ -655,6 +666,11 @@ class Manager:
         self.checkpoint("database.provision","ok")
         with self.stage("database.connect"):
             self.wait_database(dsn)
+        if _upgrade:
+            from upgrade import database_identity
+            marker = self.state.get("upgrade") or {}
+            if not marker.get("database_identity") or database_identity(self, dsn) != marker["database_identity"]:
+                raise InstallError("La base jointe ne correspond pas à la sauvegarde : aucune migration.")
         # Seal even external DB identity before the first migration attempt.
         s=self.state;s["db_backend_locked"]=True;self.save(s)
         self.log("Application des migrations PostgreSQL.")
@@ -663,7 +679,7 @@ class Manager:
         with self.stage("database.schema_and_key"):
             report=self.helper("db-check",dsn)
             self.verify_key(report)
-        if report.get("missing") or report.get("unknown"):
+        if report.get("missing") or report.get("unknown") or report.get("drift") or report.get("nonprefix"):
             raise InstallError("Schéma incompatible avec ce paquet ; aucun démarrage.")
         if not report.get("admin_count"):
             if not email.strip() or len(password)<12:
@@ -679,8 +695,12 @@ class Manager:
             self.helper("key-init",dsn)
         with self.stage("tls.certificate"):
             self.ensure_certificate()
-        s=self.state;s["installed"]=True;self.save(s)
-        self.log("Installation durable prête.")
+        s=self.state;s["installed"]=not _upgrade;self.save(s)
+        self.log("Runtime et schéma vérifiés." if _upgrade else "Installation durable prête.")
+
+    def upgrade(self):
+        from upgrade import upgrade
+        return upgrade(self)
 
     def ensure_certificate(self):
         from cryptography import x509
@@ -813,6 +833,8 @@ class Manager:
 
     def start(self):
         s=self.state
+        if s.get("upgrade"):
+            raise InstallError("Mise à niveau incomplète : reprendre avec le même paquet.")
         if not s["installed"]:
             raise InstallError("Installation incomplète. Utiliser Installer/Réparer.")
         p=self.process()
@@ -829,7 +851,7 @@ class Manager:
         with self.stage("database.check"):
             report=self.helper("db-check",dsn)
         self.verify_key(report)
-        if report.get("missing") or report.get("unknown") or not report.get("admin_count"):
+        if report.get("missing") or report.get("unknown") or report.get("drift") or report.get("nonprefix") or not report.get("admin_count"):
             raise InstallError("Schéma ou compte incomplet : lancer Docteur/Réparer.")
         self.ensure_certificate()
         self.checkpoint("server.spawn","begin")
@@ -919,7 +941,7 @@ class Manager:
             except Exception as exc:
                 rows.append((name,"ERREUR",self.redact(str(exc)) if isinstance(exc,InstallError)
                              else type(exc).__name__))
-        check("Dossier / état",lambda: "installé" if self.state["installed"] else self.fail("Installation incomplète"))
+        check("Dossier / état",lambda: "installé" if self.state["installed"] else self.fail("Mise à niveau incomplète" if self.state.get("upgrade") else "Installation incomplète"))
         if not self.exists:
             return rows
         def source_integrity():
@@ -950,9 +972,11 @@ class Manager:
                     self.fail("Identité ou écoute de la base privée différente")
             report=self.helper("db-check",dsn,timeout=15)
             self.verify_key(report)
-            if report.get("missing") or report.get("unknown") or not report.get("admin_count"):
+            if report.get("missing") or report.get("unknown") or report.get("drift") or report.get("nonprefix") or not report.get("admin_count"):
                 self.fail("Migrations ou administrateur incomplets")
-            return "PostgreSQL durable ; migrations à jour ; "+("pgvector actif" if report["vector"] else "pgvector absent (optionnel)")
+            return ("PostgreSQL durable ; migrations à jour ; "
+                    + str(len(report.get("legacy_unverified", []))) + " historiques sans empreinte ; "
+                    + ("pgvector actif" if report["vector"] else "pgvector absent (optionnel)"))
         s=self.state
         if s["db_mode"]=="docker":
             check("Docker local",self.docker_ready)
@@ -993,6 +1017,8 @@ class Manager:
         raise InstallError(message)
 
     def uninstall(self, *, purge=False):
+        if self.state.get("upgrade"):
+            raise InstallError("Mise à niveau interrompue : conserver la sauvegarde et reprendre avant désinstallation.")
         self.stop()
         s=self.state
         db_error=None
@@ -1027,4 +1053,6 @@ class Manager:
         else:
             s["installed"]=False;self.save(s)
         self.log("Dépendances et environnement privés supprimés. "+
-                 ("Données locales supprimées." if purge else "Données et configuration conservées."))
+                 ("Données actives supprimées." if purge else "Données et configuration conservées."))
+        if any(self.root.glob("backup-*")):
+            self.log("Sauvegardes de mise à niveau conservées ; les gérer séparément.")

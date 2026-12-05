@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import zipfile
 from pathlib import Path
 from uuid import uuid4
 
@@ -109,6 +110,28 @@ def main():
                 m2.start()
             assert_thread(m2,email,password,cid)
             assert (m2.path("data")/"fernet.key").read_bytes()==key
+            # Second candidate adds a real migration without editing the checkout.
+            candidate = root / "upgrade.zip"
+            with zipfile.ZipFile(bundle / "project.zip") as original, zipfile.ZipFile(candidate, "w") as new:
+                for item in original.infolist():
+                    new.writestr(item, original.read(item))
+                count = sum(i.filename.startswith("db/migrations/") and i.filename.endswith(".sql")
+                            for i in original.infolist())
+                new.writestr(f"db/migrations/{count+1:03d}_upgrade_witness.sql",
+                             "CREATE TABLE dm_upgrade_witness (value text NOT NULL); "
+                             "INSERT INTO dm_upgrade_witness VALUES ('preserved');")
+            m2 = Manager(home, bundle=candidate, uv=uv, pixi=pixi, log=m.log)
+            with m2.lock():
+                m2.stop()
+                backup = m2.upgrade()
+                m2.start()
+            assert_thread(m2,email,password,cid)
+            assert (m2.path("data")/"fernet.key").read_bytes()==key
+            assert (m2.path(backup)/"data"/"fernet.key").read_bytes()==key
+            assert (m2.path(backup)/"database.dump").is_file()
+            report = m2.helper("db-check", m2.database())
+            assert not report["missing"] and not report["drift"] and not report["unknown"]
+            assert not m2.state.get("upgrade")
             with m2.lock():
                 m2.uninstall()
             assert not m2.python.exists() and not m2.path("project").exists()
@@ -134,7 +157,8 @@ def main():
             if args.mode=="native":
                 assert not m2.path("pg-data").exists() and not m2.path("pg-runtime").exists()
             assert not m2.exists and not m2.path("data").exists()
-            print("PASS install / TLS / native mock chat / doctor / reopen / stop / rebind / kill / repair / uninstall / reinstall / purge")
+            assert (m2.path(backup)/"database.dump").is_file()  # backups retained even after purge
+            print("PASS install / TLS / native mock chat / doctor / reopen / stop / rebind / kill / repair / backed-up upgrade / uninstall / reinstall / purge")
         finally:
             if m.exists:
                 try:

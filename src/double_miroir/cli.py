@@ -572,6 +572,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
             raise SystemExit("--tls requires --ssl-certfile and --ssl-keyfile")
         kwargs["ssl_certfile"] = cert
         kwargs["ssl_keyfile"] = key
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn and os.environ.get("DM_REQUIRE_DATABASE") == "1":
+        raise SystemExit("Durable DATABASE_URL required")
+    if dsn:
+        from double_miroir.adapters.persistence.postgres import Postgres, migration_status
+        from double_miroir.adapters.persistence.migration_catalog import require_compatible
+        pg = Postgres(dsn)
+        try:
+            require_compatible(migration_status(pg), current=True)
+        finally:
+            pg.close()
     uvicorn.run(create_app(), **kwargs)
     return 0
 
@@ -677,10 +688,18 @@ def cmd_smoke_gemini(_: argparse.Namespace) -> int:
 
 
 def cmd_evals_list(_: argparse.Namespace) -> int:
-    sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]))
-    from evals.harness import load_cases
+    from double_miroir.resources import resource_path, PACKAGE
+    directory = resource_path("evals")
+    if directory == PACKAGE / "_resources" / "evals":
+        from double_miroir._resources.evals.harness import load_cases
+    else:
+        sys.path.insert(0, str(directory.parent))
+        from evals.harness import load_cases
 
-    for case in load_cases():
+    cases = load_cases()
+    if not cases:
+        raise SystemExit("No evaluation cases found; installation incomplete")
+    for case in cases:
         print(f"{case.kind}\t{case.id}\t{case.title}")
     return 0
 

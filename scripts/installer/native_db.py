@@ -18,7 +18,7 @@ import psutil
 from manager_core import InstallError, WINDOWS, linked, clean_env
 
 MAJOR="16"
-TOOLS=("postgres","pg_ctl","initdb","pg_controldata")
+TOOLS=("postgres","pg_ctl","initdb","pg_controldata","pg_dump","pg_restore")
 
 
 def subdir():
