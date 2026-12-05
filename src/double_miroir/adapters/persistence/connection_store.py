@@ -188,6 +188,19 @@ class PostgresConnectionStore:
             ),
         )
 
+    def replace_revision(self, conn: ProviderConnection, *, expected_revision: int) -> bool:
+        rows = self.pg.fetchall(
+            """UPDATE provider_connections SET label=%s,models=%s::jsonb,base_url=%s,
+                 enabled=%s,revision=%s,authenticated=%s,inference_ok=%s,
+                 verified_capabilities=%s::jsonb,api_key_sealed=%s,updated_at=%s
+               WHERE id=%s AND revision=%s RETURNING id""",
+            (conn.label, json.dumps(conn.models), conn.base_url, conn.enabled,
+             conn.revision, conn.authenticated, conn.inference_ok,
+             json.dumps(conn.verified_capabilities), conn.api_key_sealed, conn.updated_at,
+             str(conn.id), expected_revision),
+        )
+        return bool(rows)
+
     def record_probe(self, conn: ProviderConnection, *, expected_revision: int) -> bool:
         """A stale probe cannot restore a revoked key or overwrite configuration."""
         rows = self.pg.fetchall(

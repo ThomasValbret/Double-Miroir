@@ -350,6 +350,8 @@ class ConnectionService:
         include_disabled: bool = True,
         profile_id: UUID | None = None,
     ) -> list[ProviderConnection]:
+        if self._store is not None:
+            self._reload_from_store()
         rows = list(self._items.values())
         if profile_id is not None:
             rows = [c for c in rows if c.profile_id in (None, profile_id)]
@@ -440,6 +442,8 @@ class ConnectionService:
             conn = self.require_owner(connection_id, profile_id=actor, allow_shared=True)
         else:
             conn = self.get(connection_id)
+        previous_revision = conn.revision
+        conn = copy_dataclass(conn, models=list(conn.models), verified_capabilities=dict(conn.verified_capabilities))
         if base_url is not None:
             validate_endpoint_policy(kind=conn.kind, base_url=base_url)
             conn.base_url = base_url.strip()
@@ -462,9 +466,18 @@ class ConnectionService:
             # New secret invalidates prior inference qualification.
             conn.inference_ok = False
             conn.verified_capabilities = {}
+        # Every changed wire identity invalidates the previously verified pack.
+        if base_url is not None or models is not None or enabled is not None:
+            conn.inference_ok = False
+            conn.verified_capabilities = {}
         conn.revision += 1
         conn.updated_at = _utcnow()
-        self._put(conn)
+        if self._store is not None and hasattr(self._store, "replace_revision"):
+            if not self._store.replace_revision(conn, expected_revision=previous_revision):
+                raise DomainError("Connection changed concurrently; reload settings")
+            self._items[conn.id] = conn
+        else:
+            self._put(conn)
         return conn
 
     def disable(self, connection_id: UUID, *, actor: UUID | None = None) -> ProviderConnection:
@@ -584,6 +597,9 @@ class ConnectionService:
                 f"plusieurs connexions « {kind} » — choisissez connection_id explicitement"
             )
         conn = matches[0] if matches else None
+        if conn is None:
+            if kind.startswith("conn:") or any(c.kind == kind for c in self.list()):
+                raise DomainError("No authorized enabled connection for provider")
         if not wire_model and conn and conn.models:
             wire_model = conn.models[0]
         if not wire_model:

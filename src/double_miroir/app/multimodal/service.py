@@ -23,19 +23,25 @@ class MultimodalService:
         asr: StubTranscriptionProvider | None = None,
         tts: StubTTSProvider | None = None,
         voice: VoiceConversationService | None = None,
+        media_store: Any | None = None,
+        object_store: Any | None = None,
     ) -> None:
-        self.images = images or StubImageProvider()
+        self.media_store = media_store
+        self.images = images or StubImageProvider(store=object_store)
         self.asr = asr or StubTranscriptionProvider()
-        self.tts = tts if tts is not None else resolve_tts()
+        self.tts = tts if tts is not None else resolve_tts(store=object_store)
         self.voice = voice or VoiceConversationService(asr=self.asr, tts=self.tts)
         self._media: dict[UUID, MediaArtifact] = {}
 
     def _store(self, artifact: MediaArtifact) -> MediaArtifact:
-        self._media[artifact.id] = artifact
+        if self.media_store is not None:
+            self.media_store.put(artifact)
+        else:
+            self._media[artifact.id] = artifact
         return artifact
 
     def get_media(self, media_id: UUID, *, actor: UUID) -> MediaArtifact:
-        art = self._media.get(media_id)
+        art = self.media_store.get(media_id) if self.media_store is not None else self._media.get(media_id)
         if art is None:
             raise NotFoundError(f"Unknown media artifact {media_id}")
         if art.profile_id != actor:

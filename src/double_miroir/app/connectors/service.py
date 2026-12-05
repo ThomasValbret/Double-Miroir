@@ -42,7 +42,7 @@ class ConnectorService:
         self._syncs: list[ConnectorSyncReceipt] = []
         # Simulated remote item store: connector_id -> list of payload dicts
         self._remote: dict[UUID, list[dict[str, Any]]] = {}
-        self.evidence = evidence or EvidenceRegister()
+        self.evidence = evidence if evidence is not None else EvidenceRegister()
 
     def connect(
         self,

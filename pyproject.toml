@@ -31,6 +31,9 @@ ocr = [
   "pytesseract>=0.3.10",
 ]
 
+semantic-memory = [
+  "sentence-transformers>=3.0,<6",
+]
 
 [project.scripts]
 dm = "double_miroir.cli:main"

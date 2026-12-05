@@ -544,30 +544,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             conn = svc.connections.replace(connection_id, **kwargs)
             from double_miroir.app.connections.materialize import sync_connection_to_gateway
 
-            if conn.enabled:
-                sync_connection_to_gateway(svc.gateway, svc.connections, conn)
-            else:
-                # Keep mocks; only drop kind slot if no other enabled of same kind.
-                others = [
-                    c
-                    for c in svc.connections.list(include_disabled=False)
-                    if c.kind == conn.kind and c.id != conn.id
-                ]
-                if not others and conn.kind not in {
-                    "mock-alpha",
-                    "mock-beta",
-                    "mock-gamma",
-                }:
-                    try:
-                        svc.gateway.mark_unavailable(conn.kind)
-                    except DomainError:
-                        pass
-                from double_miroir.app.connections.materialize import connection_alias
-
-                try:
-                    svc.gateway.unregister(connection_alias(conn.id))
-                except Exception:
-                    pass
+            sync_connection_to_gateway(svc.gateway, svc.connections, conn)
         except (KeyError, ValueError, DomainError) as exc:
             from double_miroir.domain.errors import IsolationError as _Iso
 
@@ -592,8 +569,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             )
             from double_miroir.app.connections.materialize import sync_connection_to_gateway
 
-            if conn.enabled:
-                sync_connection_to_gateway(svc.gateway, svc.connections, conn)
+            sync_connection_to_gateway(svc.gateway, svc.connections, conn)
         except (KeyError, ValueError, DomainError) as exc:
             from double_miroir.domain.errors import IsolationError as _Iso
 
@@ -611,22 +587,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         try:
             sess = _require_session(request, svc)
             conn = svc.connections.disable(connection_id, actor=sess.profile_id)
-            others = [
-                c
-                for c in svc.connections.list(include_disabled=False)
-                if c.kind == conn.kind
-            ]
-            if not others:
-                try:
-                    svc.gateway.mark_unavailable(conn.kind)
-                except DomainError:
-                    pass
-            from double_miroir.app.connections.materialize import connection_alias
-
-            try:
-                svc.gateway.unregister(connection_alias(conn.id))
-            except Exception:
-                pass
+            from double_miroir.app.connections.materialize import sync_connection_to_gateway
+            sync_connection_to_gateway(svc.gateway, svc.connections, conn)
         except DomainError as exc:
             from double_miroir.domain.errors import IsolationError as _Iso
 
@@ -1603,43 +1565,49 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     body = await request.json()
                 except json.JSONDecodeError:
                     body = {}
-            binding = svc.local_folders.get(binding_id, actor=sess.profile_id)
+            count = 0
+
+            def ingest(binding, receipt):
+                if binding.project_id is not None:
+                    svc.workspace.get_project(binding.project_id, actor=sess.profile_id)
+                items = receipt.items
+                nonlocal count
+                count = svc.corpus.ingest_texts(
+                    actor=sess.profile_id,
+                    profile_id=sess.profile_id,
+                    project_id=binding.project_id,
+                    items=items,
+                    source_kind="local",
+                )
+                if body.get("also_upload"):
+                    for item in items:
+                        if item.get("metadata", {}).get("unreadable"):
+                            continue
+                        text = str(item.get("text") or "")
+                        svc.attachments.upload(
+                            actor=sess.profile_id,
+                            profile_id=sess.profile_id,
+                            filename=str(item.get("path") or "local.txt"),
+                            content=text.encode("utf-8"),
+                            content_type="text/plain",
+                            project_id=binding.project_id,
+                            provenance={
+                                "origin": "local-folder",
+                                "binding_id": str(binding.id),
+                                "path": item.get("path"),
+                                "file_id": item.get("file_id"),
+                                "revision": item.get("revision"),
+                            },
+                        )
             cursor = body.get("cursor")
             limit = body.get("limit")
             receipt = svc.local_folders.sync_bounded(
-                binding_id,
-                actor=sess.profile_id,
+                binding_id, actor=sess.profile_id,
                 cursor=str(cursor) if cursor is not None else None,
-                limit=int(limit) if limit is not None else None,
+                limit=min(int(limit), svc.corpus.max_files_per_ingest) if limit is not None else None,
+                consume=ingest,
             )
             items = receipt.items
-            count = svc.corpus.ingest_texts(
-                actor=sess.profile_id,
-                profile_id=sess.profile_id,
-                project_id=binding.project_id,
-                items=items,
-                source_kind="local",
-            )
-            if body.get("also_upload"):
-                for item in items:
-                    if item.get("metadata", {}).get("unreadable"):
-                        continue
-                    text = str(item.get("text") or "")
-                    svc.attachments.upload(
-                        actor=sess.profile_id,
-                        profile_id=sess.profile_id,
-                        filename=str(item.get("path") or "local.txt"),
-                        content=text.encode("utf-8"),
-                        content_type="text/plain",
-                        project_id=binding.project_id,
-                        provenance={
-                            "origin": "local-folder",
-                            "binding_id": str(binding.id),
-                            "path": item.get("path"),
-                            "file_id": item.get("file_id"),
-                            "revision": item.get("revision"),
-                        },
-                    )
         except (ValueError, DomainError) as exc:
             status = 403 if isinstance(exc, IsolationError) else 400
             return _json_error(exc, status)
@@ -1660,12 +1628,21 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         binding_id = UUID(request.path_params["binding_id"])
         try:
             sess = _require_session(request, svc)
-            binding = svc.local_folders.revoke(binding_id, actor=sess.profile_id)
-            revoked = svc.corpus.revoke_source(
-                actor=sess.profile_id,
-                profile_id=sess.profile_id,
-                source_id=str(binding_id),
-                match_prefix=True,
+            revoked = 0
+
+            def revoke_corpus(binding):
+                nonlocal revoked
+                if binding.project_id is not None:
+                    for source in svc.project_sources.list_for_project(actor=sess.profile_id, project_id=binding.project_id):
+                        if source.ref_id == str(binding.id):
+                            svc.project_sources.revoke(source.id, actor=sess.profile_id)
+                revoked = svc.corpus.revoke_source(
+                    actor=sess.profile_id, profile_id=sess.profile_id,
+                    source_id=str(binding.id), match_prefix=True,
+                )
+
+            binding = svc.local_folders.revoke(
+                binding_id, actor=sess.profile_id, consume=revoke_corpus
             )
         except DomainError as exc:
             status = 403 if isinstance(exc, IsolationError) else 404
@@ -1759,6 +1736,14 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             return _json_error(exc, status)
         return JSONResponse(result)
 
+    async def remote_session_list(request: Request) -> Response:
+        try:
+            sess = _require_session(request, svc)
+            rows = svc.remote_connectors.list_sessions(actor=sess.profile_id)
+        except DomainError as exc:
+            return _json_error(exc, 401)
+        return JSONResponse({"sessions": [row.to_dict() for row in rows]})
+
     async def remote_session_open(request: Request) -> Response:
         try:
             sess = _require_session(request, svc)
@@ -1788,15 +1773,10 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     body = await request.json()
                 except json.JSONDecodeError:
                     body = {}
-            result = svc.remote_connectors.sync_session(
-                session_id,
-                actor=sess.profile_id,
-                limit=int(body.get("limit") or 10),
-            )
-            session = svc.remote_connectors.get_session(
-                session_id, actor=sess.profile_id
-            )
-            if result.get("ok") and session.project_id is not None:
+            def ingest(session, result):
+                if session.project_id is None:
+                    return
+                svc.workspace.get_project(session.project_id, actor=sess.profile_id)
                 items = [
                     {
                         "path": d.get("uri") or d.get("id"),
@@ -1820,6 +1800,10 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     items=items,
                     source_kind="remote",
                 )
+            result = svc.remote_connectors.sync_session(
+                session_id, actor=sess.profile_id,
+                limit=int(body.get("limit") or 10), consume=ingest,
+            )
         except (ValueError, DomainError) as exc:
             status = 403 if isinstance(exc, IsolationError) else 400
             return _json_error(exc, status)
@@ -1829,14 +1813,17 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         session_id = UUID(request.path_params["session_id"])
         try:
             sess = _require_session(request, svc)
+            revoked = 0
+
+            def revoke_corpus(session):
+                nonlocal revoked
+                revoked = svc.corpus.revoke_source(
+                    actor=sess.profile_id, profile_id=sess.profile_id,
+                    source_id=str(session.id), match_prefix=True,
+                )
+
             session = svc.remote_connectors.revoke_session(
-                session_id, actor=sess.profile_id
-            )
-            revoked = svc.corpus.revoke_source(
-                actor=sess.profile_id,
-                profile_id=sess.profile_id,
-                source_id=str(session_id),
-                match_prefix=True,
+                session_id, actor=sess.profile_id, consume=revoke_corpus
             )
         except DomainError as exc:
             status = 403 if isinstance(exc, IsolationError) else 404
@@ -2947,6 +2934,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         ),
         Route("/connectors/remote/status", remote_connectors_status, methods=["GET"]),
         Route("/connectors/remote/fetch", remote_connectors_fetch, methods=["POST"]),
+        Route("/connectors/remote/sessions", remote_session_list, methods=["GET"]),
         Route("/connectors/remote/sessions", remote_session_open, methods=["POST"]),
         Route(
             "/connectors/remote/sessions/{session_id}/sync",

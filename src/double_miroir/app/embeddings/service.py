@@ -12,7 +12,7 @@ import os
 import re
 import threading
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Sequence
 from uuid import UUID, uuid4
 
@@ -20,6 +20,7 @@ import httpx
 
 from double_miroir.adapters.providers.gateway import ProviderGateway
 from double_miroir.adapters.persistence.vector_store import VectorStoreStub
+from double_miroir.domain.errors import DomainError
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class EmbeddingResult:
     embedding: list[float]
     dims: int
     stub: bool = False
+    space: str = ""  # connection/revision identity for external vector spaces
 
 
 def _l2_normalize(vec: list[float]) -> list[float]:
@@ -95,12 +97,14 @@ class EmbeddingService:
         default_provider: str | None = None,
         vector_store: VectorStoreStub | None = None,
         call_port: Any | None = None,
+        connections: Any | None = None,
     ) -> None:
         self.gateway = gateway or ProviderGateway()
+        self.connections = connections
         self.default_provider = (
             default_provider
             or os.environ.get("DM_EMBEDDING_PROVIDER")
-            or self._prefer_provider()
+            or "local"
         )
         self.vectors = vector_store or VectorStoreStub()
         self.call_port = call_port
@@ -121,6 +125,7 @@ class EmbeddingService:
         *,
         provider: str | None = None,
         model: str | None = None,
+        connection_id: UUID | None = None,
         run_id: UUID | None = None,
         profile_id: UUID | str | None = None,
         tags: set[str] | None = None,
@@ -129,14 +134,38 @@ class EmbeddingService:
         import time
 
         name = (provider or self.default_provider or "local").strip()
+        conn = None
+        space = ""
+        if self.connections is not None and (connection_id is not None or name not in {"local", "local-semantic", "mock", "hash"}):
+            if profile_id is None:
+                raise DomainError("External embeddings require an authorized profile")
+            try:
+                actor = UUID(str(profile_id))
+            except ValueError as exc:
+                raise DomainError("Invalid embedding profile") from exc
+            conn, name, _ = self.connections.resolve_wire(
+                provider=name, connection_id=connection_id, profile_id=actor
+            )
+            if conn is None:
+                raise DomainError("No authorized embedding connection")
+            space = f"{conn.id}:{conn.revision}"
+        elif connection_id is not None:
+            raise DomainError("Embedding connection authority unavailable")
+        if conn is not None and not model:
+            env_name = {"openai": "OPENAI_EMBEDDING_MODEL", "mistral": "MISTRAL_EMBEDDING_MODEL",
+                        "ollama": "OLLAMA_EMBEDDING_MODEL", "openai-compatible": "OPENAI_COMPAT_EMBEDDING_MODEL",
+                        "gemini": "GEMINI_EMBEDDING_MODEL"}.get(name)
+            model = (os.environ.get(env_name) or None) if env_name else None
         model_key = model or ""
         if name == "local-semantic":
             model_key = (os.environ.get("DM_MEMORY_MODEL_PATH", "") + ":" +
                          os.environ.get("DM_MEMORY_MODEL_REVISION", "1"))
         # Scope query caches too; no cross-profile reuse of memory-derived data.
-        cache_k = content_key(name, model_key, str(profile_id or ""), text, version="embed-v2")
+        cache_k = content_key(name, model_key, space, str(profile_id or ""), text, version="embed-v3")
         cached = EMBED_CACHE.get(cache_k)
         if isinstance(cached, EmbeddingResult):
+            if conn is not None:
+                self.connections.reveal_secret(conn.id, expected_revision=conn.revision)
             return cached
 
         t0 = time.perf_counter()
@@ -144,7 +173,10 @@ class EmbeddingService:
         ok = True
         result: EmbeddingResult | None = None
         try:
-            if name == "local-semantic":
+            if conn is not None:
+                result = self._embed_connection(text, conn, model=model)
+                result = replace(result, space=space)
+            elif name == "local-semantic":
                 result = _local_semantic(text)
             elif name in {"local", "mock", "hash"}:
                 emb = local_hash_embedding(text)
@@ -162,9 +194,7 @@ class EmbeddingService:
                 "openai",
                 "openai-compatible",
                 "ollama",
-                "azure-openai",
                 "mistral",
-                "groq",
             }:
                 result = self._embed_openai_compat(text, provider=name, model=model)
             else:
@@ -181,11 +211,13 @@ class EmbeddingService:
             cache_tags = set(tags or ())
             if profile_id is not None:
                 cache_tags.add(f"profile:{profile_id}")
-            EMBED_CACHE.set(cache_k, result, tags=cache_tags or None)
+            # Never cache an error/missing-credential fallback as a real result.
+            if not result.stub or name in {"local", "mock", "hash"}:
+                EMBED_CACHE.set(cache_k, result, tags=cache_tags or None)
             return result
         except Exception as exc:  # noqa: BLE001
             ok = False
-            err = f"{type(exc).__name__}: {exc}"
+            err = type(exc).__name__
             raise
         finally:
             if self.call_port is not None and (result is not None or not ok):
@@ -223,12 +255,13 @@ class EmbeddingService:
             id=str(memory_id),
             embedding=result.embedding,
             metadata={"text": text[:500], "provider": result.provider, "model": result.model,
-                      "stub": result.stub, **(metadata or {})},
+                      "stub": result.stub, "space": result.space, **(metadata or {})},
             tenant_id=tenant_id,
         )
         self._docs[str(memory_id)] = {
             "provider": result.provider,
             "model": result.model,
+            "space": result.space,
             "stub": result.stub,
             "embedding": result.embedding,
             "tenant_id": tenant_id,
@@ -266,7 +299,7 @@ class EmbeddingService:
         scored: list[tuple[float, dict[str, Any]]] = []
         for doc_id, doc in self._docs.items():
             if (doc["tenant_id"] != tenant_id or doc["provider"] != q.provider
-                    or doc["model"] != q.model or len(doc["embedding"]) != q.dims):
+                    or doc["model"] != q.model or doc.get("space", "") != q.space or len(doc["embedding"]) != q.dims):
                 continue
             score = cosine(q.embedding, doc["embedding"])
             scored.append(
@@ -288,7 +321,57 @@ class EmbeddingService:
         return [row for row in self.vectors.search(q.embedding, tenant_id=tenant_id, limit=limit)
                 if (row.get("metadata") or {}).get("provider") == q.provider
                 and (row.get("metadata") or {}).get("model") == q.model
+                and (row.get("metadata") or {}).get("space", "") == q.space
                 and len(row.get("embedding") or []) == q.dims]
+
+    def _embed_connection(self, text: str, conn: Any, *, model: str | None) -> EmbeddingResult:
+        """One explicitly admitted endpoint; no fallback to another key/model."""
+        defaults = {
+            "openai": ("https://api.openai.com/v1", "text-embedding-3-small"),
+            "mistral": ("https://api.mistral.ai/v1", "mistral-embed"),
+            "ollama": ("http://127.0.0.1:11434/v1", "nomic-embed-text"),
+            "openai-compatible": ("", ""),
+            "gemini": ("https://generativelanguage.googleapis.com/v1beta", "gemini-embedding-001"),
+        }
+        if conn.kind not in defaults:
+            raise DomainError("Embeddings unsupported for this connection kind")
+        default_base, default_model = defaults[conn.kind]
+        base = (conn.base_url or default_base).rstrip("/")
+        model_env = {"openai": "OPENAI_EMBEDDING_MODEL", "mistral": "MISTRAL_EMBEDDING_MODEL",
+                     "ollama": "OLLAMA_EMBEDDING_MODEL", "openai-compatible": "OPENAI_COMPAT_EMBEDDING_MODEL",
+                     "gemini": "GEMINI_EMBEDDING_MODEL"}
+        wire = (model or os.environ.get(model_env[conn.kind]) or default_model).strip()
+        if not base or not wire:
+            raise DomainError("Explicit embedding model and endpoint required")
+        key = self.connections.reveal_secret(conn.id, expected_revision=conn.revision)
+        if not key and conn.kind != "ollama":
+            raise DomainError("Missing embedding credentials")
+        if conn.kind == "gemini":
+            # Use header authentication, not a secret-bearing URL.
+            headers = {"x-goog-api-key": key}
+            path = f"{base}/models/{wire.removeprefix('models/')}:embedContent"
+            body = {"model": f"models/{wire.removeprefix('models/')}", "content": {"parts": [{"text": text}]}}
+        else:
+            headers = {"Authorization": f"Bearer {key or 'ollama'}"}
+            path = f"{base}/embeddings"
+            body = {"model": wire, "input": text}
+        with httpx.Client(timeout=60.0, follow_redirects=False) as client:
+            response = client.post(path, headers=headers, json=body)
+        if not 200 <= response.status_code < 300:
+            raise DomainError(f"Embedding request failed (HTTP {response.status_code})")
+        try:
+            data = response.json()
+            values = (data["embedding"]["values"] if conn.kind == "gemini"
+                      else data["data"][0]["embedding"])
+            vector = [float(v) for v in values]
+        except (ValueError, KeyError, TypeError, IndexError) as exc:
+            raise DomainError("Invalid embedding response") from exc
+        if not vector or not all(math.isfinite(v) for v in vector) or not any(vector):
+            raise DomainError("Invalid embedding vector")
+        # A concurrent rotation/revocation invalidates the response too.
+        self.connections.reveal_secret(conn.id, expected_revision=conn.revision)
+        return EmbeddingResult(id=str(uuid4()), provider=conn.kind, model=wire,
+                               embedding=_l2_normalize(vector), dims=len(vector))
 
     def _embed_gemini(self, text: str, *, model: str | None) -> EmbeddingResult:
         api_key = (
@@ -365,6 +448,10 @@ class EmbeddingService:
             base = (os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
             key = (os.environ.get("OPENAI_API_KEY") or "").strip()
             model_name = model or os.environ.get("OPENAI_EMBEDDING_MODEL") or "text-embedding-3-small"
+        elif provider == "mistral":
+            base = (os.environ.get("MISTRAL_BASE_URL") or "https://api.mistral.ai/v1").rstrip("/")
+            key = (os.environ.get("MISTRAL_API_KEY") or "").strip()
+            model_name = model or os.environ.get("MISTRAL_EMBEDDING_MODEL") or "mistral-embed"
         else:
             base = (os.environ.get("OPENAI_COMPAT_BASE_URL") or "").rstrip("/")
             key = (os.environ.get("OPENAI_COMPAT_API_KEY") or "").strip()
