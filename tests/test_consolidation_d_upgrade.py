@@ -105,3 +105,11 @@ def test_edited_historical_sql_refuses_before_backup(tmp_path, monkeypatch):
     with m.lock(), pytest.raises(InstallError, match="historique modifiée"):
         m.upgrade()
     assert m.state["release"] == "old"
+
+
+def test_libpq_backup_environment_keeps_credentials_out_of_command():
+    env = upgrade.libpq_env("postgresql://u:p%40ss@remote.example:5433/db%20name?sslmode=verify-full&sslrootcert=%2Ftmp%2Fca.pem", {})
+    assert env["PGDATABASE"] == "db name"
+    assert env["PGUSER"] == "u" and env["PGPASSWORD"] == "p@ss"
+    assert env["PGHOST"] == "remote.example" and env["PGPORT"] == "5433"
+    assert env["PGSSLMODE"] == "verify-full" and env["PGSSLROOTCERT"] == "/tmp/ca.pem"
