@@ -677,8 +677,13 @@ def cmd_smoke_gemini(_: argparse.Namespace) -> int:
 
 
 def cmd_evals_list(_: argparse.Namespace) -> int:
-    sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]))
-    from evals.harness import load_cases
+    from double_miroir.resources import resource_path, PACKAGE
+    directory = resource_path("evals")
+    if directory == PACKAGE / "_resources" / "evals":
+        from double_miroir._resources.evals.harness import load_cases
+    else:
+        sys.path.insert(0, str(directory.parent))
+        from evals.harness import load_cases
 
     for case in load_cases():
         print(f"{case.kind}\t{case.id}\t{case.title}")
