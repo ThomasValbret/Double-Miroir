@@ -52,6 +52,8 @@ def compose_service(
     from double_miroir.adapters.persistence.artifact_store import PostgresArtifactStore
     from double_miroir.adapters.persistence.attachment_store import PostgresAttachmentStore
     from double_miroir.adapters.persistence.connection_store import PostgresConnectionStore
+    from double_miroir.adapters.persistence.connector_runtime_store import PostgresConnectorRuntimeStore
+    from double_miroir.app.connectors import LocalFolderConnector, RemoteConnectorHub
     from double_miroir.adapters.persistence.corpus_store import PostgresCorpusStore
     from double_miroir.adapters.persistence.research_store import PostgresEvidenceRegister, PostgresWorkerStore
     from double_miroir.app.tools.builtin import build_read_tool_stack
@@ -64,6 +66,7 @@ def compose_service(
     from double_miroir.app.artifacts.manager import ArtifactManager
     from double_miroir.app.attachments import AttachmentService
     from double_miroir.app.connections.materialize import sync_connection_to_gateway
+    from double_miroir.domain.errors import DomainError
     from double_miroir.app.corpus import CorpusService
     from double_miroir.app.projects import ProjectSourcesService
 
@@ -74,7 +77,7 @@ def compose_service(
     attachment_store = PostgresAttachmentStore(pg)
     project_source_store = PostgresProjectSourceStore(pg)
     corpus_store = PostgresCorpusStore(pg)
-    data_root = Path(os.environ.get("DM_DATA_ROOT") or ".dm-data")
+    data_root = Path(os.environ.get("DM_DATA_ROOT") or ".dm-data").expanduser().resolve()
     object_store = LocalObjectStore(root=data_root / "objects")
     attachments = AttachmentService(
         store=attachment_store,
@@ -116,6 +119,8 @@ def compose_service(
         "attachments": attachments,
         "corpus": corpus,
         "project_sources": project_sources,
+        "local_folders": LocalFolderConnector(data_root=data_root, state_store=PostgresConnectorRuntimeStore(pg, "local-folder")),
+        "remote_connectors": RemoteConnectorHub(state_store=PostgresConnectorRuntimeStore(pg, "remote-session")),
         "artifacts": artifacts,
         "tools": build_read_tool_stack(evidence=PostgresEvidenceRegister(pg),
                                        workers=PostgresWorkerStore(pg),
@@ -131,9 +136,19 @@ def compose_service(
         "corpus": "postgres",
         "research": "postgres",
         "evidence": "postgres",
+        "local_folders": "postgres",
+        "remote_sessions": "postgres",
         "data_root": str(data_root),
     }
     # Re-materialize durable connections into the gateway (A≠B aliases).
-    for conn in connections.list(include_disabled=False):
-        sync_connection_to_gateway(svc.gateway, connections, conn)
+    kinds = {}
+    for conn in connections.list():
+        kinds.setdefault(conn.kind, conn)
+    for conn in kinds.values():
+        try:
+            sync_connection_to_gateway(svc.gateway, connections, conn)
+        except DomainError:
+            # Keep the application repairable; reconciliation already removed
+            # invalid transports and logged the reason without credentials.
+            continue
     return svc
