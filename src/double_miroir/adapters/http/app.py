@@ -544,30 +544,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             conn = svc.connections.replace(connection_id, **kwargs)
             from double_miroir.app.connections.materialize import sync_connection_to_gateway
 
-            if conn.enabled:
-                sync_connection_to_gateway(svc.gateway, svc.connections, conn)
-            else:
-                # Keep mocks; only drop kind slot if no other enabled of same kind.
-                others = [
-                    c
-                    for c in svc.connections.list(include_disabled=False)
-                    if c.kind == conn.kind and c.id != conn.id
-                ]
-                if not others and conn.kind not in {
-                    "mock-alpha",
-                    "mock-beta",
-                    "mock-gamma",
-                }:
-                    try:
-                        svc.gateway.mark_unavailable(conn.kind)
-                    except DomainError:
-                        pass
-                from double_miroir.app.connections.materialize import connection_alias
-
-                try:
-                    svc.gateway.unregister(connection_alias(conn.id))
-                except Exception:
-                    pass
+            sync_connection_to_gateway(svc.gateway, svc.connections, conn)
         except (KeyError, ValueError, DomainError) as exc:
             from double_miroir.domain.errors import IsolationError as _Iso
 
@@ -592,8 +569,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             )
             from double_miroir.app.connections.materialize import sync_connection_to_gateway
 
-            if conn.enabled:
-                sync_connection_to_gateway(svc.gateway, svc.connections, conn)
+            sync_connection_to_gateway(svc.gateway, svc.connections, conn)
         except (KeyError, ValueError, DomainError) as exc:
             from double_miroir.domain.errors import IsolationError as _Iso
 
@@ -611,22 +587,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         try:
             sess = _require_session(request, svc)
             conn = svc.connections.disable(connection_id, actor=sess.profile_id)
-            others = [
-                c
-                for c in svc.connections.list(include_disabled=False)
-                if c.kind == conn.kind
-            ]
-            if not others:
-                try:
-                    svc.gateway.mark_unavailable(conn.kind)
-                except DomainError:
-                    pass
-            from double_miroir.app.connections.materialize import connection_alias
-
-            try:
-                svc.gateway.unregister(connection_alias(conn.id))
-            except Exception:
-                pass
+            from double_miroir.app.connections.materialize import sync_connection_to_gateway
+            sync_connection_to_gateway(svc.gateway, svc.connections, conn)
         except DomainError as exc:
             from double_miroir.domain.errors import IsolationError as _Iso
 
