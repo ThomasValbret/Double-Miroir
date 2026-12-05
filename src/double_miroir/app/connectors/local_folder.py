@@ -453,7 +453,7 @@ class LocalFolderConnector:
     def _authorize_root(self, root: str, *, create: bool = True) -> Path:
         candidate = Path(root).expanduser().resolve()
         for allowed in self.allowed_roots:
-            allowed_path = Path(allowed).resolve()
+            allowed_path = Path(allowed)  # canonical path captured at construction
             try:
                 candidate.relative_to(allowed_path)
                 if create:
