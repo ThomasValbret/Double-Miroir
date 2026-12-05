@@ -267,7 +267,8 @@ class CallPort:
             result = provider.complete(request)
         except Exception as exc:  # noqa: BLE001 — recorded then re-raised
             ok = False
-            err = f"{type(exc).__name__}: {exc}"
+            err = (type(exc).__name__ if phase == "settings.provider_probe"
+                   else f"{type(exc).__name__}: {exc}")
             raise
         finally:
             latency = (time.perf_counter() - t0) * 1000.0

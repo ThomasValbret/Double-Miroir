@@ -144,38 +144,81 @@ def new_session_token() -> str:
     return secrets.token_urlsafe(32)
 
 
-def ensure_fernet_key() -> bytes:
-    """Symmetric key for wrapping provider API keys at rest.
+def ensure_fernet_key(*, require_existing: bool = False, durable: bool = False) -> bytes:
+    """Load or publish a complete private key without replacing a concurrent key.
 
-    Order: ``DM_FERNET_KEY`` env → durable file under ``DM_DATA_ROOT``
-    (created once per instance) → ephemeral process key for demos without
-    a data root. Never log the key value.
+    Existing ciphertext requires the original key, never a new random one.
+    Preserve the historic deterministic derivation for explicitly configured
+    non-Fernet environment values; on-disk keys must be valid Fernet keys.
     """
+    from pathlib import Path
+    import stat
+    import tempfile
+    from cryptography.fernet import Fernet
+
     raw = os.environ.get("DM_FERNET_KEY", "").strip()
     if raw:
-        return raw.encode("utf-8")
+        key = raw.encode("utf-8")
+        try:
+            Fernet(key)
+        except (ValueError, TypeError):
+            key = base64.urlsafe_b64encode(hashlib.sha256(key).digest())
+        return key
 
     data_root = os.environ.get("DM_DATA_ROOT", "").strip()
-    if not data_root and os.environ.get("DATABASE_URL", "").strip():
+    if not data_root and (durable or os.environ.get("DATABASE_URL", "").strip()):
         data_root = ".dm-data"
-    if data_root:
-        from pathlib import Path
+    if not data_root:
+        if require_existing:
+            raise RuntimeError("Original provider encryption key required")
+        return base64.urlsafe_b64encode(secrets.token_bytes(32))
 
-        root = Path(data_root)
-        root.mkdir(parents=True, exist_ok=True)
-        key_path = root / "fernet.key"
-        if key_path.is_file():
-            stored = key_path.read_text(encoding="ascii").strip()
-            if stored:
-                return stored.encode("utf-8")
-        generated = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
-        # Restrictive perms when the OS supports them.
-        key_path.write_text(generated + "\n", encoding="ascii")
+    root = Path(data_root)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    key_path = root / "fernet.key"
+
+    def read_key() -> bytes:
+        if key_path.is_symlink():
+            raise RuntimeError("Provider key must not be a symbolic link")
+        fd = os.open(key_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
+                     getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise RuntimeError("Provider key must be a regular file")
+            if os.name == "posix":
+                os.fchmod(stream.fileno(), 0o600)
+            key = stream.read(4096).strip()
         try:
-            os.chmod(key_path, 0o600)
-        except OSError:
-            pass
-        return generated.encode("utf-8")
+            Fernet(key)
+        except (ValueError, TypeError):
+            raise RuntimeError("Invalid provider encryption key; restore original") from None
+        return key
 
-    # Ephemeral process key for in-memory demos / unit tests (no durable store).
-    return base64.urlsafe_b64encode(secrets.token_bytes(32))
+    try:
+        return read_key()
+    except FileNotFoundError:
+        if require_existing:
+            raise RuntimeError("Original provider encryption key required") from None
+    generated = Fernet.generate_key()
+    fd, temp_name = tempfile.mkstemp(prefix=".fernet-", dir=root)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(generated + b"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Atomic no-clobber publication: the winner is always read back.
+        # Hard links work on POSIX and NTFS. Unsupported filesystems fail
+        # closed rather than replacing an already published key.
+        try:
+            os.link(temp_name, key_path)
+        except FileExistsError:
+            pass
+        if os.name == "posix":
+            directory = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        return read_key()
+    finally:
+        os.unlink(temp_name)

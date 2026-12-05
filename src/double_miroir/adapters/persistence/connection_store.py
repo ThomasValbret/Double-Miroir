@@ -188,6 +188,18 @@ class PostgresConnectionStore:
             ),
         )
 
+    def record_probe(self, conn: ProviderConnection, *, expected_revision: int) -> bool:
+        """A stale probe cannot restore a revoked key or overwrite configuration."""
+        rows = self.pg.fetchall(
+            """UPDATE provider_connections
+               SET inference_ok = %s, verified_capabilities = %s::jsonb, updated_at = %s
+               WHERE id = %s AND revision = %s AND enabled
+               RETURNING id""",
+            (conn.inference_ok, json.dumps(conn.verified_capabilities), conn.updated_at,
+             str(conn.id), expected_revision),
+        )
+        return bool(rows)
+
     def delete(self, connection_id: UUID) -> None:
         self.pg.execute(
             "DELETE FROM provider_connections WHERE id = %s",

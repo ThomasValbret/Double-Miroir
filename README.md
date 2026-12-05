@@ -30,7 +30,7 @@ Ce script :
 2. copie `.env.example` → `.env` si besoin ;
 3. utilise le `DATABASE_URL` explicite (PostgreSQL natif/externe), ou démarre PostgreSQL via Docker Compose en mode auto sans DSN ;
 4. applique `db/migrations/*.sql` (`dm migrate`) ;
-5. seed un admin minimal (`dm seed-admin`) ;
+5. initialise un administrateur sans mot de passe par défaut (`dm seed-admin`) ; un compte administrateur existant est conservé ;
 6. génère un certificat TLS local ;
 7. démarre `dm serve --tls` (UI sur HTTPS).
 
@@ -49,6 +49,8 @@ export DATABASE_URL=postgresql:///double_miroir
 
 Pour une ancienne installation Docker dont `.env` contient le DSN par défaut, utilisez `DM_INSTALL_DB_MODE=docker ./scripts/install.sh`. Un DSN personnalisé ne peut pas être remplacé par le mode Docker.
 
+Pour une installation non interactive, fournir `DM_ADMIN_PASSWORD` via l'environnement. Les relances ne changent pas le mot de passe d'un administrateur existant. Sauvegarder la base et `.dm-data/fernet.key` ensemble (ou conserver la valeur de `DM_FERNET_KEY`) : une clé manquante ou incompatible avec les connexions chiffrées bloque le démarrage.
+
 ### Manuel
 
 ```bash
@@ -58,7 +60,7 @@ cp .env.example .env
 docker compose up -d db
 export DATABASE_URL=postgresql://double_miroir:double_miroir@localhost:5432/double_miroir
 dm migrate
-dm seed-admin --email admin@localhost --password 'change-me-now'
+dm seed-admin --email admin@localhost  # prompt initial masqué (12 caractères minimum)
 openssl req -x509 -newkey rsa:2048 -nodes -keyout .dm-data/certs/key.pem \
   -out .dm-data/certs/cert.pem -days 365 -subj '/CN=localhost'
 dm serve --host 127.0.0.1 --port 8443 --tls \

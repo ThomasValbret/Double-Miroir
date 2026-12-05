@@ -10,7 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace as copy_dataclass
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -41,8 +41,8 @@ def _fernet() -> Fernet:
 class SecretBox:
     """Symmetric wrap for API keys — never log plaintext."""
 
-    def __init__(self) -> None:
-        self._f = _fernet()
+    def __init__(self, *, key: bytes | None = None) -> None:
+        self._f = Fernet(key) if key is not None else _fernet()
 
     def seal(self, plaintext: str) -> str:
         if not plaintext:
@@ -244,10 +244,7 @@ class ConnectionService:
     def _reload_from_store(self) -> None:
         if self._store is None:
             return
-        try:
-            rows = self._store.list_all()
-        except Exception:
-            return
+        rows = self._store.list_all()
         self._items = {c.id: c for c in rows}
 
     def bootstrap_from_env(self) -> list[ProviderConnection]:
@@ -488,12 +485,17 @@ class ConnectionService:
             raise DomainError("api_key requis pour renouveler")
         return self.replace(connection_id, api_key=api_key.strip(), actor=actor)
 
-    def reveal_secret(self, connection_id: UUID, *, actor: UUID | None = None) -> str:
+    def reveal_secret(
+        self, connection_id: UUID, *, actor: UUID | None = None,
+        expected_revision: int | None = None,
+    ) -> str:
         """Server-only — never put in HTTP responses."""
         if actor is not None:
             conn = self.require_owner(connection_id, profile_id=actor, allow_shared=True)
         else:
             conn = self.get(connection_id)
+        if expected_revision is not None and (conn.revision != expected_revision or not conn.enabled):
+            raise DomainError("connection changed before materialization")
         return self._box.open(conn.api_key_sealed) if conn.api_key_sealed else ""
 
     def mark_inference(
@@ -505,11 +507,16 @@ class ConnectionService:
         actor: UUID | None = None,
         model: str = "",
         probe_kind: str = "text_inference",
+        expected_revision: int | None = None,
     ) -> ProviderConnection:
         if actor is not None:
             conn = self.require_owner(connection_id, profile_id=actor, allow_shared=True)
         else:
             conn = self.get(connection_id)
+        if not conn.enabled or (expected_revision is not None and conn.revision != expected_revision):
+            raise DomainError("connection changed during probe")
+        revision = conn.revision
+        conn = copy_dataclass(conn)
         conn.inference_ok = bool(ok)
         if ok and capabilities is not None:
             model_eff = (model or (conn.models[0] if conn.models else "")).strip()
@@ -532,7 +539,12 @@ class ConnectionService:
                 "last_probe_kind": probe_kind,
             }
         conn.updated_at = _utcnow()
-        self._put(conn)
+        if self._store is not None and hasattr(self._store, "record_probe"):
+            if not self._store.record_probe(conn, expected_revision=revision):
+                raise DomainError("connection changed during probe")
+            self._items[conn.id] = conn
+        else:
+            self._put(conn)
         return conn
 
     def resolve_wire(

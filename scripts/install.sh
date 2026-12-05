@@ -38,7 +38,7 @@ set +a
 if [[ -n "$inherited_dsn" ]]; then
   export DATABASE_URL="$inherited_dsn"
 fi
-export DM_ALLOW_PLAIN_PASSWORD="${DM_ALLOW_PLAIN_PASSWORD:-1}"
+export DM_ALLOW_PLAIN_PASSWORD="${DM_ALLOW_PLAIN_PASSWORD:-0}"
 default_dsn="postgresql://double_miroir:double_miroir@localhost:5432/double_miroir"
 mode="${DM_INSTALL_DB_MODE:-auto}"
 if [[ "$mode" == auto ]]; then
@@ -104,7 +104,7 @@ if ! dm migrate; then
   exit 1
 fi
 echo "==> Seeding admin"
-dm seed-admin --email "${DM_ADMIN_EMAIL:-admin@localhost}" --password "${DM_ADMIN_PASSWORD:-change-me-now}"
+dm seed-admin --email "${DM_ADMIN_EMAIL:-admin@localhost}"
 
 CERT_DIR="${DM_CERT_DIR:-$ROOT/.dm-data/certs}"
 mkdir -p "$CERT_DIR"
@@ -125,7 +125,7 @@ fi
 HOST="${DM_HOST:-127.0.0.1}"
 PORT="${DM_PORT:-8443}"
 echo "==> Starting TLS server on https://${HOST}:${PORT}"
-echo "    Admin: ${DM_ADMIN_EMAIL:-admin@localhost} / (password from DM_ADMIN_PASSWORD or change-me-now)"
+echo "    Admin: ${DM_ADMIN_EMAIL:-admin@localhost} / (existing password or the one chosen during bootstrap)"
 echo "    UI: open the URL, accept the self-signed cert, login."
 export DM_TLS=1
 exec dm serve --host "$HOST" --port "$PORT" --tls \

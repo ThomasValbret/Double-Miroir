@@ -94,7 +94,7 @@ def main():
         result={"ok":True}
     elif args.action=="seed":
         # No password argument, log or persisted installer state. Never reuse
-        # seed-admin's existing-account password-reset behavior during repair.
+        # bootstrap during repair; never reset existing identities.
         value=json.load(sys.stdin)
         import psycopg
         with psycopg.connect(os.environ["DATABASE_URL"],autocommit=True) as conn:

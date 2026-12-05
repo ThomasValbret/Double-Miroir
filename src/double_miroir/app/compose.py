@@ -90,7 +90,19 @@ def compose_service(
     workspace = WorkspaceStore(chat_store=store)
     journal = EventJournal(store=PostgresJournalStore(store))
     orchestrator = RunOrchestrator(journal=journal, chat_store=store)
-    connections = ConnectionService(store=PostgresConnectionStore(pg))
+    from double_miroir.app.auth.crypto import ensure_fernet_key
+    from double_miroir.app.connections.service import SecretBox
+
+    connection_store = PostgresConnectionStore(pg)
+    existing = connection_store.list_all()
+    encrypted = [row for row in existing if row.api_key_sealed]
+    # Explicit database_url is durable even when DATABASE_URL is not exported.
+    box = SecretBox(key=ensure_fernet_key(require_existing=bool(encrypted), durable=True))
+    for row in encrypted:
+        # Validate all existing ciphertext (including disabled connections)
+        # before bootstrap can write a new connection using a different key.
+        box.open(row.api_key_sealed)
+    connections = ConnectionService(store=connection_store, box=box)
     connections.bootstrap_from_env()
     kwargs = {
         "auth": auth,
