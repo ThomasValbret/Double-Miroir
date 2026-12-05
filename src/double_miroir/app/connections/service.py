@@ -350,6 +350,8 @@ class ConnectionService:
         include_disabled: bool = True,
         profile_id: UUID | None = None,
     ) -> list[ProviderConnection]:
+        if self._store is not None:
+            self._reload_from_store()
         rows = list(self._items.values())
         if profile_id is not None:
             rows = [c for c in rows if c.profile_id in (None, profile_id)]
@@ -584,6 +586,9 @@ class ConnectionService:
                 f"plusieurs connexions « {kind} » — choisissez connection_id explicitement"
             )
         conn = matches[0] if matches else None
+        if conn is None:
+            if kind.startswith("conn:") or any(c.kind == kind for c in self.list()):
+                raise DomainError("No authorized enabled connection for provider")
         if not wire_model and conn and conn.models:
             wire_model = conn.models[0]
         if not wire_model:
