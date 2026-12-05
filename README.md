@@ -5,9 +5,11 @@ Durable **agentic execution** platform (Python modular monolith) with a single R
 ## Installateur graphique (Windows et Linux)
 
 Voir [Installation et maintenance](docs/desktop_installer.md). Le gestionnaire
-natif embarque le code du commit et uv, installe Python 3.12 et les dépendances
-dans un répertoire privé, démarre une base PostgreSQL persistante (Docker local
-ou base externe dédiée) et le serveur HTTPS. Adresse et port configurables,
+natif embarque le code du commit, uv et Pixi, installe Python 3.12 et les dépendances
+dans un répertoire privé, démarre une base PostgreSQL persistante et le serveur HTTPS.
+Installation Docker/WSL automatisée sur consentement ; secours PostgreSQL privé
+sans Docker ni privilèges système ou base externe dédiée. Aucun basculement
+sur une base vide après la première écriture possible. Adresse et port configurables,
 arrêt/kill, Docteur, réparation et désinstallation avec conservation des données
 par défaut. Builds Windows x64, Linux x64 et ARM64 dans le workflow
 `Desktop installers`. L'exécution isolée de code sur Windows natif reste

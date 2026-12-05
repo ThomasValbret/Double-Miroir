@@ -464,18 +464,19 @@ class Manager:
     def wait_database(self, dsn):
         deadline=time.monotonic()+120
         while time.monotonic()<deadline:
+            native=self.state["db_mode"]=="native"
             try:
-                if self.state["db_mode"]=="native":
-                    result=self.helper("native-ping",dsn,timeout=10)
-                    s=self.state
-                    if (result["system_id"]!=s["native_system_id"] or
-                            result["port"]!=s["native_port"] or
-                            result["listen"]!="127.0.0.1"):
-                        raise InstallError("La base jointe ne correspond pas au cluster privé.")
-                    return result
-                return self.helper("db-ping",dsn,timeout=10)
+                result=self.helper("native-ping" if native else "db-ping",dsn,timeout=10)
             except InstallError:
                 time.sleep(2)
+                continue
+            if native:
+                s=self.state
+                if (result["system_id"]!=s["native_system_id"] or
+                        result["port"]!=s["native_port"] or
+                        result["listen"]!="127.0.0.1"):
+                    raise InstallError("La base jointe ne correspond pas au cluster privé.")
+            return result
         raise InstallError("PostgreSQL ne répond pas avec les identifiants configurés.")
 
     def remove_dir(self,name):
@@ -491,11 +492,15 @@ class Manager:
         s=self.state
         digest=file_hash(self.bundle)
         if s["release"] not in {None,digest}:
-            raise InstallError("Ce paquet est d'une autre version. Mise à niveau non automatique : utiliser le paquet de l'installation.")
-        if s["release"] is None:
-            s["release"]=digest
+            if not self.can_switch_backend():
+                raise InstallError("Ce paquet est d'une autre version. Mise à niveau non automatique : utiliser le paquet de l'installation.")
+            # Recover a failed pre-database installation using a newer bundle.
+            # No upgrade across a persistent database boundary.
+            rebuild=True
+        if s["release"]!=digest:
+            s["release"]=digest;s["project_digest"]=None
             self.save(s)
-        if rebuild or not self.server_script.is_file():
+        if rebuild or s.get("project_digest")!=digest or not self.server_script.is_file():
             stage_name="project-stage"
             self.remove_dir(stage_name)
             stage=self.path(stage_name)
@@ -503,6 +508,7 @@ class Manager:
                 safe_extract(self.bundle,stage)
                 self.remove_dir("project")
                 stage.rename(self.path("project"))
+                s=self.state;s["project_digest"]=digest;self.save(s)
             finally:
                 self.remove_dir(stage_name)
         if rebuild:
