@@ -285,42 +285,56 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         When connection_id is set, materialize that connection (A≠B).
         """
         from double_miroir.adapters.providers.base import CompletionRequest
-        from double_miroir.adapters.providers.required import describe_missing, missing_env_for
+        from double_miroir.adapters.providers.required import missing_env_for
 
-        try:
-            body = await request.json()
-        except Exception:  # noqa: BLE001
-            body = {}
-        name = str((body or {}).get("provider") or "").strip()
-        model = str((body or {}).get("model") or "").strip()
-        connection_id = body.get("connection_id")
-        actor = None
+        # Authorize before parsing the request, resolving credentials or any I/O
+        # to a provider. Application API tokens do not grant this SPA privilege.
         try:
             sess = _require_session(request, svc)
-            actor = sess.profile_id
         except DomainError:
-            actor = None
-        conn = None
-        if connection_id:
-            try:
-                if actor is not None:
-                    conn = svc.connections.require_owner(
-                        UUID(str(connection_id)),
-                        profile_id=actor,
-                        allow_shared=True,
-                    )
-                else:
-                    conn = svc.connections.get(UUID(str(connection_id)))
-                name = conn.kind
-                if not model and conn.models:
-                    model = conn.models[0]
-            except DomainError as exc:
-                return JSONResponse(
-                    {"ok": False, "error": str(exc), "inference": False},
-                    status_code=400,
+            return _json_error(IsolationError("authentication required"), 401)
+        actor = sess.profile_id
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("object required")
+            name = str(body.get("provider") or "").strip()
+            model = str(body.get("model") or "").strip()
+            connection_id = body.get("connection_id")
+            conn = None
+            if connection_id:
+                conn = svc.connections.require_owner(
+                    UUID(str(connection_id)), profile_id=actor, allow_shared=True
                 )
-        if not name:
-            return _json_error(DomainError("provider required"), 400)
+            elif name not in {"mock-alpha", "mock-beta", "mock-gamma"}:
+                # A global gateway kind/alias is not an authorization grant.
+                candidates = [
+                    item for item in svc.connections.list(
+                        include_disabled=False, profile_id=actor
+                    ) if item.kind == name
+                ]
+                if len(candidates) != 1:
+                    raise DomainError("Select an enabled connection explicitly")
+                conn = svc.connections.require_owner(
+                    candidates[0].id, profile_id=actor, allow_shared=True
+                )
+            if conn is not None:
+                if not conn.enabled:
+                    raise DomainError("connexion désactivée")
+                connection_id = conn.id
+                name = conn.kind
+                model = model or (conn.models[0] if conn.models else "")
+                if model not in conn.models:
+                    raise DomainError("model not configured on connection")
+            elif not name:
+                raise DomainError("provider required")
+        except IsolationError:
+            return _json_error(IsolationError("connection access denied"), 403)
+        except (ValueError, DomainError):
+            return JSONResponse(
+                {"ok": False, "error": "Invalid or unavailable provider connection",
+                 "inference": False}, status_code=400
+            )
         missing = missing_env_for(name)
         try:
             if conn is not None:
@@ -328,33 +342,28 @@ def create_app(service: ConversationService | None = None) -> Starlette:
 
                 prov = materialize_provider(svc.connections, conn, model=model)
             else:
-                prov = (
-                    svc.gateway.resolve(name, model=model)
-                    if model
-                    else svc.gateway.get(name)
-                )
-        except DomainError as exc:
-            msg = describe_missing(name) if missing else str(exc)
+                if not svc.gateway.is_available(name):
+                    raise DomainError("provider unavailable")
+                prov = svc.gateway.resolve(name, model=model) if model else svc.gateway.get(name)
+        except DomainError:
             return JSONResponse(
-                {
-                    "ok": False,
-                    "provider": name,
-                    "registered": False,
-                    "missing_env": list(missing),
-                    "inference": False,
-                    "error": msg,
-                },
+                {"ok": False, "provider": name, "registered": False,
+                 "missing_env": list(missing), "inference": False,
+                 "error": "Provider unavailable or invalid configuration"},
                 status_code=400,
             )
         pack = prov.pack
         # Require a real completion — pack presence alone is not success (Lot 2).
         try:
-            result = prov.complete(
+            result, _record = svc.call_port.complete(
+                prov,
                 CompletionRequest(
                     messages=[{"role": "user", "content": "ping"}],
                     temperature=0.0,
                     max_tokens=8,
-                )
+                ),
+                phase="settings.provider_probe",
+                kind="aux",
             )
             text = (result.text or "").strip()
             if not text and not result.finish_reason:
@@ -376,7 +385,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     "endpoint": getattr(prov, "base_url", "") or (conn.base_url if conn else ""),
                     "registered": True,
                     "inference": False,
-                    "error": f"Inférence échouée: {exc}",
+                    "error": f"Inférence échouée: {type(exc).__name__}",
                 },
                 status_code=400,
             )
