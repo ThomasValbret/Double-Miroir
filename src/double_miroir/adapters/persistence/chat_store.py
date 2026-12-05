@@ -44,6 +44,30 @@ class PostgresChatStore:
 
     # --- accounts / profiles / sessions -------------------------------------
 
+    def create_auth_identity(
+        self, account: Account, profile: Profile, *, password_hash: str, is_admin: bool
+    ) -> tuple[Account, Profile]:
+        """Create a new identity atomically; an email race cannot reset a password."""
+        from double_miroir.domain.errors import DomainError
+
+        with self.pg._lock, self.pg._conn.transaction(), self.pg._conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO accounts (id, email, password_hash, password_algo, is_admin)
+                   VALUES (%s, %s, %s, 'scrypt', %s)
+                   ON CONFLICT (email) DO NOTHING RETURNING id""",
+                (str(account.id), account.email, password_hash, is_admin),
+            )
+            if cur.fetchone() is None:
+                raise DomainError("email already registered")
+            cur.execute(
+                """INSERT INTO profiles
+                   (id, account_id, display_name, instructions, instructions_version, generation_ceiling)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                (str(profile.id), str(account.id), profile.display_name, profile.instructions,
+                 profile.instructions_version, profile.generation_ceiling),
+            )
+        return account, profile
+
     def upsert_account(
         self,
         account: Account,
