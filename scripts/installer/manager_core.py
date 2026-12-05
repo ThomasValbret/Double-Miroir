@@ -253,7 +253,7 @@ class Manager:
         state = {"schema":SCHEMA,"id":uuid4().hex,"host":host,"port":port,
                  "db_mode":db_mode,"db_secret":secrets.token_urlsafe(32) if db_mode=="docker" else "",
                  "external_dsn":dsn if db_mode=="external" else "",
-                 "release":None,"installed":False}
+                 "release":None,"installed":False,"db_volume_expected":False}
         self.save(state)
         return state
 
@@ -356,10 +356,15 @@ class Manager:
             if not start:
                 raise InstallError("Conteneur PostgreSQL absent.")
             if not present:
+                if s.get("db_volume_expected") or s.get("installed"):
+                    raise InstallError("Volume PostgreSQL précédemment utilisé introuvable. Restaurer la sauvegarde ; aucune base vide créée.")
                 self.log("Création du volume PostgreSQL dédié.")
                 self.docker("volume","create","--label",f"{LABEL}={s['id']}",
                             "--label",f"{COMPONENT}=database",volume)
-            self.log("Création de PostgreSQL 16 + pgvector (image officielle du projet pgvector).")
+            # Do not recreate a lost persistent volume on a later repair.
+            s["db_volume_expected"]=True
+            self.save(s)
+            self.log("Création de PostgreSQL 16 + pgvector (image du projet pgvector).")
             env=self.env()
             env["POSTGRES_PASSWORD"]=s["db_secret"]
             self.docker("run","-d","--name",name,"--label",f"{LABEL}={s['id']}",
@@ -472,6 +477,8 @@ class Manager:
         self.helper("migrate",dsn,timeout=300)
         report=self.helper("db-check",dsn)
         self.verify_key(report)
+        if report.get("missing") or report.get("unknown"):
+            raise InstallError("Schéma incompatible avec ce paquet ; aucun démarrage.")
         if not report.get("admin_count"):
             if not email.strip() or len(password)<12:
                 raise InstallError("Premier démarrage : email et mot de passe administrateur de 12 caractères minimum requis.")
@@ -771,18 +778,25 @@ class Manager:
     def uninstall(self, *, purge=False):
         self.stop()
         s=self.state
+        db_error=None
         if s["db_mode"]=="docker":
-            self.docker_ready()
-            name,volume=self.db_names()
-            present=self.volume_exists()
-            if self.container_info():
-                self.docker("rm","-f",name)
-            if purge and present:
-                self.docker("volume","rm",volume)
+            try:
+                self.docker_ready()
+                name,volume=self.db_names()
+                present=self.volume_exists()
+                if self.container_info():
+                    self.docker("rm","-f",name)
+                if purge and present:
+                    self.docker("volume","rm",volume)
+            except InstallError as exc:
+                db_error=exc
         # No removal of shared Docker image, Docker engine, OS packages,
         # external database or arbitrary files chosen by the user.
         for name in (*RUNTIME_DIRS,"project-stage"):
             self.remove_dir(name)
+        if db_error:
+            s["installed"]=False;self.save(s)
+            raise InstallError("Environnement Python supprimé, nettoyage Docker non confirmé. Données et marqueur conservés ; relancer après réparation de Docker. "+str(db_error))
         if purge:
             for name in ("data","logs"):
                 self.remove_dir(name)
