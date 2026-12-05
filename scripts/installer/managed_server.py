@@ -21,8 +21,15 @@ def database_check():
         with conn.cursor() as cur:
             cur.execute("SELECT count(*), count(*) FILTER(WHERE is_admin) FROM accounts")
             accounts,admins=cur.fetchone()
-            cur.execute("SELECT count(*) FROM provider_connections WHERE api_key_sealed <> ''")
-            encrypted=cur.fetchone()[0]
+            cur.execute("SELECT api_key_sealed FROM provider_connections WHERE api_key_sealed <> ''")
+            tokens = [row[0] for row in cur.fetchall()]
+            encrypted = len(tokens)
+            if tokens:
+                from double_miroir.app.auth.crypto import ensure_fernet_key
+                from double_miroir.app.connections.service import SecretBox
+                box = SecretBox(key=ensure_fernet_key(require_existing=True, durable=True))
+                for token in tokens:
+                    box.open(token)  # verify original key; never print plaintext
             cur.execute("SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname='vector')")
             vector=cur.fetchone()[0]
     return {**status,
