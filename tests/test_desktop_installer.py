@@ -140,3 +140,147 @@ def test_windows_native_import_and_explicit_refusal(tmp_path):
         assert generated_code_execution_status()["status"]=="unavailable"
         with pytest.raises(SandboxExecutionError):
             SandboxExecutor().execute_python("print(1)")
+
+
+
+def test_backend_switch_before_persistence_only(tmp_path):
+    m=make(tmp_path,"docker")
+    original=m.state["id"]
+    assert m.can_switch_backend()
+    m.select_database("native")
+    assert m.state["id"]==original and m.state["db_mode"]=="native"
+    assert m.state["db_secret"]
+    s=m.state;s["native_cluster_expected"]=True;m.save(s)
+    assert not m.can_switch_backend()
+    with pytest.raises(InstallError,match="changement interdit"):
+        m.select_database("external","postgresql://test:fixture@localhost/test")
+    assert m.state["db_mode"]=="native"
+
+
+def test_external_backend_locked_and_ambiguous_dsn_rejected(tmp_path):
+    m=Manager(tmp_path/"install")
+    with m.lock(create=True):
+        for dsn in ("postgresql://u:p@remote/db?sslmode=verify-full&sslmode=disable",
+                    "postgresql://u:p@localhost/db?host=remote",
+                    "postgresql://u:p@remote/db?sslmode=prefer"):
+            with pytest.raises(InstallError):
+                m.initialize("127.0.0.1",8443,"external",dsn)
+        m.initialize("127.0.0.1",8443,"external","postgresql://u:p@localhost/db")
+    s=m.state;s["db_backend_locked"]=True;m.save(s)
+    with pytest.raises(InstallError,match="changement interdit"):
+        m.select_database("external","postgresql://u:p@localhost/another")
+    assert m.state["external_dsn"].endswith("/db")
+
+
+def test_docker_no_install_without_consent(tmp_path,monkeypatch):
+    from prerequisites import ensure_docker
+    import prerequisites
+    m=make(tmp_path,"docker")
+    monkeypatch.setattr(m,"docker_ready",lambda:m.fail("Docker absent"))
+    monkeypatch.setattr(prerequisites,"docker_executable",
+                        lambda:pytest.fail("Unexpected install detection"))
+    with pytest.raises(InstallError,match="Docker absent"):
+        ensure_docker(m,allow_install=False)
+
+
+def test_docker_remote_context_not_modified(tmp_path,monkeypatch):
+    import prerequisites
+    m=make(tmp_path,"docker")
+    monkeypatch.setattr(m,"docker_ready",lambda:m.fail("remote"))
+    monkeypatch.setattr(prerequisites,"docker_executable",lambda:"docker")
+    def docker(*args,**kwargs):
+        assert args[0]=="context"
+        return '"tcp://remote.example:2376"'
+    monkeypatch.setattr(m,"docker",docker)
+    with pytest.raises(InstallError,match="distant"):
+        prerequisites.ensure_docker(m,allow_install=True)
+
+
+def test_linux_docker_package_plan_uses_no_shell(tmp_path,monkeypatch):
+    import prerequisites
+    monkeypatch.setattr(prerequisites.Path,"is_file",lambda self:str(self)=="/usr/bin/apt-get")
+    plan=prerequisites.linux_docker_plan()
+    assert plan==[["/usr/bin/apt-get","update"],
+                  ["/usr/bin/apt-get","install","-y","--no-remove","docker.io"]]
+
+
+def test_docker_image_failure_does_not_claim_volume(tmp_path,monkeypatch):
+    m=make(tmp_path,"docker")
+    monkeypatch.setattr(m,"docker_ready",lambda:True)
+    monkeypatch.setattr(m,"volume_exists",lambda:False)
+    monkeypatch.setattr(m,"container_info",lambda:None)
+    calls=[]
+    def docker(*args,**kwargs):
+        calls.append(args[0])
+        m.fail("image unavailable")
+    monkeypatch.setattr(m,"docker",docker)
+    with pytest.raises(InstallError,match="image unavailable"):
+        m.database(start=True)
+    assert calls==["image","pull"]
+    assert m.can_switch_backend()
+
+
+def test_native_fallback_only_authorized_pre_volume(tmp_path,monkeypatch):
+    import prerequisites
+    m=make(tmp_path,"docker")
+    monkeypatch.setattr(m,"provision",lambda **kw:None)
+    monkeypatch.setattr(prerequisites,"ensure_docker",lambda *a,**kw:m.fail("Docker absent"))
+    seen=[]
+    def database(*,start):
+        seen.append(m.state["db_mode"])
+        return "postgresql://dummy@localhost/test"
+    monkeypatch.setattr(m,"database",database)
+    monkeypatch.setattr(m,"wait_database",lambda dsn:m.fail("stop at boundary"))
+    with pytest.raises(InstallError,match="Docker absent"):
+        m.install(allow_native_fallback=False)
+    assert m.state["db_mode"]=="docker" and not seen
+    with pytest.raises(InstallError,match="stop at boundary"):
+        m.install(allow_native_fallback=True)
+    assert m.state["db_mode"]=="native" and seen==["native"]
+
+
+def test_no_fallback_after_volume_intent(tmp_path,monkeypatch):
+    import prerequisites
+    m=make(tmp_path,"docker")
+    s=m.state;s["db_volume_expected"]=True;m.save(s)
+    monkeypatch.setattr(m,"provision",lambda **kw:None)
+    monkeypatch.setattr(prerequisites,"ensure_docker",lambda *a,**kw:m.fail("Docker absent"))
+    with pytest.raises(InstallError,match="Docker absent"):
+        m.install(allow_native_fallback=True)
+    assert m.state["db_mode"]=="docker"
+
+
+def test_native_cluster_identity_and_no_reinitialization(tmp_path,monkeypatch):
+    from native_db import NativeDatabase
+    m=make(tmp_path,"native")
+    n=NativeDatabase(m)
+    s=m.state;s["native_cluster_expected"]=True;m.save(s)
+    monkeypatch.setattr(n,"runtime_ok",lambda:pytest.fail("runtime should not run"))
+    with pytest.raises(InstallError,match="incomplète"):
+        n.initialize()
+    s=m.state;s.update(native_system_id="123",native_port=54500);m.save(s)
+    monkeypatch.setattr(n,"system_id",lambda:"456")
+    with pytest.raises(InstallError,match="Identité"):
+        n.verify()
+
+
+def test_native_uninstall_preserves_cluster_and_removes_private_deps(tmp_path):
+    m=make(tmp_path,"native")
+    for name in ("pg-runtime","pg-cache","pg-home","pg-data","data","venv"):
+        m.path(name).mkdir()
+        (m.path(name)/"sentinel").write_text("KEEP")
+    s=m.state;s.update(native_cluster_expected=True,native_system_id="123",native_port=54500);m.save(s)
+    m.uninstall()
+    assert (m.path("pg-data")/"sentinel").read_text()=="KEEP"
+    assert not m.path("pg-runtime").exists() and not m.path("pg-cache").exists()
+    assert not m.can_switch_backend()
+    m.uninstall(purge=True)
+    assert not m.exists and not m.path("pg-data").exists()
+
+
+def test_native_sql_identity_mismatch_fails_before_migrations(tmp_path,monkeypatch):
+    m=make(tmp_path,"native")
+    s=m.state;s.update(native_system_id="111",native_port=54500);m.save(s)
+    monkeypatch.setattr(m,"helper",lambda *a,**kw:{"system_id":"222","port":54500,"listen":"127.0.0.1"})
+    with pytest.raises(InstallError,match="ne correspond pas"):
+        m.wait_database("postgresql://localhost/test")

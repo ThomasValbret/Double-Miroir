@@ -58,7 +58,7 @@ def serve(token):
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument("action",choices=["serve","db-ping","db-check","migrate","seed","key-init"])
+    parser.add_argument("action",choices=["serve","db-ping","native-ping","db-check","migrate","seed","key-init"])
     parser.add_argument("--token",default="")
     args=parser.parse_args()
     if not os.environ.get("DATABASE_URL"):
@@ -73,6 +73,11 @@ def main():
         with psycopg.connect(os.environ["DATABASE_URL"],connect_timeout=5) as conn:
             conn.execute("SELECT 1")
         result={"ok":True}
+    elif args.action=="native-ping":
+        import psycopg
+        with psycopg.connect(os.environ["DATABASE_URL"],connect_timeout=5) as conn:
+            row=conn.execute("SELECT system_identifier::text, current_setting('port')::int, current_setting('listen_addresses') FROM pg_control_system()").fetchone()
+        result={"system_id":row[0],"port":row[1],"listen":row[2]}
     elif args.action=="migrate":
         from double_miroir.adapters.persistence.postgres import apply_migrations
         result={"applied":apply_migrations()}

@@ -18,17 +18,65 @@ install et pour reconstruire les dépendances. Aucun pip global ni changement
 du PATH. Le paquet embarque uniquement le code et migrations du commit,
 pas les clés, la base ou les fichiers .env.
 
-La persistance est obligatoire : choisir PostgreSQL géré (par défaut) ou
-un PostgreSQL existant, dans une base exclusivement dédiée à Double-Miroir.
-Le mode géré nécessite Docker local déjà installé et démarré, en mode
-conteneurs Linux sous Windows (Docker Desktop/WSL2). Le bouton Prérequis Docker
-ouvre la procédure officielle. Le gestionnaire ne demande ni sudo ni UAC,
-n'installe pas de moteur système et ne change pas les groupes d'utilisateurs.
-Sur un Linux sans Docker (notamment certains conteneurs Chromebook), utiliser
-une base PostgreSQL accessible ; pgvector facultatif pour le chat.
-L'URI d'une base distante doit imposer sslmode=verify-full, et sa CA doit être
-accessible au client libpq. Le gestionnaire applique les migrations après
-confirmation de l'usage d'une base dédiée, ne supprime jamais une base externe.
+La persistance est obligatoire. Trois modes :
+
+| Mode | Installation | Contraintes |
+|---|---|---|
+| Docker (défaut) | Moteur existant ou installation automatique autorisée, image PostgreSQL 16/pgvector | Docker local, conteneurs Linux sous Windows |
+| Privé sans Docker | PostgreSQL 16 et bibliothèques via Pixi embarqué, canal conda-forge | Aucun moteur de conteneur, hyperviseur, sudo ni UAC ; architecture Windows x64, Linux x64/ARM64 |
+| Externe | Base PostgreSQL existante, dédiée | Identifiants et connexion fournis ; la base n'est jamais supprimée |
+
+### Installation automatisée de Docker
+
+Le bouton Installer Docker / WSL et le parcours Installer demandent un
+consentement distinct pour modifier le système. Sans consentement, Docker
+doit déjà fonctionner. Sous Windows, WinGet installe le paquet exact
+Docker.DockerDesktop depuis la source winget ; si WSL moderne manque,
+wsl --install --no-distribution est proposé via UAC. Le gestionnaire
+démarre Desktop, vérifie le moteur Linux et ne change pas le contexte.
+L'utilisateur doit accepter les conditions Docker, valider UAC, redémarrer
+si nécessaire et activer la virtualisation dans le firmware si elle manque.
+Pas de redémarrage forcé, de contournement de licence ou d'installation
+automatique d'une distribution WSL.
+
+Sous Linux, installation du paquet signé de la distribution (docker.io
+sur Debian/Ubuntu, moby-engine sur Fedora, docker sur Arch/openSUSE),
+avec sudo/polkit ou un terminal système. Pas de curl | sh, de dépôt ajouté,
+de désinstallation de moteurs concurrents, ni de permission mondiale sur
+le socket. L'accès au groupe docker est une opération séparée, explicitement
+confirmée : elle équivaut à des privilèges root et peut exiger une nouvelle
+session. Sur Crostini ou système sans accès au moteur, préférer le mode privé.
+
+### Secours sans Docker
+
+Le paquet contient Pixi. Ce mode résout PostgreSQL 16.* depuis conda-forge
+dans pg-runtime et utilise des caches dédiés ; il initialise un cluster
+privé sous pg-data, avec mot de passe SCRAM généré, port local réservé à
+l'instance, écoute 127.0.0.1 seulement. pgvector n'est pas garanti dans
+ce mode ; les fonctions PostgreSQL sans extension restent disponibles.
+Le gestionnaire vérifie l'identifiant système du cluster, l'identité du
+postmaster et celle du serveur SQL avant de migrer. Il ne réinitialise pas
+un cluster incomplet ou perdu. Ni service système PostgreSQL ni instance
+tierce ne sont adoptés.
+
+Le secours automatique Docker → privé requiert un consentement préalable,
+et ne s'exécute qu'avant tout volume/cluster potentiellement créé ou toute
+migration. Le téléchargement de l'image Docker précède la création du volume.
+Si une panne survient après cette frontière, conserver la base, réparer
+Docker ou organiser une migration explicite : aucun démarrage sur une base
+vide, aucun repli en mémoire. Un paquet plus récent peut reprendre une
+installation interrompue seulement avant cette frontière.
+
+Pour le mode externe, l'URI distante doit imposer sslmode=verify-full ; la
+CA doit être accessible au client libpq. Les paramètres ambigus sont refusés.
+Les migrations modifient la base dédiée après confirmation. Aucune base
+externe n'est supprimée.
+
+Références : [Docker Windows](https://docs.docker.com/desktop/setup/install/windows-install/),
+[WSL](https://learn.microsoft.com/windows/wsl/install),
+[Docker Linux et groupe docker](https://docs.docker.com/engine/install/linux-postinstall/),
+[PostgreSQL conda-forge](https://anaconda.org/conda-forge/postgresql),
+[Pixi](https://pixi.sh/latest/).
 
 ## Parcours graphique
 
@@ -73,11 +121,12 @@ confirmation de l'usage d'une base dédiée, ne supprime jamais une base externe
   depuis une sauvegarde ; la réparation refuse d'en inventer une autre.
   Une mise à niveau de version ou une migration de base reste une
   opération distincte, non automatisée par cette version.
-- Désinstaller : arrête le serveur, supprime le conteneur identifié par
-  les labels d'installation, le code, CPython privé, venv et caches uv.
-  Conserve volume PostgreSQL, objets, clés et configuration pour réinstallation.
+- Désinstaller : arrête le serveur et sa base privée, supprime le conteneur
+  identifié par les labels d'installation ou l'environnement PostgreSQL
+  privé et ses caches, le code, CPython privé, venv et caches uv.
+  Conserve le volume ou pg-data, objets, clés et configuration pour réinstallation.
 - Purge totale : confirmation textuelle EFFACER, supprime aussi le volume
-  appartenant à l'installation et les données locales. Ne touche jamais les
+  ou cluster appartenant à l'installation et les données locales. Ne touche jamais les
   données externes, Docker système, images potentiellement partagées,
   dépendances d'autres applications ni fichiers étrangers dans le dossier.
   Supprimer ensuite l'exécutable téléchargé si désiré. Le marqueur de
@@ -110,7 +159,7 @@ OCR nécessite Tesseract système ; Git et outils OS externes restent optionnels
 
 ## Développement
 
-Depuis un checkout Git avec Python 3.12, Tk et uv :
+Depuis un checkout Git avec Python 3.12, Tk, uv et Pixi (v0.66.0) disponibles :
 
     python -m pip install -r scripts/installer/requirements-build.txt
     python scripts/installer/manager.py
@@ -127,4 +176,10 @@ les paquets d'un autre commit. Aucun appel de fournisseur payant.
 Si Docker ne répond plus, la désinstallation retire quand même l'environnement
 privé, signale le nettoyage Docker incomplet et conserve le marqueur et les
 données pour une reprise. Un volume durable manquant n'est pas remplacé par
-une nouvelle base vide.
+une nouvelle base vide. Le mode privé fait l'objet d'une recette réelle
+sur chaque plateforme, avec contrôle du même identifiant système et de la
+conversation après réparation/réinstallation. Les commandes d'élévation
+sont testées sans modifier les droits des runners. L'installation
+effective de Docker Desktop/WSL2 et les boîtes de dialogue UAC nécessitent
+une machine Windows interactive compatible ; elles ne sont pas prouvées
+par un test Windows hébergé sans hyperviseur imbriqué.
