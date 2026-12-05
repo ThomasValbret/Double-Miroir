@@ -54,6 +54,8 @@ def compose_service(
     from double_miroir.adapters.persistence.connection_store import PostgresConnectionStore
     from double_miroir.adapters.persistence.connector_runtime_store import PostgresConnectorRuntimeStore
     from double_miroir.app.connectors import LocalFolderConnector, RemoteConnectorHub
+    from double_miroir.adapters.persistence.media_store import PostgresMediaStore
+    from double_miroir.app.multimodal import MultimodalService
     from double_miroir.adapters.persistence.corpus_store import PostgresCorpusStore
     from double_miroir.adapters.persistence.research_store import PostgresEvidenceRegister, PostgresWorkerStore
     from double_miroir.app.tools.builtin import build_read_tool_stack
@@ -121,6 +123,7 @@ def compose_service(
         "project_sources": project_sources,
         "local_folders": LocalFolderConnector(data_root=data_root, state_store=PostgresConnectorRuntimeStore(pg, "local-folder")),
         "remote_connectors": RemoteConnectorHub(state_store=PostgresConnectorRuntimeStore(pg, "remote-session")),
+        "multimodal": MultimodalService(media_store=PostgresMediaStore(pg), object_store=object_store),
         "artifacts": artifacts,
         "tools": build_read_tool_stack(evidence=PostgresEvidenceRegister(pg),
                                        workers=PostgresWorkerStore(pg),
@@ -138,6 +141,9 @@ def compose_service(
         "evidence": "postgres",
         "local_folders": "postgres",
         "remote_sessions": "postgres",
+        "media_artifacts": "postgres+objects",
+        "voice_sessions": "volatile",
+        "legacy_oauth": "fixture-only",
         "data_root": str(data_root),
     }
     # Re-materialize durable connections into the gateway (A≠B aliases).
