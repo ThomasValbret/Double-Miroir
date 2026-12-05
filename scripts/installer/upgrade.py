@@ -127,7 +127,34 @@ def dump_database(m, dsn, target):
             raise InstallError("Archive PostgreSQL invalide.")
 
 
-def create_backup(m, dsn, target_release):
+def database_identity(m, dsn):
+    """Fingerprint the logical database and verify the original key in the old/new runtime."""
+    # Do not depend on a new managed_server action being present in old releases.
+    script = """
+import hashlib, json, os
+from pathlib import Path
+import psycopg
+from cryptography.fernet import Fernet
+with psycopg.connect(os.environ['DATABASE_URL'], connect_timeout=10) as conn:
+    database = conn.execute("SELECT current_database(), oid::text FROM pg_database WHERE datname=current_database()").fetchone()
+    accounts = conn.execute("SELECT id::text, is_admin FROM accounts ORDER BY id").fetchall()
+    tokens = conn.execute("SELECT api_key_sealed FROM provider_connections WHERE api_key_sealed <> ''").fetchall()
+    if tokens:
+        key = Path(os.environ['DM_DATA_ROOT']) / 'fernet.key'
+        if key.is_symlink() or key.is_junction() or not key.is_file():
+            raise RuntimeError('Original key required')
+        box = Fernet(key.read_bytes().strip())
+        for (token,) in tokens:
+            box.decrypt(token.encode('ascii'))
+print(hashlib.sha256(json.dumps([database, accounts], separators=(',', ':')).encode()).hexdigest())
+"""
+    result = m.command([m.python, "-I", "-c", script], env=m.server_env(dsn), timeout=60, sensitive=True)
+    if len(result) != 64 or any(ch not in "0123456789abcdef" for ch in result):
+        raise InstallError("Identité logique PostgreSQL non vérifiable.")
+    return result
+
+
+def create_backup(m, dsn, target_release, identity):
     old = m.state
     root = m.path("backup-" + uuid4().hex)
     root.mkdir(mode=0o700)
@@ -142,7 +169,7 @@ def create_backup(m, dsn, target_release):
     protect(root / "install-state.json")
     dump_database(m, dsn, root / "database.dump")
     manifest = {"version": 1, "instance": old["id"], "source_release": old["release"],
-                "target_release": target_release, "files": snapshot_files(root)}
+                "target_release": target_release, "database_identity": identity, "files": snapshot_files(root)}
     atomic_json(root / "manifest.json", manifest)
     protect(root / "manifest.json")
     # Verify read-back; backup is not claimed to have undergone a test restore.
@@ -179,7 +206,8 @@ def upgrade(m):
         for key in ("id", "db_mode", "db_secret", "external_dsn", "native_system_id", "native_port"):
             if state.get(key) != prior.get(key):
                 raise InstallError("Identité de l'installation modifiée depuis la sauvegarde.")
-        if receipt["instance"] != state["id"] or receipt["target_release"] != target:
+        if (receipt["instance"] != state["id"] or receipt["target_release"] != target
+                or receipt.get("database_identity") != marker.get("database_identity")):
             raise InstallError("Sauvegarde d'une autre installation ou version.")
     else:
         if not state.get("installed") or not state.get("release"):
@@ -203,10 +231,14 @@ def upgrade(m):
             if (report.get("missing") or report.get("unknown") or report.get("drift")
                     or report.get("nonprefix") or not report.get("admin_count")):
                 raise InstallError("Ancien schéma incomplet ou incompatible : aucune mise à niveau.")
-            name, digest = create_backup(m, dsn, target)
+            identity = database_identity(m, dsn)
+            name, digest = create_backup(m, dsn, target, identity)
+            if database_identity(m, dsn) != identity:
+                raise InstallError("Identité de la base modifiée durant la sauvegarde.")
             state = m.state
             state.update(installed=False, release=target, project_digest=None,
-                         upgrade={"target": target, "backup": name, "manifest_sha256": digest})
+                         upgrade={"target": target, "backup": name, "manifest_sha256": digest,
+                                  "database_identity": identity})
             m.save(state)  # Durable barrier before any runtime/schema mutation.
             m.log("Sauvegarde locale vérifiée : " + str(m.path(name)))
     # On a failed or interrupted update, do not start an old or partial runtime.
