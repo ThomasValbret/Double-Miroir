@@ -99,37 +99,33 @@ def materialize_provider(
 def sync_connection_to_gateway(
     gateway: Any, connections: ConnectionService, conn: ProviderConnection
 ) -> None:
-    """Register connection under a unique alias; kind slot only if sole enabled.
+    """Reconcile the entire kind from the authority, never a stale UI row.
 
-    Multiple openai-compatible (or same-kind) connections must not overwrite
-    each other on the kind key — the turn path materializes by connection_id.
+    Private credentials are never registered under a global kind alias.
+    An ambiguous kind has no default. Every explicit connection gets its
+    own alias; admission still checks owner and current revision.
     """
-    if not conn.enabled:
+    kind = conn.kind
+    # Invalidate first; even a failed store read must not leave the old alias.
+    gateway.unregister(kind)
+    gateway.unregister(connection_alias(conn.id))
+    rows = [c for c in connections.list() if c.kind == kind]
+    for row in rows:
+        gateway.unregister(connection_alias(row.id))
+    enabled = [row for row in rows if row.enabled]
+    failures = []
+    for row in enabled:
         try:
-            gateway.unregister(connection_alias(conn.id))
-        except Exception:
-            pass
-        return
-    try:
-        prov = materialize_provider(connections, conn)
-    except Exception:
-        return
-    # Always keep a connection-scoped alias so A≠B after restart / re-sync.
-    if hasattr(gateway, "register_alias"):
-        gateway.register_alias(connection_alias(conn.id), prov)
-    else:
-        # Fallback: stash on providers dict under alias if present.
-        gateway.register(prov)
-        try:
-            gateway._providers[connection_alias(conn.id)] = prov  # noqa: SLF001
-        except Exception:
-            pass
-
-    # Kind-level slot: only when this is the unique enabled connection of that kind.
-    others = [
-        c
-        for c in connections.list(include_disabled=False)
-        if c.kind == conn.kind and c.id != conn.id
-    ]
-    if not others:
-        gateway.register(prov)
+            prov = materialize_provider(connections, row)
+        except Exception as exc:
+            failures.append((row.id, type(exc).__name__))
+            continue
+        gateway.register_alias(connection_alias(row.id), prov)
+        if len(enabled) == 1 and row.profile_id is None:
+            gateway.register_alias(kind, prov)
+    if failures:
+        # Only safe identifiers; secrets and endpoints never enter the error.
+        import logging
+        logging.getLogger(__name__).warning("Unavailable connection materialization: %s", failures)
+        if any(cid == conn.id for cid, _ in failures):
+            raise DomainError("Connection stored but transport unavailable; check configuration")
