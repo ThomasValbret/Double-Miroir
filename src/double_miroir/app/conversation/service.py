@@ -1855,6 +1855,9 @@ class ConversationService:
         """Explicit auxiliary selection is scoped to the run's profile."""
         bound = self._provider_for_run(run_id)
         if not preferred:
+            # Keep deterministic fixture auxiliary behavior, never a live fallback.
+            if bound.pack.provider.startswith("mock-") and self.gateway.is_available("mock-gamma"):
+                return self.gateway.get("mock-gamma")
             return bound
         run = self.orchestrator.get(run_id)
         from double_miroir.app.connections.materialize import materialize_provider
@@ -3849,9 +3852,12 @@ class ConversationService:
                 and (working.get("agentic_route") or {}).get("strategy") != "delegated"):
             turns: list[DebateTurn] = []
             for name in debate_providers:
-                if not self.gateway.is_available(name):
+                try:
+                    peer = self._aux_for_run(run_id, name)
+                except DomainError:
+                    self.orchestrator.journal.append(run_id, "debate.peer_unavailable",
+                        payload={"provider": name})
                     continue
-                peer = self.gateway.get(name)
                 text_parts: list[str] = []
                 for chunk, _rec in self.call_port.stream(
                     peer,
