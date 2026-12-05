@@ -1,0 +1,4 @@
+uv==0.9.9
+pyinstaller==6.16.0
+psutil>=6.0,<8
+cryptography>=43,<47
