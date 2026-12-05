@@ -46,6 +46,10 @@ class ToolInvoker:
         allowed_tools: Collection[str] | None = None,
     ) -> ToolInvocation:
         key = idempotency_key or f"{tool_name}:{uuid4()}"
+        # Represent malformed non-object inputs for receipts, but never dispatch them.
+        original_payload = payload
+        if not isinstance(payload, dict):
+            payload = {"value": payload}
         if run_id is not None:
             guard=getattr(self,"execution_guard",None)
             if guard is not None:
@@ -125,8 +129,6 @@ class ToolInvoker:
         try:
             self.policy.authorize(tool_name, allowed=allowed_tools)
             scope_guard = getattr(self, "scope_guard", None)
-            if run_id is not None and scope_guard is not None:
-                scope_guard(run_id, definition, payload)
         except PolicyDeniedError as exc:
             refused = {
                 "ok": False,
@@ -145,7 +147,7 @@ class ToolInvoker:
             return invocation
 
         try:
-            validate_against_schema(payload, definition.input_schema)
+            validate_against_schema(original_payload, definition.input_schema)
         except SchemaValidationError as exc:
             refused = {
                 "ok": False,
@@ -166,13 +168,32 @@ class ToolInvoker:
             if run_id is not None and guard is not None:
                 guard(run_id)
             if run_id is not None and scope_guard is not None:
-                scope_guard(run_id, definition, payload)
+                try:
+                    scope_guard(run_id, definition, payload)
+                except PolicyDeniedError as exc:
+                    refused = {"ok": False, "untrusted": True, "refused": True,
+                               "reason": "policy_denied", "error": str(exc)}
+                    completed = self.ledger.complete(key, response=refused, failed=True)
+                    invocation.output = refused
+                    invocation.receipt_id = completed.id
+                    return invocation
             raw = self.registry.invoke_stub(tool_name, payload)
             assert_untrusted_payload(raw if isinstance(raw, dict) else {"value": raw})
             if isinstance(raw, dict):
                 raw = {**raw, "untrusted": True}
             else:
                 raw = {"ok": True, "untrusted": True, "value": raw}
+            if raw.get("ok") is not False and not raw.get("refused"):
+                try:
+                    validate_against_schema(raw, definition.output_schema)
+                except SchemaValidationError:
+                    invocation.output = {"ok": False, "untrusted": True,
+                                         "reason": "output_schema_invalid",
+                                         "reconciliation_required": definition.effect_class is not EffectClass.READ}
+                    if definition.effect_class is EffectClass.READ:
+                        completed = self.ledger.complete(key, response=invocation.output, failed=True)
+                        invocation.receipt_id = completed.id
+                    return invocation
             completed = self.ledger.complete(key, response=raw,
                 failed=bool(raw.get("refused") or raw.get("ok") is False))
             invocation.output = raw
