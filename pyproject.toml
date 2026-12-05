@@ -42,6 +42,14 @@ dm = "double_miroir.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/double_miroir"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"db/migrations" = "double_miroir/_resources/db/migrations"
+"sandbox/images" = "double_miroir/_resources/sandbox/images"
+"evals" = "double_miroir/_resources/evals"
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "db/migrations", "sandbox/images", "evals", "README.md", "pyproject.toml", "LICENSE"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
