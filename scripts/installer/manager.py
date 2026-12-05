@@ -111,6 +111,7 @@ class Window:
         maintenance.pack(fill="x")
         bar=ttk.Frame(maintenance);bar.pack(fill="x")
         for label,cb in (("Docteur",self.doctor),("Réparer + démarrer",self.repair),
+                         ("Mise à niveau",self.upgrade),
                          ("Désinstaller (garder données)",self.uninstall),("Purge totale…",self.purge)):
             self.add_button(bar,label,cb).pack(side="left",padx=3)
         ttk.Label(frame,textvariable=self.status,style="Sub.TLabel").pack(anchor="w",pady=(10,4))
@@ -344,6 +345,16 @@ class Window:
                 m.install(email=email,password=pwd,rebuild=True,allow_docker_install=system_install)
                 return {"url":m.start()}
         self.run("Réparer",job)
+
+    def upgrade(self):
+        if not messagebox.askyesno("Mise à niveau", "Arrêter le serveur, sauvegarder la base et les données privées, puis installer ce paquet ? La sauvegarde contient des secrets et reste sur disque. Une base externe doit être dédiée et sans autre écrivain."):
+            return
+        def job(m):
+            with m.lock():
+                m.stop()
+                m.upgrade()
+                return {"url":m.start()}
+        self.run("Mise à niveau",job)
 
     def uninstall(self):
         if not messagebox.askyesno("Désinstallation","Arrêter le serveur et supprimer le code, les environnements privés (Python et PostgreSQL), leurs caches et le conteneur géré ? Les données et clés sont conservées. Docker et les composants système partagés restent installés."):
