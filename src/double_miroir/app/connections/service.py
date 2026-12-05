@@ -10,7 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace as copy_dataclass
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -502,11 +502,16 @@ class ConnectionService:
         actor: UUID | None = None,
         model: str = "",
         probe_kind: str = "text_inference",
+        expected_revision: int | None = None,
     ) -> ProviderConnection:
         if actor is not None:
             conn = self.require_owner(connection_id, profile_id=actor, allow_shared=True)
         else:
             conn = self.get(connection_id)
+        if not conn.enabled or (expected_revision is not None and conn.revision != expected_revision):
+            raise DomainError("connection changed during probe")
+        revision = conn.revision
+        conn = copy_dataclass(conn)
         conn.inference_ok = bool(ok)
         if ok and capabilities is not None:
             model_eff = (model or (conn.models[0] if conn.models else "")).strip()
@@ -529,7 +534,12 @@ class ConnectionService:
                 "last_probe_kind": probe_kind,
             }
         conn.updated_at = _utcnow()
-        self._put(conn)
+        if self._store is not None and hasattr(self._store, "record_probe"):
+            if not self._store.record_probe(conn, expected_revision=revision):
+                raise DomainError("connection changed during probe")
+            self._items[conn.id] = conn
+        else:
+            self._put(conn)
         return conn
 
     def resolve_wire(
