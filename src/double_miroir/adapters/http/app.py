@@ -232,8 +232,35 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             return _json_error(exc, status)
         return JSONResponse({"ok": True})
 
-    async def list_providers(_: Request) -> JSONResponse:
+    # Probe limits are deliberately local to this server process; no background
+    # retry or unbounded inference sequence is authorized by the settings route.
+    probe_windows: dict[UUID, list[float]] = {}
+
+    async def list_providers(request: Request) -> JSONResponse:
         from double_miroir.adapters.providers.registry import required_provider_report
+        from double_miroir.adapters.providers.gateway import ProviderGateway
+        from double_miroir.app.connections.materialize import materialize_provider
+
+        try:
+            sess = _require_session(request, svc)
+        except DomainError:
+            return _json_error(IsolationError("authentication required"), 401)
+        visible = svc.connections.list(profile_id=sess.profile_id)
+        # Build a request-local catalog. Never expose models/labels/endpoints
+        # materialized for another profile in the global runtime gateway.
+        catalog_gateway = ProviderGateway(register_http=False)
+        for conn in visible:
+            if not conn.enabled:
+                continue
+            try:
+                current = svc.connections.require_owner(
+                    conn.id, profile_id=sess.profile_id, allow_shared=True
+                )
+                catalog_gateway.register(materialize_provider(svc.connections, current))
+            except DomainError:
+                # The connection row remains visible with its configuration
+                # status, but it does not become an available catalog pack.
+                continue
 
         packs = [
             {
@@ -256,10 +283,10 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 "auto_pack": True,
                 "efforts": ["auto", "rapide", "approfondi"],
             }
-            for p in svc.gateway.list_packs()
+            for p in catalog_gateway.list_packs()
         ]
-        catalog = required_provider_report(svc.gateway)
-        connections = [c.public_dict() for c in svc.connections.list()]
+        catalog = required_provider_report(catalog_gateway)
+        connections = [conn.public_dict() for conn in visible]
         live_count = sum(1 for p in packs if p["provider"] not in {"mock-alpha", "mock-beta", "mock-gamma"} and p["available"])
         return JSONResponse(
             {
@@ -352,6 +379,20 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                  "error": "Provider unavailable or invalid configuration"},
                 status_code=400,
             )
+        now = time.monotonic()
+        for profile in list(probe_windows):
+            recent = [t for t in probe_windows[profile] if now - t < 60]
+            if recent:
+                probe_windows[profile] = recent
+            else:
+                del probe_windows[profile]
+        window = probe_windows.setdefault(actor, [])
+        if len(window) >= 5:
+            return JSONResponse(
+                {"ok": False, "error": "Provider probe rate limit", "inference": False},
+                status_code=429, headers={"Retry-After": "60"},
+            )
+        window.append(now)
         pack = prov.pack
         # Require a real completion — pack presence alone is not success (Lot 2).
         try:
