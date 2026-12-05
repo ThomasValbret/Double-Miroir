@@ -485,12 +485,17 @@ class ConnectionService:
             raise DomainError("api_key requis pour renouveler")
         return self.replace(connection_id, api_key=api_key.strip(), actor=actor)
 
-    def reveal_secret(self, connection_id: UUID, *, actor: UUID | None = None) -> str:
+    def reveal_secret(
+        self, connection_id: UUID, *, actor: UUID | None = None,
+        expected_revision: int | None = None,
+    ) -> str:
         """Server-only — never put in HTTP responses."""
         if actor is not None:
             conn = self.require_owner(connection_id, profile_id=actor, allow_shared=True)
         else:
             conn = self.get(connection_id)
+        if expected_revision is not None and (conn.revision != expected_revision or not conn.enabled):
+            raise DomainError("connection changed before materialization")
         return self._box.open(conn.api_key_sealed) if conn.api_key_sealed else ""
 
     def mark_inference(
