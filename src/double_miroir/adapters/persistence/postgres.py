@@ -6,7 +6,6 @@ import json
 import os
 import threading
 from pathlib import Path
-import hashlib
 
 from double_miroir.resources import resource_path
 from typing import Any
@@ -153,38 +152,44 @@ class Postgres:
         return events
 
 
+def migration_status(pg: Postgres) -> dict:
+    """Read-only check; handles the filename-only ledger of older releases."""
+    from double_miroir.adapters.persistence.migration_catalog import load_migrations, compare_migrations
+    catalog = load_migrations(MIGRATIONS_DIR)
+    exists = pg.fetchall("SELECT to_regclass('schema_migrations') IS NOT NULL")[0][0]
+    rows = (pg.fetchall("SELECT filename, to_jsonb(schema_migrations)->>'sha256' FROM schema_migrations")
+            if exists else [])
+    return compare_migrations(catalog, rows)
+
+
 def apply_migrations(dsn: str | None = None) -> list[str]:
-    """Apply SQL files in db/migrations in lexical order. Returns applied names."""
-    paths = sorted(MIGRATIONS_DIR.glob("*.sql"))
-    if not paths:
-        raise RuntimeError("No SQL migrations found; installation incomplete")
+    """Apply the pending prefix extension atomically under a transaction lock.
+
+    No historical checksum is invented for databases migrated by older builds.
+    """
+    from double_miroir.adapters.persistence.migration_catalog import (
+        load_migrations, compare_migrations, require_compatible,
+    )
+    catalog = load_migrations(MIGRATIONS_DIR)
     pg = Postgres(dsn)
     try:
-        # Serialize migrators on a single database. The session lock is
-        # released on close, even after an unsuccessful migration.
-        pg.fetchall("SELECT pg_advisory_lock(473672839192715)")
-        pg.execute(
-            """
-            CREATE TABLE IF NOT EXISTS schema_migrations (
-              filename TEXT PRIMARY KEY,
-              applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
-            )
-            """
-        )
-        applied_rows = pg.fetchall("SELECT filename FROM schema_migrations")
-        applied = {r[0] for r in applied_rows}
-        done: list[str] = []
-        for path in paths:
-            if path.name in applied:
-                continue
-            sql = path.read_text(encoding="utf-8")
-            with pg._lock, pg._conn.transaction(), pg._conn.cursor() as cur:
-                cur.execute(sql)
-                cur.execute(
-                    "INSERT INTO schema_migrations (filename) VALUES (%s)",
-                    (path.name,),
-                )
-            done.append(path.name)
+        with pg._lock, pg._conn.transaction(), pg._conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(473672839192715)")
+            cur.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
+                filename TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                sha256 TEXT)""")
+            cur.execute("SELECT filename, to_jsonb(schema_migrations)->>'sha256' FROM schema_migrations")
+            report = compare_migrations(catalog, cur.fetchall())
+            require_compatible(report)
+            cur.execute("ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS sha256 TEXT")
+            done = []
+            for item in catalog:
+                if item.filename not in report["missing"]:
+                    continue
+                cur.execute(item.sql)
+                cur.execute("INSERT INTO schema_migrations (filename, sha256) VALUES (%s, %s)",
+                            (item.filename, item.sha256))
+                done.append(item.filename)
         return done
     finally:
         pg.close()
