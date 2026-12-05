@@ -72,6 +72,7 @@ class TerminalClient:
         self.known_files={}
         self.last_state=None
         self.last_error=None
+        self.last_run_id=None
 
     def say(self,value):
         self.output(visible(value))
@@ -92,6 +93,7 @@ class TerminalClient:
         if not 200<=response.status_code<300:
             try: body=response.json()
             except ValueError: body={}
+            if not isinstance(body,dict):body={}
             # A server error may contain a prompt, credential or document.
             # Only expose bounded structured type and correlation ID by default.
             typ=re.sub(r"[^a-zA-Z0-9_.-]","",str(body.get("type","HTTPError")))[:100]
@@ -268,7 +270,8 @@ class TerminalClient:
             # Even a timeout after admission may have created a billable run.
             self.say("Admission non confirmée. /recover liste les runs ; aucun POST rejoué.")
             raise
-        self.run_id=uid(data["run"]["id"]);self.cursor=0;self.pending=None;self.attachments=[]
+        self.run_id=uid(data["run"]["id"]);self.last_run_id=self.run_id
+        self.cursor=0;self.pending=None;self.attachments=[]
         self.say("Run "+self.run_id)
         return self.follow() if wait else self.run_id
 
@@ -291,7 +294,11 @@ class TerminalClient:
                     kind=event["event_type"];payload=event.get("payload") or {}
                     self.last_state=event.get("state")
                     if kind=="message.token":
-                        self.say(payload.get("text",""))
+                        text=visible(payload.get("text",""))
+                        if self.output is print:
+                            print(text,end="",flush=True)
+                        else:
+                            self.output(text)
                     elif kind=="tool.observation":
                         self.say(f"[outil {payload.get('tool')} · ok={payload.get('ok')}]")
                     elif kind=="run.context_authority_denied":
@@ -316,7 +323,7 @@ class TerminalClient:
         rid=uid(rid)
         row=self.request("GET",f"/runs/{rid}")
         if row["conversation_id"]!=self.thread:raise TerminalError("Run hors conversation.")
-        self.run_id=rid;self.cursor=0;self.pending=None
+        self.run_id=rid;self.last_run_id=rid;self.cursor=0;self.pending=None
         return row
 
     def status(self):
@@ -411,7 +418,19 @@ class TerminalClient:
             if self.cycle_id:self.multi_action("stop")
             elif self.run_id:self.request("POST",f"/runs/{self.run_id}/cancel")
             else:raise TerminalError("Aucun run/cycle.")
-        elif cmd=="/inspect":self.say(json.dumps(self.request("GET",f"/runs/{uid(args[0])}/inspect"),ensure_ascii=False,indent=2))
+        elif cmd=="/inspect":
+            ident=uid(args[0]) if args else self.last_run_id
+            if not ident:raise TerminalError("Aucun run ; /inspect ID.")
+            self.say(json.dumps(self.request("GET",f"/runs/{ident}/inspect"),ensure_ascii=False,indent=2))
+        elif cmd=="/exec":
+            self.idle()
+            ident=uid(args[0])
+            art=self.request("GET",f"/artifacts/{ident}/content")
+            if art.get("kind")!="code":raise TerminalError("Artefact non exécutable.")
+            if ask(f"Exécuter la version {art['version']} (sans réseau) ? OUI : ")!="OUI":return
+            result=self.request("POST",f"/artifacts/{ident}/exec",json={
+                "version":art["version"],"content_hash":art["content_hash"],"network_enabled":False})
+            self.say(json.dumps({k:result.get(k) for k in ("ok","status","stdout","stderr","exit_code","timed_out","run_id","assets","error") if k in result},ensure_ascii=False,indent=2))
         elif cmd=="/multichat":
             mode=args[0] if args else "show"
             if mode=="show":self.multi_config()
@@ -444,7 +463,8 @@ HELP="""/new [titre] | /threads | /open ID | /projects | /project ID [titre]
 /model [provider modèle [connexion|- [auto|rapide|approfondi]]]
 /config [profile|thread|native] [fichier.json] | /connect kind label modèles_csv url|-
 /attach "chemin" | /files | /download file|artifact ID "destination"
-/history | /paste (puis /end) | /status | /inspect RUN | /follow | /cancel
+/history | /paste (puis /end) | /status | /inspect [RUN] | /follow | /cancel
+/exec ARTIFACT (version et empreinte figées, confirmation, réseau fermé)
 /recover | /adopt RUN | /discard-pending (après vérification)
 /multichat show|set fichier.json|new fichier.json [titre]|send budget
 /multichat adopt ID|pause|resume [intervention]|stop
@@ -454,7 +474,7 @@ Les chemins avec espaces doivent être entre guillemets (syntaxe shlex POSIX).""
 
 
 def interactive(url,ca=None,email=None):
-    client=TerminalClient(url,ca=ca,output=lambda s:print(s,flush=True))
+    client=TerminalClient(url,ca=ca,output=print)
     try:
         client.login(email or input("Email : "),getpass.getpass("Mot de passe : "))
         client.say(HELP)

@@ -243,7 +243,7 @@ jobs:
       - name: Real isolated execution and publication
         run: |
           dm migrate --database-url "$DATABASE_URL"
-          pytest -q tests/test_linux_isolation.py tests/test_mission_production.py
+          pytest -q tests/test_linux_isolation.py tests/test_mission_production.py tests/test_terminal_journey.py
 
   # --- 13.2 Coût 8 tours + qualité hors facturation ---
   cost:

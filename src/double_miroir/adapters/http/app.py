@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -2887,6 +2887,21 @@ def create_app(service: ConversationService | None = None) -> Starlette:
 
     app = Starlette(routes=routes, middleware=middleware)
     app.state.service = svc
+
+    @app.middleware("http")
+    async def correlate(request, call_next):
+        # Correlate transport errors without logging payloads or credentials.
+        request_id=uuid4().hex
+        try:
+            response=await call_next(request)
+        except Exception as exc:
+            import logging
+            logging.getLogger("double_miroir.http").error(
+                "request=%s method=%s error_type=%s",request_id,request.method,type(exc).__name__)
+            response=JSONResponse({"type":type(exc).__name__,"error":"Internal request failure",
+                                   "request_id":request_id},status_code=500)
+        response.headers["X-Request-ID"]=request_id
+        return response
 
     if static_dir.exists():
         app.routes.append(Mount("/assets", StaticFiles(directory=static_dir), name="assets"))

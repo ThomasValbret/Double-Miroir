@@ -12,6 +12,8 @@ on:
       - "db/migrations/**"
       - "pyproject.toml"
       - "tests/test_desktop_installer.py"
+      - "tests/test_terminal_journey.py"
+      - "src/double_miroir/adapters/terminal.py"
       - ".github/workflows/desktop-installers.yml"
   push:
     branches: [main]
@@ -25,6 +27,8 @@ on:
       - "db/migrations/**"
       - "pyproject.toml"
       - "tests/test_desktop_installer.py"
+      - "tests/test_terminal_journey.py"
+      - "src/double_miroir/adapters/terminal.py"
       - ".github/workflows/desktop-installers.yml"
   workflow_dispatch:
 
