@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -543,7 +543,7 @@ class RemoteConnectorHub:
         limit: int = 10,
         consume=None,
     ) -> dict[str, Any]:
-        session = self._require_session(session_id, actor=actor)
+        session = replace(self._require_session(session_id, actor=actor))
         if session.status != "active":
             raise PolicyDeniedError("Remote sync session revoked")
         adapter = self.notion if session.provider == "notion" else self.drive
@@ -568,6 +568,11 @@ class RemoteConnectorHub:
         if not result.get("ok"):
             result["session"] = session.to_dict()
             return result
+        start = int(session.cursor or "0")
+        expected = min(max(1, min(int(limit), 50)), max(0, len(session.page_ids) - start))
+        if len(result.get("documents") or []) != expected:
+            result.update(ok=False, error="Incomplete remote batch; cursor unchanged", session=session.to_dict())
+            return result
         if result.get("next_cursor") is not None:
             session.cursor = str(result["next_cursor"])
         else:
@@ -591,7 +596,7 @@ class RemoteConnectorHub:
 
     @serialized_connector
     def revoke_session(self, session_id: UUID, *, actor: UUID, consume=None) -> RemoteSyncSession:
-        session = self._require_session(session_id, actor=actor)
+        session = replace(self._require_session(session_id, actor=actor))
         session.status = "revoked"
         session.revoked_at = _utcnow()
         session.cursor = "0"
