@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from double_miroir.app.connectors.runtime_state import serialized_connector, state_lock
+from double_miroir.app.connectors.runtime_state import serialized_connector, state_lock, atomic_connector
 from double_miroir.domain.entities import Connector, ConnectorKind, ConnectorStatus
 from double_miroir.domain.errors import IsolationError, NotFoundError, PolicyDeniedError
 
@@ -192,6 +192,7 @@ class LocalFolderConnector:
             project_id=project_id,
             config=cfg,
             status="connected",
+            connector_id=uuid4(),
             sync_cursor="0",
         )
         self._save(binding)
@@ -218,8 +219,10 @@ class LocalFolderConnector:
                 "sees_remote_user_fs": False,
             },
         )
-        binding.connector_id = connector.id
-        self._save(binding)
+        # Fresh bindings already have a stable connector ID persisted at creation.
+        if binding.connector_id is None:
+            binding.connector_id = connector.id
+            self._save(binding)
         return connector
 
     def list_for_profile(self, *, actor: UUID, profile_id: UUID) -> list[LocalFolderBinding]:
@@ -248,9 +251,10 @@ class LocalFolderConnector:
         binding.revoked_at = _utcnow()
         binding.sync_cursor = "0"
         binding.revisions = {}
-        if consume is not None:
-            consume(binding)
-        self._save(binding)
+        with atomic_connector(self):
+            if consume is not None:
+                consume(binding)
+            self._save(binding)
         return binding
 
     def list_files(
@@ -408,12 +412,13 @@ class LocalFolderConnector:
             truncated=truncated,
             items=items,
         )
-        if consume is not None:
-            consume(binding, receipt)
-        binding.sync_cursor = cursor_after
-        binding.last_sync_at = _utcnow()
-        binding.revisions = revisions
-        self._save(binding)
+        with atomic_connector(self):
+            if consume is not None:
+                consume(binding, receipt)
+            binding.sync_cursor = cursor_after
+            binding.last_sync_at = _utcnow()
+            binding.revisions = revisions
+            self._save(binding)
         return receipt
 
     def read_files(
