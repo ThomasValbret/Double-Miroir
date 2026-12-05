@@ -80,6 +80,7 @@ def windows_wsl(m):
         raise InstallError("WSL ou PowerShell absent ; utiliser PostgreSQL privé.")
     try:
         m.command([wsl,"--version"],timeout=15,sensitive=True)
+        m.command([wsl,"--status"],timeout=15,sensitive=True)
         return
     except InstallError:
         pass
@@ -95,6 +96,7 @@ def windows_wsl(m):
         raise InstallError("Installation WSL non confirmée. Un redémarrage ou l'activation matérielle de la virtualisation peut être nécessaire. PostgreSQL privé reste disponible.") from exc
     try:
         m.command([wsl,"--version"],timeout=15,sensitive=True)
+        m.command([wsl,"--status"],timeout=15,sensitive=True)
     except InstallError as exc:
         raise InstallError("WSL installé mais non opérationnel : redémarrer Windows puis relancer, ou choisir PostgreSQL privé.") from exc
 
@@ -149,6 +151,10 @@ def ensure_docker(m, *, allow_install=False):
         raise InstallError("Docker introuvable après installation ; choisir PostgreSQL privé.")
     local_context(m)
     if WINDOWS:
+        # Also repair WSL prerequisites when Docker Desktop is already
+        # installed but its daemon cannot start. Existing working engines
+        # return at the beginning of ensure_docker without this mutation.
+        windows_wsl(m)
         # CLI present does not prove that the Linux VM has started.
         try:
             m.docker("desktop","start",timeout=120)
