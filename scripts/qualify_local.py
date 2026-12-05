@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -58,6 +59,7 @@ def clean_environment(root: Path, source: Path) -> dict[str, str]:
     # proxies, credential helpers, pytest options or user's home/config.
     allowed = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL"}
     env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
+    root.mkdir(exist_ok=True)
     for name in ("home", "tmp", "config", "cache", "data"):
         (root / name).mkdir(exist_ok=True)
     env.update({
@@ -211,11 +213,15 @@ class PrivatePostgres:
         return rc == 0 or not (self.data / "postmaster.pid").exists()
 
 
+def git_environment():
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+
+
 def archive_revision(repo, root, revision):
     archive = root / "source.tar"
     with archive.open("wb") as stream:
         subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", revision],
-                       stdout=stream, check=True, timeout=120)
+                       stdout=stream, check=True, timeout=120, env=git_environment())
     source = root / "source"
     source.mkdir()
     with tarfile.open(archive) as tar:
@@ -241,7 +247,7 @@ def main(argv=None):
         parser.error("run full-linux as a non-root user")
     repo = args.repo.resolve()
     revision = subprocess.check_output(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=15
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=15, env=git_environment()
     ).strip()
     with args.report.open("x", encoding="utf-8") as receipt:
         def emit(row):
@@ -259,25 +265,32 @@ def main(argv=None):
         keep_root = False
         try:
             source = archive_revision(repo, root, revision)
+            archived_launcher = source / "scripts" / "qualify_local.py"
+            launcher = Path(__file__).read_text(encoding="utf-8")
+            if archived_launcher.read_text(encoding="utf-8") != launcher:
+                raise RuntimeError("launcher differs from committed revision")
+            emit({"phase": "source", "status": "passed",
+                  "launcher_sha256": hashlib.sha256(launcher.encode()).hexdigest()})
             env = clean_environment(root, source)
-            if args.browser_cache:
-                env["PLAYWRIGHT_BROWSERS_PATH"] = str(args.browser_cache.resolve())
             def phase(name, selectors, required=(), settings=None):
+                phase_env = clean_environment(root / name, source)
+                if args.browser_cache:
+                    phase_env["PLAYWRIGHT_BROWSERS_PATH"] = str(args.browser_cache.resolve())
                 return qualify(name, selectors, required, source=source,
-                               env={**env, **(settings or {})}, root=root,
+                               env={**phase_env, **(settings or {})}, root=root,
                                timeout=args.timeout, emit=emit)
             success = phase("unit", ["tests"])
             if args.suite == "full-linux":
                 pg = PrivatePostgres(root, env, args.pg_bin)
                 dsn = pg.start()
-                db = {**env, "DATABASE_URL": dsn, "DM_REQUIRE_DATABASE": "1",
+                db = {"DATABASE_URL": dsn, "DM_REQUIRE_DATABASE": "1",
                       "DM_ALLOW_PLAIN_PASSWORD": "1"}
                 emit({"phase": "migrations", "status": "started"})
                 # DSN in environment, not argv, and only the disposable cluster.
                 # Suppress migration output: no DSN or local secrets in receipt.
                 with (root / "migration.log").open("wb") as log:
                     rc = run_command([sys.executable, "-m", "double_miroir.cli", "migrate"],
-                                     cwd=source, env=db, timeout=120, stdout=log)
+                                     cwd=source, env={**env, **db}, timeout=120, stdout=log)
                 emit({"phase": "migrations", "status": "passed" if rc == 0 else "failed",
                       "exit_code": rc})
                 if rc != 0:
