@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
+from double_miroir.app.connectors.runtime_state import serialized_connector, state_lock
 from double_miroir.domain.errors import IsolationError, NotFoundError, PolicyDeniedError
 
 
@@ -450,10 +451,34 @@ class DriveReadAdapter:
 class RemoteConnectorHub:
     """Facade: statuses, sessions, paginated fetch, revoke → index cleanup hook."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, state_store: Any | None = None) -> None:
+        self.state_store = state_store
+        self._state_lock = state_lock()
         self.notion = NotionReadAdapter()
         self.drive = DriveReadAdapter()
         self._sessions: dict[UUID, RemoteSyncSession] = {}
+
+    @staticmethod
+    def _decode_session(row: dict) -> RemoteSyncSession:
+        return RemoteSyncSession(
+            id=UUID(row["id"]), profile_id=UUID(row["profile_id"]),
+            project_id=UUID(row["project_id"]) if row.get("project_id") else None,
+            provider=row["provider"], cursor=row["cursor"], status=row["status"],
+            page_ids=list(row["page_ids"]), mode=row["mode"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            revoked_at=datetime.fromisoformat(row["revoked_at"]) if row.get("revoked_at") else None,
+        )
+
+    def _save(self, session: RemoteSyncSession) -> None:
+        if self.state_store is not None:
+            self.state_store.put(session.to_dict())
+        else:
+            self._sessions[session.id] = session
+
+    def list_sessions(self, *, actor: UUID) -> list[RemoteSyncSession]:
+        if self.state_store is not None:
+            return [self._decode_session(row) for row in self.state_store.list(actor)]
+        return [s for s in self._sessions.values() if s.profile_id == actor]
 
     def statuses(self) -> list[dict[str, Any]]:
         return [self.notion.status().to_dict(), self.drive.status().to_dict()]
@@ -506,19 +531,24 @@ class RemoteConnectorHub:
             page_ids=ids,
             mode=mode,
         )
-        self._sessions[session.id] = session
+        self._save(session)
         return session
 
+    @serialized_connector
     def sync_session(
         self,
         session_id: UUID,
         *,
         actor: UUID,
         limit: int = 10,
+        consume=None,
     ) -> dict[str, Any]:
         session = self._require_session(session_id, actor=actor)
         if session.status != "active":
             raise PolicyDeniedError("Remote sync session revoked")
+        adapter = self.notion if session.provider == "notion" else self.drive
+        if adapter.status().mode != session.mode:
+            raise PolicyDeniedError("Remote connector mode changed; open a new session explicitly")
         if session.provider == "notion":
             result = self.notion.fetch_pages(
                 actor=actor,
@@ -535,6 +565,11 @@ class RemoteConnectorHub:
                 start_cursor=session.cursor,
                 limit=limit,
             )
+        if not result.get("ok"):
+            result["session"] = session.to_dict()
+            return result
+        if consume is not None:
+            consume(session, result)
         if result.get("next_cursor") is not None:
             session.cursor = str(result["next_cursor"])
         else:
@@ -549,11 +584,12 @@ class RemoteConnectorHub:
             except ValueError:
                 start = 0
             session.cursor = str(start + len(result.get("documents") or []))
-        self._sessions[session.id] = session
+        self._save(session)
         result["session"] = session.to_dict()
         return result
 
-    def revoke_session(self, session_id: UUID, *, actor: UUID) -> RemoteSyncSession:
+    @serialized_connector
+    def revoke_session(self, session_id: UUID, *, actor: UUID, consume=None) -> RemoteSyncSession:
         session = self._require_session(session_id, actor=actor)
         session.status = "revoked"
         session.revoked_at = _utcnow()
@@ -620,10 +656,13 @@ class RemoteConnectorHub:
         return result
 
     def _require_session(self, session_id: UUID, *, actor: UUID) -> RemoteSyncSession:
-        try:
-            session = self._sessions[session_id]
-        except KeyError as exc:
-            raise NotFoundError(f"Unknown remote session {session_id}") from exc
+        if self.state_store is not None:
+            row = self.state_store.get(session_id)
+            session = self._decode_session(row) if row is not None else None
+        else:
+            session = self._sessions.get(session_id)
+        if session is None:
+            raise NotFoundError(f"Unknown remote session {session_id}")
         if session.profile_id != actor:
             raise IsolationError("Cross-profile remote session denied")
         return session
