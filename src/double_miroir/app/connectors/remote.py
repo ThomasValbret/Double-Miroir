@@ -594,7 +594,9 @@ class RemoteConnectorHub:
         session.status = "revoked"
         session.revoked_at = _utcnow()
         session.cursor = "0"
-        self._sessions[session_id] = session
+        if consume is not None:
+            consume(session)
+        self._save(session)
         return session
 
     def get_session(self, session_id: UUID, *, actor: UUID) -> RemoteSyncSession:
