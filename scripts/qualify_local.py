@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -251,7 +252,8 @@ def main(argv=None):
     ).strip()
     with args.report.open("x", encoding="utf-8") as receipt:
         def emit(row):
-            receipt.write(json.dumps(row, sort_keys=True) + "\n")
+            receipt.write(json.dumps({"time_utc": datetime.now(timezone.utc).isoformat(), **row},
+                                     sort_keys=True) + "\n")
             receipt.flush()
             os.fsync(receipt.fileno())
 
