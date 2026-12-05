@@ -11,21 +11,21 @@ from pathlib import Path
 
 def database_check():
     import psycopg
-    from double_miroir.adapters.persistence.postgres import MIGRATIONS_DIR
-    expected={p.name for p in MIGRATIONS_DIR.glob("*.sql")}
-    if not expected:
-        raise RuntimeError("Missing migrations")
+    from double_miroir.adapters.persistence.postgres import Postgres, migration_status
+    pg = Postgres(os.environ["DATABASE_URL"])
+    try:
+        status = migration_status(pg)
+    finally:
+        pg.close()
     with psycopg.connect(os.environ["DATABASE_URL"],connect_timeout=5) as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT filename FROM schema_migrations")
-            applied={row[0] for row in cur.fetchall()}
             cur.execute("SELECT count(*), count(*) FILTER(WHERE is_admin) FROM accounts")
             accounts,admins=cur.fetchone()
             cur.execute("SELECT count(*) FROM provider_connections WHERE api_key_sealed <> ''")
             encrypted=cur.fetchone()[0]
             cur.execute("SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname='vector')")
             vector=cur.fetchone()[0]
-    return {"missing":sorted(expected-applied),"unknown":sorted(applied-expected),
+    return {**status,
             "account_count":accounts,"admin_count":admins,"encrypted_connections":encrypted,"vector":vector}
 
 
