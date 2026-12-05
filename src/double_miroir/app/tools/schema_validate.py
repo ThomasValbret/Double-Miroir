@@ -40,10 +40,24 @@ def validate_schema(schema: dict[str, Any]) -> None:
         raise SchemaValidationError("Invalid tool schema") from exc
 
 
+def _json_value(value: Any) -> None:
+    if isinstance(value, dict):
+        if any(not isinstance(key, str) for key in value):
+            raise SchemaValidationError("Non-string JSON object key")
+        for item in value.values():
+            _json_value(item)
+    elif isinstance(value, list):
+        for item in value:
+            _json_value(item)
+    elif value is not None and type(value) not in {str, int, float, bool}:
+        raise SchemaValidationError("Non-JSON value")
+
+
 def validate_against_schema(payload: dict[str, Any], schema: dict[str, Any] | None) -> None:
     if not isinstance(payload, dict):
         raise SchemaValidationError("payload must be an object")
     try:
+        _json_value(payload)
         json.dumps(payload, allow_nan=False)
     except (ValueError, TypeError, RecursionError) as exc:
         raise SchemaValidationError("Payload is not finite JSON") from exc
