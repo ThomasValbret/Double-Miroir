@@ -24,6 +24,7 @@ def test_empty_catalog(tmp_path):
     ("001_duplicate.sql", "SELECT 2;"),
     ("bad.sql", "SELECT 3;"),
     ("002_empty.sql", "  "),
+    ("003_gap.sql", "SELECT 3;"),
 ])
 def test_bad_catalog(tmp_path, filename, body):
     (tmp_path / "001_init.sql").write_text("SELECT 1;")
@@ -34,7 +35,7 @@ def test_bad_catalog(tmp_path, filename, body):
 
 def test_missing_initial(tmp_path):
     (tmp_path / "002_next.sql").write_text("SELECT 2;")
-    with pytest.raises(RuntimeError, match="Missing initial"):
+    with pytest.raises(RuntimeError, match="Missing or out-of-order"):
         load_migrations(tmp_path)
 
 
@@ -90,7 +91,7 @@ def test_editable_only_uses_its_own_source(tmp_path, monkeypatch):
     assert resources.resource_path("db/migrations") == root / "db" / "migrations"
 
 
-@pytest.mark.parametrize("relative", ["../secrets", "/tmp/secret"])
+@pytest.mark.parametrize("relative", ["../secrets", "/tmp/secret", "C:/private", "\\rooted", "db\\migrations"])
 def test_resource_path_refuses_escape(relative):
     with pytest.raises(ValueError):
         resources.resource_path(relative)
