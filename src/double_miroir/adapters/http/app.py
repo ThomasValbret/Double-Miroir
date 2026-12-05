@@ -1604,7 +1604,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             receipt = svc.local_folders.sync_bounded(
                 binding_id, actor=sess.profile_id,
                 cursor=str(cursor) if cursor is not None else None,
-                limit=int(limit) if limit is not None else None,
+                limit=min(int(limit), svc.corpus.max_files_per_ingest) if limit is not None else None,
                 consume=ingest,
             )
             items = receipt.items
@@ -1632,6 +1632,10 @@ def create_app(service: ConversationService | None = None) -> Starlette:
 
             def revoke_corpus(binding):
                 nonlocal revoked
+                if binding.project_id is not None:
+                    for source in svc.project_sources.list_for_project(actor=sess.profile_id, project_id=binding.project_id):
+                        if source.ref_id == str(binding.id):
+                            svc.project_sources.revoke(source.id, actor=sess.profile_id)
                 revoked = svc.corpus.revoke_source(
                     actor=sess.profile_id, profile_id=sess.profile_id,
                     source_id=str(binding.id), match_prefix=True,
