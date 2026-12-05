@@ -92,7 +92,8 @@ def materialize_provider(
             supported_tools=CHAT_SUPPORTED_TOOLS,
             available=True,
         )
-        return GeminiProvider(pack=pack, api_key=secret)
+        return GeminiProvider(pack=pack, api_key=secret,
+                              base_url=base or "https://generativelanguage.googleapis.com/v1beta")
     raise DomainError(f"kind non matérialisable: {kind}")
 
 
