@@ -6,13 +6,16 @@ import json
 import os
 import threading
 from pathlib import Path
+import hashlib
+
+from double_miroir.resources import resource_path
 from typing import Any
 from uuid import UUID
 
 from double_miroir.domain.entities import Run, RunEvent
 from double_miroir.domain.states import RunState
 
-MIGRATIONS_DIR = Path(__file__).resolve().parents[4] / "db" / "migrations"
+MIGRATIONS_DIR = resource_path("db/migrations")
 
 
 class Postgres:
