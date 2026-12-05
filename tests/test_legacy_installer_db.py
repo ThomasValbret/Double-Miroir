@@ -42,9 +42,9 @@ def run_installer(tmp_path, env_text, *, dsn=None, mode=None, fail=False, docker
         env["DATABASE_URL"] = dsn
     if mode is not None:
         env["DM_INSTALL_DB_MODE"] = mode
-    # The script uses dirname before activating the venv. Provide only that
-    # executable, not the host PATH (Docker on the test host is irrelevant).
-    (bin_dir / "dirname").symlink_to(shutil.which("dirname"))
+    # Supply only the required system commands, not the host PATH.
+    for executable in ("dirname", "mkdir"):
+        (bin_dir / executable).symlink_to(shutil.which(executable))
     result = subprocess.run([shutil.which("bash"), str(scripts / "install.sh")],
                             env=env, text=True, capture_output=True, timeout=15)
     return result, log.read_text().splitlines() if log.exists() else []
