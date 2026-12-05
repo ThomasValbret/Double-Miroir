@@ -67,6 +67,8 @@ pytest -q         # sans DATABASE_URL : tests PG skippés
 
 ### CI (Partie IV)
 
+Si les runners GitHub Actions sont indisponibles, voir [qualification locale reproductible](docs/local_qualification.md) : suite sans DB ou parcours Linux avec PostgreSQL jetable, Chromium et Bubblewrap, reçu JSONL lié au commit. Aucun accès à la base personnelle ni appel payant demandé.
+
 Jobs distincts dans `.github/workflows/ci.yml` :
 
 | Job | Rôle |
