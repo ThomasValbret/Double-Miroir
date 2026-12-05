@@ -11,8 +11,9 @@ from pydantic import BaseModel, Field
 
 from double_miroir.domain.entities import Environment
 
-# Repo-root relative: sandbox/images/
-_IMAGES_DIR = Path(__file__).resolve().parents[3] / "sandbox" / "images"
+from double_miroir.resources import resource_path
+
+_IMAGES_DIR = resource_path("sandbox/images")
 
 
 class EnvironmentRecipe(BaseModel):
