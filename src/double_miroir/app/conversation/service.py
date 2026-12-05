@@ -4742,6 +4742,7 @@ class ConversationService:
         working = self.orchestrator.working_memory(run_id)
         locked = working.get("locked_inference") or {}
         events = self.orchestrator.journal.list_events(run_id)
+        self.context_authority.check(run, working, "aux:" + phase)
         reservations = [e.payload for e in events if e.event_type == "run.aux_reserved"]
         cap = min(self.inference.max_aux_calls, int(locked.get("max_aux_calls", self.inference.max_aux_calls)))
         elapsed = (datetime.now(timezone.utc) - run.budget.started_at).total_seconds() if run.budget.started_at else 0
@@ -4759,7 +4760,8 @@ class ConversationService:
             deny("unbounded_auxiliary_output")
         prepared = prepare_request_body(dialect=pack.tool_dialect, provider=pack.provider, model=pack.model,
             messages=messages, tools=None, max_tokens=max_tokens, temperature=0.0, options={}, stream=False)
-        if prepared.tokens_est + max_tokens > pack.capabilities.context_tokens:
+        if (prepared.tokens_est + max_tokens > pack.capabilities.context_tokens
+                or max_tokens > (getattr(pack.capabilities, "max_output_tokens", None) or pack.capabilities.context_tokens)):
             deny("auxiliary_context_limit")
         estimate = (prepared.tokens_est + max_tokens) * rate / 1000
         # A durable reservation floor survives interruption between journal and budget update.
