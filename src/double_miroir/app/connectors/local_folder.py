@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -246,7 +246,7 @@ class LocalFolderConnector:
 
     @serialized_connector
     def revoke(self, binding_id: UUID, *, actor: UUID, consume=None) -> LocalFolderBinding:
-        binding = self.get(binding_id, actor=actor)
+        binding = replace(self.get(binding_id, actor=actor))
         binding.status = "revoked"
         binding.revoked_at = _utcnow()
         binding.sync_cursor = "0"
