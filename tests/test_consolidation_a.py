@@ -173,3 +173,56 @@ def test_pg_concurrent_registration_cannot_overwrite_existing_account():
         assert store.get_profile_for_account(account.id).display_name == password_hash
     finally:
         pg.close()
+
+
+def test_stale_probe_cannot_qualify_rotated_connection():
+    from double_miroir.adapters.persistence.connection_store import MemoryConnectionStore
+    from double_miroir.app.connections.service import SecretBox
+
+    store = MemoryConnectionStore()
+    box = SecretBox()
+    first = ConnectionService(store=store, box=box)
+    other = ConnectionService(store=store, box=box)
+    conn = first.add(kind="openai", api_key="fixture-old", models=["fixture-model"])
+    old_revision = conn.revision
+    other.renew_key(conn.id, "fixture-new")
+    with pytest.raises(DomainError, match="changed"):
+        first.reveal_secret(conn.id, expected_revision=old_revision)
+    with pytest.raises(DomainError, match="changed"):
+        first.mark_inference(conn.id, ok=True, expected_revision=old_revision)
+    assert first.reveal_secret(conn.id) == "fixture-new"
+    assert not first.get(conn.id).inference_ok
+
+
+def test_pg_probe_update_cannot_restore_revoked_connection():
+    from helpers_ci import require_database_url
+    from double_miroir.adapters.persistence.postgres import Postgres
+    from double_miroir.adapters.persistence.connection_store import PostgresConnectionStore
+    from double_miroir.app.connections.service import SecretBox
+
+    pg = Postgres(require_database_url())
+    store = PostgresConnectionStore(pg)
+    box = SecretBox()
+    svc = ConnectionService(store=store, box=box)
+    conn = svc.add(kind="openai", api_key="fixture", models=["fixture-model"])
+    revision = conn.revision
+    try:
+        # Keep a detached pre-revocation result (as if an HTTP probe were in flight).
+        stale = store.get(conn.id)
+        svc.disable(conn.id)
+        stale.inference_ok = True
+        assert not store.record_probe(stale, expected_revision=revision)
+        current = store.get(conn.id)
+        assert not current.enabled and not current.inference_ok
+        assert current.revision > revision
+    finally:
+        store.delete(conn.id)
+        pg.close()
+
+
+def test_missing_migration_resources_is_an_error(tmp_path, monkeypatch):
+    from double_miroir.adapters.persistence import postgres
+
+    monkeypatch.setattr(postgres, "MIGRATIONS_DIR", tmp_path)
+    with pytest.raises(RuntimeError, match="No SQL migrations"):
+        postgres.apply_migrations("unused")
