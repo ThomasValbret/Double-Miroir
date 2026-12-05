@@ -230,8 +230,9 @@ class TerminalClient:
     def download(self,kind,ident,dest):
         ident=uid(ident);p=Path(dest).expanduser()
         if p.exists() or p.is_symlink():raise TerminalError("Destination existante : aucun écrasement.")
-        if kind=="file":
-            path=f"/attachments/{ident}/download"
+        if kind in {"file","artifact"}:
+            path=(f"/attachments/{ident}/download" if kind=="file" else
+                  f"/artifacts/{ident}/content?download=1")
             with self.http.stream("GET",path) as response:
                 if not 200<=response.status_code<300:
                     response.read()
@@ -245,9 +246,6 @@ class TerminalClient:
                     chunks.append(chunk)
                 blob=b"".join(chunks)
                 if size is not None and int(size)!=len(blob):raise TerminalError("Taille de fichier incohérente.")
-        elif kind=="artifact":
-            row=self.request("GET",f"/artifacts/{ident}/content")
-            blob=row["content"].encode("utf-8");digest=row["content_hash"]
         else:raise TerminalError("Type file ou artifact.")
         if not digest or hashlib.sha256(blob).hexdigest()!=digest:
             raise TerminalError("Empreinte SHA-256 non vérifiée ; aucun fichier écrit.")
@@ -316,10 +314,17 @@ class TerminalClient:
         rows=self.request("GET",self.require_thread()+"/messages")["messages"]
         for row in rows:
             if row.get("run_id"):self.say(f"{row['id']} run={row['run_id']} état={row.get('run_state')} rôle={row['role']}")
-        if self.pending:self.say("Commande incertaine : "+str(self.pending["key"])+" ; /adopt RUN ou /discard-pending après vérification.")
+        if self.pending:
+            if self.pending["kind"]=="cycle":
+                self.say(json.dumps(self.request("GET",self.require_thread()+"/multi-chat/cycles"),ensure_ascii=False,indent=2))
+                self.say("Cycle incertain : "+self.pending["key"]+" ; /multichat adopt ID ou /discard-pending.")
+            else:
+                self.say("Commande incertaine : "+str(self.pending["key"])+" ; /adopt RUN ou /discard-pending après vérification.")
         return rows
 
     def adopt(self,rid):
+        if self.cycle_id or (self.pending and self.pending["kind"]!="run"):
+            raise TerminalError("Un cycle doit être résolu d'abord.")
         rid=uid(rid)
         row=self.request("GET",f"/runs/{rid}")
         if row["conversation_id"]!=self.thread:raise TerminalError("Run hors conversation.")
@@ -335,6 +340,37 @@ class TerminalClient:
         else:
             self.say(f"Conversation={self.thread} · modèle={self.selection} · pièces={self.attachments} · erreur={self.last_error}")
         if self.pending:self.say("Admission incertaine : "+str(self.pending["key"]))
+
+    def guided_multi(self,ask):
+        """Interactive creation/edit without a JSON file."""
+        self.idle()
+        existing=self.request("GET",self.require_thread()+"/multi-chat").get("config")
+        self.models()
+        n=int(ask("Nombre de participants [2-5] : "))
+        if not 2<=n<=5:raise TerminalError("Deux à cinq participants requis.")
+        colors=["#315d86","#80512f","#427a55","#855c8d","#b08d35"]
+        participants=[]
+        for i in range(n):
+            self.say(f"Participant {i+1}")
+            name=ask("Nom : ").strip() or f"Participant {i+1}"
+            provider=ask("Provider : ").strip()
+            model=ask("Modèle exact : ").strip()
+            conn=ask("UUID de connexion (vide si aucune) : ").strip()
+            effort=ask("Effort [auto/rapide/approfondi] : ").strip() or "auto"
+            ceiling=ask("Plafond de sortie [auto] : ").strip() or "auto"
+            budget=float(ask("Budget individuel USD [1] : ").strip() or "1")
+            system=ask("Prompt système (vide = défaut) : ")
+            participants.append({"id":str(uuid4()),"name":name,"color":colors[i],
+                "provider":provider,"model":model,"connection_id":uid(conn) if conn else None,
+                "effort":effort,"max_output_tokens":ceiling if ceiling=="auto" else int(ceiling),
+                "max_cost_usd":budget,"settings":{"system_prompt":system or None}})
+        indexes=[int(x)-1 for x in ask("Ordre (ex. 1 2 1, jusqu'à 7 interventions) : ").split()]
+        if not 1<=len(indexes)<=7 or any(i<0 or i>=n for i in indexes):
+            raise TerminalError("Ordre invalide.")
+        mode=ask("Mémoire [fresh/shared/provider/biography] : ").strip() or "fresh"
+        config={"participants":participants,"order":[participants[i]["id"] for i in indexes],"memory":mode}
+        if existing and ask("Remplacer la configuration pour les prochains cycles ? OUI : ")!="OUI":return
+        return self.multi_config(config)
 
     def multi_config(self,config=None):
         path=self.require_thread()+"/multi-chat"
@@ -401,7 +437,22 @@ class TerminalClient:
             else:self.model(*args)
         elif cmd=="/config":
             scope=args[0] if args else "thread"
-            self.preferences(scope,json.loads(Path(args[1]).read_text(encoding="utf-8")) if len(args)>1 else None)
+            if scope=="ceiling":
+                self.idle()
+                val=args[1] if len(args)>1 else ask("Plafond de génération (auto, inherit ou entier) : ")
+                self.say(json.dumps(self.request("PATCH",self.require_thread(),json={
+                    "generation_ceiling":val}),ensure_ascii=False,indent=2))
+            elif len(args)>1 and args[1]=="set":
+                self.idle()
+                key=args[2]
+                raw=" ".join(args[3:]) if len(args)>3 else ask("Valeur JSON : ")
+                self.preferences(scope,{key:json.loads(raw)})
+            elif len(args)>1 and args[1]=="edit":
+                self.idle()
+                self.say("Objet JSON (seules les propriétés à modifier) :")
+                self.preferences(scope,json.loads(ask("")))
+            else:
+                self.preferences(scope,json.loads(Path(args[1]).read_text(encoding="utf-8")) if len(args)>1 else None)
         elif cmd=="/connect":
             kind,label,models,endpoint=args
             self.connect(kind,label,models.split(","),"" if endpoint=="-" else endpoint,secret("Clé API : "))
@@ -409,6 +460,13 @@ class TerminalClient:
         elif cmd=="/files":self.files()
         elif cmd=="/download":self.download(*args)
         elif cmd=="/status":self.status()
+        elif cmd=="/doctor":
+            self.say(json.dumps({"health":self.request("GET","/health"),
+                "isolation":self.request("GET","/isolation"),
+                "active_run":self.run_id,"last_run":self.last_run_id,
+                "cursor":self.cursor,"last_error":self.last_error},ensure_ascii=False,indent=2))
+            if self.last_run_id:
+                self.say(json.dumps(self.request("GET",f"/runs/{self.last_run_id}/inspect"),ensure_ascii=False,indent=2))
         elif cmd=="/follow":self.follow()
         elif cmd=="/recover":self.recover()
         elif cmd=="/adopt":self.adopt(args[0])
@@ -437,15 +495,25 @@ class TerminalClient:
             elif mode=="set":self.multi_config(json.loads(Path(args[1]).read_text(encoding="utf-8")))
             elif mode=="new":
                 self.new(" ".join(args[2:]) or "Multi-chat")
-                self.multi_config(json.loads(Path(args[1]).read_text(encoding="utf-8")))
+                if len(args)>1:self.multi_config(json.loads(Path(args[1]).read_text(encoding="utf-8")))
+                else:self.guided_multi(ask)
+            elif mode=="edit":
+                self.guided_multi(ask)
             elif mode=="adopt":
-                self.idle();cid=uid(args[1])
-                self.request("GET",self.require_thread()+"/multi-chat/cycles/"+cid);self.cycle_id=cid
+                cid=uid(args[1])
+                if self.run_id or self.cycle_id or (self.pending and
+                        (self.pending["kind"]!="cycle" or self.pending["key"]!=cid)):
+                    raise TerminalError("Commande en cours non résolue.")
+                self.request("GET",self.require_thread()+"/multi-chat/cycles/"+cid)
+                self.cycle_id=cid;self.pending=None
             elif mode=="send":
                 content=ask("Message : ")
                 transcript=ask("Partager transcript entre participants ? OUI : ")=="OUI"
                 memory=ask("Partager mémoire admise ? OUI : ")=="OUI"
-                self.multi_send(content,float(args[1]),transcript=transcript,memory=memory)
+                sources=[uid(x) for x in args[2:]]
+                source_consent=bool(sources) and ask("Partager ces sources de projet ? OUI : ")=="OUI"
+                self.multi_send(content,float(args[1]),transcript=transcript,memory=memory,
+                                sources=sources,source_consent=source_consent)
             elif mode in {"pause","stop","resume"}:self.multi_action(mode," ".join(args[1:]) or None)
             else:raise TerminalError("Commande multi-chat inconnue.")
         elif cmd=="/paste":
@@ -461,12 +529,13 @@ class TerminalClient:
 
 HELP="""/new [titre] | /threads | /open ID | /projects | /project ID [titre]
 /model [provider modèle [connexion|- [auto|rapide|approfondi]]]
-/config [profile|thread|native] [fichier.json] | /connect kind label modèles_csv url|-
+/config [profile|thread|native] [fichier.json|edit|set CLÉ VALEUR_JSON]
+/config ceiling [auto|inherit|nombre] | /connect kind label modèles_csv url|-
 /attach "chemin" | /files | /download file|artifact ID "destination"
-/history | /paste (puis /end) | /status | /inspect [RUN] | /follow | /cancel
+/history | /paste (puis /end) | /status | /doctor | /inspect [RUN] | /follow | /cancel
 /exec ARTIFACT (version et empreinte figées, confirmation, réseau fermé)
 /recover | /adopt RUN | /discard-pending (après vérification)
-/multichat show|set fichier.json|new fichier.json [titre]|send budget
+/multichat show|edit|set fichier.json|new [fichier.json] [titre]|send budget [source-ID...]
 /multichat adopt ID|pause|resume [intervention]|stop
 /quit : quitter sans annuler le run. Ctrl-C : interrompre uniquement la lecture.
 Les médias sont des fichiers, jamais affichés ou joués dans le terminal.

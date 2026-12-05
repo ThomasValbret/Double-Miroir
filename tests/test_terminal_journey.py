@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import struct
+import zlib
 import hashlib
 import os
 from dataclasses import replace
@@ -13,6 +15,14 @@ from starlette.testclient import TestClient
 
 from double_miroir.adapters.http import create_app
 from double_miroir.adapters.terminal import TerminalClient, TerminalError, visible
+
+
+def png_bytes(value):
+    def chunk(tag,body):
+        return struct.pack(">I",len(body))+tag+body+struct.pack(">I",zlib.crc32(tag+body)&0xffffffff)
+    header=struct.pack(">IIBBBBB",2,2,8,2,0,0,0)
+    rows=(b"\0"+bytes([value,0,0])*2)*2
+    return b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",header)+chunk(b"IDAT",zlib.compress(rows))+chunk(b"IEND",b"")
 
 
 def test_terminal_control_sequences():
@@ -48,7 +58,7 @@ def test_tui_three_turns_image_execution_and_context(monkeypatch,tmp_path):
         cli.open(str(conv.id))
         cli.command("/model mock-alpha alpha-echo")
         cli.preferences("thread",{"temperature":0.2})
-        png=base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZsAAAAASUVORK5CYII=")
+        png=png_bytes(180)
         image=tmp_path/"fixture.png";image.write_bytes(png)
         upload=cli.upload(image)
         assert upload["content_hash"]==hashlib.sha256(png).hexdigest()
@@ -61,8 +71,15 @@ def test_tui_three_turns_image_execution_and_context(monkeypatch,tmp_path):
         prompt=("Exécute ce code Python et crée le fichier de résultat :\n"
                 "\x60\x60\x60python\n"
                 "from pathlib import Path\n"
+                "import struct,zlib\n"
                 "total=sum([10,20,30])\n"
                 "Path('result27.txt').write_text(str(total),encoding='utf-8')\n"
+                "def chunk(tag,body):\n"
+                "    return struct.pack('>I',len(body))+tag+body+struct.pack('>I',zlib.crc32(tag+body)&0xffffffff)\n"
+                "header=struct.pack('>IIBBBBB',2,2,8,2,0,0,0)\n"
+                "rows=(bytes([0])+bytes([total,0,0])*2)*2\n"
+                "blob=bytes([137,80,78,71,13,10,26,10])+chunk(b'IHDR',header)+chunk(b'IDAT',zlib.compress(rows))+chunk(b'IEND',b'')\n"
+                "Path('result27.png').write_bytes(blob)\n"
                 "print(total)\n"
                 "\x60\x60\x60")
         two=cli.send(prompt)
@@ -76,6 +93,8 @@ def test_tui_three_turns_image_execution_and_context(monkeypatch,tmp_path):
         assert not result.get("demo_limited")
         asset=next(a for a in result["assets"] if a["filename"].endswith("result27.txt"))
         assert cli.download("file",asset["id"],tmp_path/"result.txt").read_text()=="60"
+        image_asset=next(a for a in result["assets"] if a["filename"].endswith("result27.png"))
+        assert cli.download("file",image_asset["id"],tmp_path/"generated.png").read_bytes()==png_bytes(60)
         inspection=cli.request("GET",f"/runs/{rid}/inspect")
         assert any(x.get("tool")=="code.exec" and x.get("ok") for x in inspection["trace"])
         # Attach the actual result in the third turn (explicit selection).
@@ -98,6 +117,7 @@ def test_tui_three_turns_image_execution_and_context(monkeypatch,tmp_path):
             second.open(str(conv.id))
             assert [x["id"] for x in second.history()]==[x["id"] for x in messages]
             assert second.download("file",asset["id"],tmp_path/"after-restart.txt").read_text()=="60"
+            assert second.download("file",image_asset["id"],tmp_path/"after-restart.png").read_bytes()==png_bytes(60)
         finally:
             second.close()
         # A TUI passive follow cannot activate any executor.
@@ -105,5 +125,29 @@ def test_tui_three_turns_image_execution_and_context(monkeypatch,tmp_path):
         cli.adopt(three["id"])
         assert cli.follow()["state"]=="COMPLETE"
         print("PASS prompt+PNG / real sandbox code+artifact / third turn / PostgreSQL restart / passive replay")
+    finally:
+        cli.close()
+
+
+
+def test_binary_artifact_export_and_http_correlation(monkeypatch,tmp_path):
+    from double_miroir.app.conversation.service import ConversationService
+    from double_miroir.domain.entities import ArtifactKind
+    monkeypatch.setenv("DM_ALLOW_PLAIN_PASSWORD","1")
+    app=ConversationService()
+    account,profile,_=app.auth.register(email="tui-binary@localhost",
+        password="fixture-password123",display_name="TUI")
+    app.workspace.ensure_account_profile(account,profile)
+    art,ver=app.artifacts.create(profile_id=profile.id,title="binary.png",
+        kind=ArtifactKind.DOCUMENT,content=png_bytes(90))
+    web=TestClient(create_app(app))
+    cli=TerminalClient("https://testserver",transport=web._transport,output=lambda s:None)
+    try:
+        cli.login("tui-binary@localhost","fixture-password123")
+        data=cli.download("artifact",art.id,tmp_path/"image.png")
+        assert data.read_bytes()==png_bytes(90)
+        resp=web.get("/artifacts/"+str(art.id)+"/content?download=1")
+        assert resp.status_code in {401,403,404}
+        assert len(resp.headers["X-Request-ID"])==32
     finally:
         cli.close()

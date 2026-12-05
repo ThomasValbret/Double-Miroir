@@ -98,6 +98,38 @@ def _journal_event_stream(svc: ConversationService, run_id: UUID, cursor: int):
         time.sleep(0.05)
 
 
+class RequestCorrelation:
+    """Correlation and safe failure envelope without buffering the SSE stream."""
+    def __init__(self,app):
+        self.app=app
+
+    async def __call__(self,scope,receive,send):
+        if scope["type"]!="http":
+            await self.app(scope,receive,send)
+            return
+        request_id=uuid4().hex
+        started=False
+        async def correlated(message):
+            nonlocal started
+            if message["type"]=="http.response.start":
+                started=True
+                message={**message,"headers":list(message.get("headers",[]))+
+                         [(b"x-request-id",request_id.encode("ascii"))]}
+            await send(message)
+        try:
+            await self.app(scope,receive,correlated)
+        except Exception as exc:
+            import logging
+            logging.getLogger("double_miroir.http").error(
+                "request=%s method=%s error_type=%s response_started=%s",
+                request_id,scope.get("method"),type(exc).__name__,started)
+            if started:
+                raise
+            response=JSONResponse({"type":type(exc).__name__,"error":"Internal request failure",
+                                   "request_id":request_id},status_code=500)
+            await response(scope,receive,correlated)
+
+
 def create_app(service: ConversationService | None = None) -> Starlette:
     svc = service or compose_service()
     static_dir = Path(__file__).resolve().parent / "static"
@@ -2267,6 +2299,12 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         from double_miroir.app.artifacts.code_canvas import download_filename
 
         fname = download_filename(art.title, art.language, version=ver.version)
+        if request.query_params.get("download") == "1":
+            return Response(blob,media_type="application/octet-stream",headers={
+                "Content-Disposition":content_disposition_attachment(fname),
+                "X-Content-Hash":ver.content_hash,"X-Byte-Size":str(len(blob)),
+                "X-Artifact-Version":str(ver.version),
+            })
         return JSONResponse(
             {
                 "artifact_id": str(artifact_id),
@@ -2876,6 +2914,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
     ]
 
     middleware = [
+        Middleware(RequestCorrelation),
         Middleware(
             CORSMiddleware,
             allow_origins=["*"],
@@ -2887,21 +2926,6 @@ def create_app(service: ConversationService | None = None) -> Starlette:
 
     app = Starlette(routes=routes, middleware=middleware)
     app.state.service = svc
-
-    @app.middleware("http")
-    async def correlate(request, call_next):
-        # Correlate transport errors without logging payloads or credentials.
-        request_id=uuid4().hex
-        try:
-            response=await call_next(request)
-        except Exception as exc:
-            import logging
-            logging.getLogger("double_miroir.http").error(
-                "request=%s method=%s error_type=%s",request_id,request.method,type(exc).__name__)
-            response=JSONResponse({"type":type(exc).__name__,"error":"Internal request failure",
-                                   "request_id":request_id},status_code=500)
-        response.headers["X-Request-ID"]=request_id
-        return response
 
     if static_dir.exists():
         app.routes.append(Mount("/assets", StaticFiles(directory=static_dir), name="assets"))
