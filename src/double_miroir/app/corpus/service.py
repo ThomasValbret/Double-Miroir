@@ -1045,8 +1045,10 @@ class CorpusService:
             f"url:{source_id}:",
             f"remote-session:{source_id}:",
         )
-        for entry in list(self._entries.values()):
-            if entry.profile_id != profile_id:
+        rows = (self.store.list_entries(profile_id=profile_id, include_revoked=False)
+                if self.store is not None else list(self._entries.values()))
+        for entry in rows:
+            if entry.profile_id != profile_id or entry.revoked_at is not None:
                 continue
             sid = entry.source_id
             hit = sid == source_id or (
@@ -1056,13 +1058,10 @@ class CorpusService:
                 hit = (
                     (prefix is not None and sid.startswith(prefix))
                     or any(sid.startswith(p) for p in alt_prefixes)
-                    or source_id in sid
                 )
             if hit:
                 entry.revoked_at = now
-                self._entries[entry.id] = entry
-                if self.store is not None and hasattr(self.store, "upsert_entry"):
-                    self.store.upsert_entry(entry)
+                self._put(entry)
                 n += 1
         if n == 0 and self.store is not None and hasattr(self.store, "revoke_by_source"):
             n = self.store.revoke_by_source(profile_id=profile_id, source_id=source_id)
@@ -1200,9 +1199,9 @@ class CorpusService:
         return entry
 
     def _put(self, entry: CorpusEntry) -> None:
-        self._index_local(entry)
         if self.store is not None and hasattr(self.store, "upsert_entry"):
             self.store.upsert_entry(entry)
+        self._index_local(entry)
 
     def _index_local(self, entry: CorpusEntry) -> None:
         self._entries[entry.id] = entry
@@ -1216,6 +1215,12 @@ class CorpusService:
     def _candidates(
         self, profile_id: UUID, project_id: UUID | None
     ) -> list[CorpusEntry]:
+        if self.store is not None:
+            # Authoritative reads also observe revocation by another process
+            # and never serve the local mirror of a rolled-back transaction.
+            return [entry for entry in self.store.list_entries(
+                profile_id=profile_id, project_id=project_id, include_revoked=True
+            ) if entry.profile_id == profile_id and entry.project_id in {None, project_id}]
         key = f"{profile_id}:{project_id or ''}"
         ids = list(self._by_project.get(key) or [])
         # Also include project-less entries when querying a project.
