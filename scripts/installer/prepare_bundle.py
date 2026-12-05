@@ -19,7 +19,7 @@ def prepare(target):
         raise RuntimeError("Pixi must be installed in the build environment")
     shutil.copy2(pixi,target/("pixi.exe" if os.name=="nt" else "pixi"))
     subprocess.run(["git","archive","--format=zip","-o",str(target/"project.zip"),"HEAD",
-                    "README.md","pyproject.toml","src","db","sandbox/images","evals","scripts/installer/managed_server.py"],
+                    "README.md","LICENSE","pyproject.toml","src","db","sandbox/images","evals","scripts/installer/managed_server.py"],
                    cwd=root,check=True)
     return target
 
