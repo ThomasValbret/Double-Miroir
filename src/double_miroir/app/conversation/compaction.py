@@ -130,6 +130,8 @@ def compact_history(
     call_port: object | None = None,
     run_id: UUID | None = None,
     meta_out: dict[str, Any] | None = None,
+    strict: bool = False,
+    cache_result: bool = True,
 ) -> str:
     if not enabled or not old_messages:
         return prior_summary or ""
@@ -175,7 +177,11 @@ def compact_history(
         else:
             result = provider.complete(req)
         text = (result.text or "").strip()
+        if not text or result.tool_calls or result.finish_reason not in {"stop", "STOP"}:
+            raise ValueError("Invalid compaction completion")
     except Exception:
+        if strict:
+            raise
         lines = [f"{m.role.value}: {m.content[:240]}" for m in old_messages[-8:]]
         text = (prior_summary + "\n" if prior_summary else "") + (
             "FAITS_ETABLIS :\n" + "\n".join(lines)
@@ -184,7 +190,7 @@ def compact_history(
     if meta_out is not None:
         meta_out["cache_hit"] = False
         meta_out["fallback"] = fallback
-    if conversation_id is not None and text:
+    if conversation_id is not None and text and cache_result and fallback is None:
         store_summary(
             conversation_id=conversation_id,
             old_messages=old_messages,
