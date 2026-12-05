@@ -666,6 +666,11 @@ class Manager:
         self.checkpoint("database.provision","ok")
         with self.stage("database.connect"):
             self.wait_database(dsn)
+        if _upgrade:
+            from upgrade import database_identity
+            marker = self.state.get("upgrade") or {}
+            if not marker.get("database_identity") or database_identity(self, dsn) != marker["database_identity"]:
+                raise InstallError("La base jointe ne correspond pas à la sauvegarde : aucune migration.")
         # Seal even external DB identity before the first migration attempt.
         s=self.state;s["db_backend_locked"]=True;self.save(s)
         self.log("Application des migrations PostgreSQL.")
