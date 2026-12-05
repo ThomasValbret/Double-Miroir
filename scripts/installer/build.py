@@ -31,6 +31,17 @@ def main():
     with executable.open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
     (output/(executable.name+".sha256")).write_text(digest+"  "+executable.name+"\n",encoding="ascii")
     print(executable)
+    # Separate console binary: Windows --windowed has no standard streams.
+    console=name.replace("Setup-","Console-")
+    subprocess.run([sys.executable,"-m","PyInstaller","--noconfirm","--clean","--onefile","--console",
+        "--name",console,"--distpath",str(output),"--workpath",str(root/"build"/"console-pyinstaller"),
+        "--specpath",str(root/"build"),"--add-binary",str(uv)+":.","--add-binary",str(pixi)+":.",
+        "--add-data",str(assets/"project.zip")+":.",str(root/"scripts/installer/console_entry.py")],
+        cwd=root,check=True)
+    executable=output/(console+(".exe" if os.name=="nt" else ""))
+    with executable.open("rb") as f:digest=hashlib.file_digest(f,"sha256").hexdigest()
+    (output/(executable.name+".sha256")).write_text(digest+"  "+executable.name+"\n",encoding="ascii")
+    print(executable)
 
 
 if __name__=="__main__":
