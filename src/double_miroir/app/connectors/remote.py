@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
-from double_miroir.app.connectors.runtime_state import serialized_connector, state_lock
+from double_miroir.app.connectors.runtime_state import serialized_connector, state_lock, atomic_connector
 from double_miroir.domain.errors import IsolationError, NotFoundError, PolicyDeniedError
 
 
@@ -568,8 +568,6 @@ class RemoteConnectorHub:
         if not result.get("ok"):
             result["session"] = session.to_dict()
             return result
-        if consume is not None:
-            consume(session, result)
         if result.get("next_cursor") is not None:
             session.cursor = str(result["next_cursor"])
         else:
@@ -584,7 +582,10 @@ class RemoteConnectorHub:
             except ValueError:
                 start = 0
             session.cursor = str(start + len(result.get("documents") or []))
-        self._save(session)
+        with atomic_connector(self):
+            if consume is not None:
+                consume(session, result)
+            self._save(session)
         result["session"] = session.to_dict()
         return result
 
@@ -594,9 +595,10 @@ class RemoteConnectorHub:
         session.status = "revoked"
         session.revoked_at = _utcnow()
         session.cursor = "0"
-        if consume is not None:
-            consume(session)
-        self._save(session)
+        with atomic_connector(self):
+            if consume is not None:
+                consume(session)
+            self._save(session)
         return session
 
     def get_session(self, session_id: UUID, *, actor: UUID) -> RemoteSyncSession:
