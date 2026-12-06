@@ -213,6 +213,7 @@
     window.DMMissions?.reset();
     window.DMPersonal?.reset();
     window.DMMulti?.reset();
+    $("#threads-list").replaceChildren();$("#chat-log").replaceChildren();$("#chat-input").value="";
     activateTab("overview");
     $("#view-login").hidden = false;
     $("#view-app").hidden = true;
@@ -305,7 +306,7 @@
       conv=rows.find(x=>x.id===state.conversationId&&!x.archived&&!x.temporary);
       if(!conv){
         conv=window.DMWorkspaceNavigation.sortThreads(rows.filter(x=>!x.archived&&!x.temporary))[0];
-        if(state.conversationId)setChatStatus("Ancien fil indisponible dans les fils actifs. Vérifiez les archives.");
+        if(state.conversationId)setChatStatus("Ancien fil indisponible dans les fils actifs. Vérifiez les archives ou la vue Fils temporaires.");
       }
     }
     if(!conv){
@@ -1537,7 +1538,7 @@
       await window.DMPersonal?.flush();await window.DMMulti?.flush();
       saveComposerDraft();clearPendingAttachments();hideRail();clearAgenticStatus();
       await bootstrapWorkspace({forceNew:true,projectId,temporary});
-      $("#threads-scope").value=temporary?"temporary":"all";$("#threads-archived").checked=false;$("#threads-search").value="";
+      state.historyProjectId=null;$("#threads-scope").value=temporary?"temporary":"all";$("#threads-archived").checked=false;$("#threads-search").value="";
       await refreshThreads();activateTab("overview");
       $("#chat-input").focus();
     }catch(ex){setChatError(ex.message);projectStatus(ex.message);}
@@ -2073,7 +2074,7 @@
             try {
               if(state.conversationId===id)await window.DMMulti?.flush();
               await api(`/conversations/${id}/lifecycle`, {method:"POST",json:{action:c.archived?"restore":"archive",revision:c.lifecycle_revision}});
-              if(c.archived){$("#threads-archived").checked=false;$("#threads-search").value="";}
+              if(c.archived){$("#threads-archived").checked=false;$("#threads-search").value="";$("#threads-scope").value="all";state.historyProjectId=null;}
               if (!c.archived && state.conversationId===id) {
                 saveComposerDraft(); state.conversationId=null; state.activeRunId=null;
                 updateChatIdentity(null);persistWorkspace(); renderThread([]); restoreComposerDraft();
@@ -2103,7 +2104,7 @@
           persistWorkspace();
           renderThread(msgs.messages || []);
           restoreComposerDraft();
-          setChatStatus(`Fil ${String(id).slice(0, 8)}`);
+          setChatStatus("Conversation ouverte");
           updateComposerProjectLabel();
           await refreshProjectsRail();
           await refreshComposerSources();
