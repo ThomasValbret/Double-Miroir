@@ -198,7 +198,7 @@ def test_docker_remote_context_not_modified(tmp_path,monkeypatch):
 
 def test_linux_docker_package_plan_uses_no_shell(tmp_path,monkeypatch):
     import prerequisites
-    monkeypatch.setattr(prerequisites.Path,"is_file",lambda self:str(self)=="/usr/bin/apt-get")
+    monkeypatch.setattr(prerequisites.Path,"is_file",lambda self:self.as_posix()=="/usr/bin/apt-get")
     plan=prerequisites.linux_docker_plan()
     assert plan==[["/usr/bin/apt-get","update"],
                   ["/usr/bin/apt-get","install","-y","--no-remove","docker.io"]]
