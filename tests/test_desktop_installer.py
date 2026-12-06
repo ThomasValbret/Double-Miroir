@@ -335,3 +335,49 @@ def test_windows_native_non_ascii_root_refused_before_provision(tmp_path, monkey
         assert not m.path("pg-runtime").exists()
     monkeypatch.setattr(native_db,"WINDOWS",False)
     native_db.validate_native_root(m.root)
+
+
+def test_daemon_launcher_does_not_wait_for_inherited_output_eof(tmp_path):
+    """The child keeps inherited stdout/stderr open until the caller returns."""
+    m=make(tmp_path)
+    release=tmp_path/"release"
+    ready=tmp_path/"ready"
+    child=("import pathlib,sys,time; "
+           "ready=pathlib.Path(sys.argv[1]); release=pathlib.Path(sys.argv[2]); "
+           "ready.touch(); "
+           "deadline=time.monotonic()+15; "
+           "exec('while not release.exists() and time.monotonic()<deadline:\\n time.sleep(.05)')")
+    launcher=("import subprocess,sys; "
+              "subprocess.Popen([sys.executable,'-c',sys.argv[1],sys.argv[2],sys.argv[3]],"
+              "stdin=subprocess.DEVNULL); print('launcher exited',flush=True)")
+    try:
+        assert m.command([sys.executable,"-c",launcher,child,ready,release],
+                         timeout=5,spawns_daemon=True)=="launcher exited"
+    finally:
+        release.touch()
+
+
+def test_daemon_launcher_timeout_is_reported(tmp_path):
+    m=make(tmp_path)
+    with pytest.raises(InstallError,match="TimeoutExpired"):
+        m.command([sys.executable,"-c","import time; time.sleep(20)"],
+                  timeout=1,spawns_daemon=True)
+    failed=[r for r in m.diagnostic_tail() if r["status"]=="command_failed"]
+    # Outside an operation the journal may be disabled; exception is mandatory.
+    if failed:
+        assert failed[-1]["error_type"]=="TimeoutExpired"
+
+
+def test_pg_ctl_start_uses_daemon_launcher_only(tmp_path,monkeypatch):
+    from native_db import NativeDatabase
+    m=make(tmp_path,"native")
+    n=NativeDatabase(m)
+    monkeypatch.setattr(n,"exe",lambda name:name)
+    calls=[]
+    monkeypatch.setattr(m,"command",lambda args,**kw:calls.append((args,kw)) or "")
+    n.run("pg_ctl","start","-D",n.cluster,timeout=80)
+    n.run("pg_ctl","stop","-D",n.cluster)
+    n.run("pg_ctl","--version")
+    assert calls[0][1]["spawns_daemon"] is True
+    assert calls[0][1]["timeout"]==80
+    assert all("spawns_daemon" not in kw for _,kw in calls[1:])

@@ -13,6 +13,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -412,17 +413,35 @@ class Manager:
             except ValueError:continue
         return rows[-60:]
 
-    def command(self, args, *, env=None, cwd=None, timeout=120, stdin=None, sensitive=False):
+    def command(self, args, *, env=None, cwd=None, timeout=120, stdin=None, sensitive=False,
+                spawns_daemon=False):
         executable=Path(str(args[0])).name
         started=time.monotonic()
         self.checkpoint(self.current_stage,"command_begin",executable=executable,timeout_seconds=timeout)
         try:
             with external_dlls():
-                r = subprocess.run([str(x) for x in args], cwd=cwd or self.root,
-                    env=env if env is not None else self.env(), input=stdin,
-                    stdin=subprocess.DEVNULL if stdin is None else None,
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                kwargs=dict(cwd=cwd or self.root,env=env if env is not None else self.env(),
+                    input=stdin,stdin=subprocess.DEVNULL if stdin is None else None,
+                    text=True,encoding="utf-8",errors="replace",timeout=timeout,
                     creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
+                argv=[str(x) for x in args]
+                if spawns_daemon:
+                    if stdin is not None:
+                        raise InstallError("Un lanceur de démon ne doit pas recevoir de stdin.")
+                    # A Windows daemon can inherit pg_ctl's stdout/stderr handles.
+                    # PIPE capture then waits for EOF from the live server, even
+                    # after pg_ctl exits. On Windows run() can also wait forever
+                    # in communicate() after TimeoutExpired. Real files remove
+                    # the EOF dependency while preserving launcher diagnostics.
+                    with tempfile.TemporaryFile(mode="w+b") as out, tempfile.TemporaryFile(mode="w+b") as err:
+                        r=subprocess.run(argv,stdout=out,stderr=err,**kwargs)
+                        for stream, attr in ((out,"stdout"),(err,"stderr")):
+                            # Bound the snapshot even if a descendant retains a handle.
+                            length=stream.seek(0,os.SEEK_END)
+                            stream.seek(max(0,length-65536))
+                            setattr(r,attr,stream.read(min(length,65536)).decode("utf-8","replace"))
+                else:
+                    r=subprocess.run(argv,capture_output=True,**kwargs)
         except (OSError, subprocess.SubprocessError) as exc:
             self.checkpoint(self.current_stage,"command_failed",executable=executable,
                 error_type=type(exc).__name__,errno=getattr(exc,"errno",None),

@@ -92,8 +92,10 @@ class NativeDatabase:
         return env
 
     def run(self,name,*args,timeout=60,sensitive=False):
-        return self.m.command([self.exe(name),*args],env=self.env(),
-                              timeout=timeout,sensitive=sensitive)
+        kwargs=dict(env=self.env(),timeout=timeout,sensitive=sensitive)
+        if name=="pg_ctl" and args and args[0]=="start":
+            kwargs["spawns_daemon"]=True
+        return self.m.command([self.exe(name),*args],**kwargs)
 
     def runtime_ok(self):
         for name in TOOLS:
