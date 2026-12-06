@@ -2575,13 +2575,16 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         return JSONResponse(out, status_code=code)
 
     async def ui_index(_: Request) -> Response:
-        # Prefer Vite build; fall back to embedded static SPA.
+        # Embedded SPA is the qualified product surface. A stale local Vite
+        # build must not silently override it; the alternate build is opt-in.
         dist_index = web_dist / "index.html"
         embedded = static_dir / "index.html"
-        if dist_index.exists():
+        if os.environ.get("DM_UI_SURFACE") == "vite" and dist_index.exists():
             return FileResponse(dist_index)
         if embedded.exists():
             return FileResponse(embedded)
+        if dist_index.exists():
+            return FileResponse(dist_index)
         return JSONResponse(
             {"error": "UI not built. Open /health or run scripts/install.sh"},
             status_code=404,
