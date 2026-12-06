@@ -32,7 +32,7 @@ class IsolationCapabilities(BaseModel):
     notes: list[str] = Field(default_factory=list)
 
     def as_public(self) -> dict[str, Any]:
-        return self.model_dump()
+        return self.model_dump(mode="json")
 
 
 def microvm_driver_ready() -> bool:
