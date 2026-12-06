@@ -445,8 +445,14 @@ class Manager:
             # diagnostics can still contain private paths. Only expose fixed
             # categories derived from the output, never the output itself.
             if sensitive and executable.lower() in {"initdb", "initdb.exe"} and not typed:
-                raw_output=(r.stderr+"\n"+r.stdout).lower()
+                # Normal stdout mentions directories even on successful
+                # steps; classify the error stream rather than progress.
+                raw_output=r.stderr.lower()
                 categories=(
+                    ("path_encoding", ("invalid byte sequence", "character with byte sequence", "invalid multibyte", "no equivalent in encoding")),
+                    ("password_file", ("could not open file", "could not read password", "password file")),
+                    ("directory_not_empty", ("exists but is not empty", "directory is not empty")),
+                    ("path_missing", ("no such file or directory", "the system cannot find the path specified", "path not found")),
                     ("permission", ("permission denied", "access is denied", "access denied", "administrator", "cannot be run as root")),
                     ("locale", ("invalid locale", "locale name", "could not set locale", "locale provider")),
                     ("runtime", ("not found", "could not find", "could not load", "dll", "could not execute", "could not start")),
@@ -679,6 +685,9 @@ class Manager:
             raise InstallError("Mise à niveau interrompue : reprendre avec le même paquet via Mise à niveau.")
         if self.process():
             raise InstallError("Arrêter le serveur avant installation/réparation.")
+        if self.state["db_mode"]=="native":
+            from native_db import validate_native_root
+            validate_native_root(self.root)
         with self.stage("runtime.provision"):
             self.provision(rebuild=rebuild)
         self.path("data").mkdir(mode=0o700,exist_ok=True)

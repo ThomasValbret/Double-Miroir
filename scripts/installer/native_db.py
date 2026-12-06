@@ -32,6 +32,18 @@ def subdir():
     raise InstallError("Plateforme PostgreSQL privé non prise en charge.")
 
 
+def validate_native_root(root):
+    # PostgreSQL 16 on Windows uses narrow paths during initdb/bootstrap.
+    # An ASCII root also covers its binary, share, password and data paths.
+    # Refuse before provisioning or recording cluster intent; never change
+    # encoding, create an alias/junction, or relocate an existing cluster.
+    if WINDOWS and not str(Path(root).resolve()).isascii():
+        raise InstallError(
+            "PostgreSQL privé Windows : choisir un dossier dont le chemin complet "
+            "est ASCII (espaces autorisés), ou utiliser PostgreSQL externe/Docker. "
+            "Aucune initialisation de cluster effectuée.")
+
+
 def manifest():
     return ('[workspace]\nname = "double-miroir-postgres"\n'
             'channels = ["https://conda.anaconda.org/conda-forge"]\n'
@@ -91,6 +103,7 @@ class NativeDatabase:
         return True
 
     def provision(self,rebuild=False):
+        validate_native_root(self.m.root)
         # Never destroy the environment of a running PostgreSQL process.
         if rebuild:
             self.stop()
@@ -150,6 +163,7 @@ class NativeDatabase:
         return s
 
     def initialize(self):
+        validate_native_root(self.m.root)
         s=self.m.state
         if s.get("native_system_id"):
             self.verify()

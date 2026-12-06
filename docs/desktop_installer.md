@@ -58,6 +58,19 @@ postmaster et celle du serveur SQL avant de migrer. Il ne réinitialise pas
 un cluster incomplet ou perdu. Ni service système PostgreSQL ni instance
 tierce ne sont adoptés.
 
+**Limitation PostgreSQL 16 natif sous Windows :** le chemin complet du
+dossier d'installation doit être ASCII (espaces autorisés). Les chemins
+contenant des caractères accentués ou d'autres caractères non ASCII
+peuvent échouer dans initdb et son bootstrap, y compris via le chemin du
+runtime ou du fichier de mot de passe. Le gestionnaire refuse ce parcours
+avant provisionnement du runtime et toute intention de création du cluster.
+Choisir un dossier privé ASCII accessible au compte courant, ou un mode
+Docker/externe. Ne pas déplacer un cluster existant sans sauvegarde et
+procédure explicite. Voir [rapport PostgreSQL sur les chemins Windows](https://www.postgresql.org/message-id/16926-e4ef345545d185ab%40postgresql.org).
+La recette Windows native vérifie ce refus puis réalise le cycle complet
+dans un chemin ASCII avec espaces ; les autres parcours conservent le
+témoin Unicode.
+
 Le secours automatique Docker → privé requiert un consentement préalable,
 et ne s'exécute qu'avant tout volume/cluster potentiellement créé ou toute
 migration. Le téléchargement de l'image Docker précède la création du volume.

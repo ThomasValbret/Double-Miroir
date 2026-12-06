@@ -319,3 +319,19 @@ def test_windows_private_acl_grants_only_current_sid(tmp_path, monkeypatch):
     with pytest.raises(InstallError, match="absent"):
         manager_core.grant_windows_current_user(tmp_path/"missing", command)
     assert not calls
+
+
+def test_windows_native_non_ascii_root_refused_before_provision(tmp_path, monkeypatch):
+    import native_db
+    monkeypatch.setattr(native_db, "WINDOWS", True)
+    m=Manager(tmp_path/"install ü")
+    with m.lock(create=True):
+        m.initialize("127.0.0.1",8443,"native")
+        monkeypatch.setattr(m,"provision",lambda **kw:pytest.fail("runtime provisioned"))
+        with pytest.raises(InstallError,match="ASCII"):
+            m.install()
+        assert not m.state.get("native_cluster_expected")
+        assert not m.path("pg-data").exists()
+        assert not m.path("pg-runtime").exists()
+    monkeypatch.setattr(native_db,"WINDOWS",False)
+    native_db.validate_native_root(m.root)
