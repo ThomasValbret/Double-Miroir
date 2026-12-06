@@ -193,8 +193,8 @@ class ChatPreferences:
                 values.extend(bucket["run.call_record"])
             elif bucket["run.usage"]:
                 legacy+=1
-                values.extend({**x,"cost_usd":None if x.get("cost_usd")==0 and not str(x.get("provider","")).startswith("mock-") else x.get("cost_usd")} for x in bucket["run.usage"])
-        fields=("input_tokens","output_tokens","reflection_tokens","cache_read_tokens","cache_write_tokens","cost_usd")
+                values.extend({**x,"cost_usd":None if x.get("cost_usd")==0 and x.get("cost_source")!="provider_reported" and not str(x.get("provider","")).startswith("mock-") else x.get("cost_usd")} for x in bucket["run.usage"])
+        fields=("input_tokens","output_tokens","reflection_tokens","cache_read_tokens","cache_write_tokens","cost_usd","provider_reported_cost_usd","budget_charge_usd")
         def summarize(records):
             result={"calls":len(records)}
             for k in fields:
@@ -202,6 +202,8 @@ class ChatPreferences:
                 result[k]=sum(known) if known else None
                 result[k+"_unknown_calls"]=len(records)-len(known)
             result["estimated_calls"]=sum(r.get("quality")!="measured" for r in records)
+            result["tariff_estimate_calls"]=sum(r.get("cost_source")=="tariff_estimate" for r in records)
+            result["provider_reported_calls"]=sum(r.get("cost_source")=="provider_reported" for r in records)
             return result
         total=summarize(values)
         groups={}

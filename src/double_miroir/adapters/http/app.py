@@ -1063,7 +1063,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         except (ValueError, DomainError) as exc:
             return _json_error(exc, 403 if isinstance(exc, IsolationError) else
                                404 if isinstance(exc, NotFoundError) else 401)
-        contexts, usage, trace = [], [], []
+        contexts, usage, calls, trace = [], [], [], []
         for event in events:
             data = event.payload
             kind = event.event_type
@@ -1085,7 +1085,9 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 usage.append({k: v for k, v in data.items() if k in {
                     "kind","purpose","provider","model","input_tokens","output_tokens",
                     "reflection_tokens","cache_read_tokens","cache_write_tokens",
-                    "cost_usd","quality","latency_ms","ttft_ms"}})
+                    "cost_usd","cost_source","provider_reported_cost_usd","reserved_cost_usd","budget_charge_usd","quality","latency_ms","ttft_ms"}})
+            elif kind == "run.call_record":
+                calls.append({k:v for k,v in data.items() if k in {"phase","kind","provider","model","input_tokens","output_tokens","reflection_tokens","cache_read_tokens","cache_write_tokens","cost_usd","cost_source","provider_reported_cost_usd","reserved_cost_usd","budget_charge_usd","quality","latency_ms","ttft_ms","ok","interrupted"}})
             elif kind in {"run.transition","run.executor_error","run.provider_error","run.context_authority_denied","run.failed","run.refused","run.output_limited","run.budget_exceeded","agent.route","agent.delegated","agent.result","tool.observation",
                           "cognition.selected","cognition.pass_finished","run.completion_outcome"}:
                 row={"seq":event.seq,"type":kind,"state":event.state.value if event.state else None,
@@ -1099,10 +1101,18 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     if isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}",value):
                         row[key]=value
                 trace.append(row)
+        # Call receipts include interrupted/failed attempts, unlike run.usage.
+        rows = calls or usage
+        known = [r["cost_usd"] for r in rows if r.get("cost_usd") is not None]
+        reported = [r["provider_reported_cost_usd"] for r in rows if r.get("provider_reported_cost_usd") is not None]
+        estimated = [r["cost_usd"] for r in rows if r.get("cost_source")=="tariff_estimate" and r.get("cost_usd") is not None]
         return JSONResponse({"run_id":str(rid),"state":run.state.value,
             "provider":run.provider,"model":run.model,
             "budget":run.budget.model_dump(mode="json"),
-            "contexts":contexts[-16:],"usage":usage[-64:],"usage_count":len(usage),
+            "contexts":contexts[-16:],"usage":rows[-64:],"usage_count":len(rows),
+            "cost_summary":{"known_subtotal_usd":sum(known) if known else None,"unknown_calls":len(rows)-len(known),
+                            "provider_reported_subtotal_usd":sum(reported) if reported else None,"provider_reported_calls":len(reported),
+                            "tariff_estimate_subtotal_usd":sum(estimated) if estimated else None,"tariff_estimate_calls":len(estimated)},
             "trace":trace[-100:],"trace_count":len(trace)})
 
     async def stream_events(request: Request) -> Response:

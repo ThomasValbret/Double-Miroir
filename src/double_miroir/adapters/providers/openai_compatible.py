@@ -10,6 +10,7 @@ import json
 import os
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -136,6 +137,19 @@ class OpenAICompatibleProvider:
     def pack(self) -> CompatibilityPack:
         return self._pack
 
+    def _is_openrouter(self) -> bool:
+        url = urlparse(self.base_url)
+        return url.scheme == "https" and url.hostname in {"openrouter.ai", "eu.openrouter.ai", "us.openrouter.ai"}
+
+    def _usage(self, data: dict[str, Any]) -> dict[str, Any]:
+        raw = data.get("usage")
+        usage = dict(raw) if isinstance(raw, dict) else {}
+        # A vendor-specific cost field has no portable billing semantics.
+        usage.pop("_openrouter_reported_cost_usd", None)
+        if self._is_openrouter() and "cost" in usage:
+            usage["_openrouter_reported_cost_usd"] = usage["cost"]
+        return usage
+
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json", **self.extra_headers}
         if self.api_key:
@@ -203,7 +217,13 @@ class OpenAICompatibleProvider:
         from double_miroir.adapters.providers.native_controls import native_sampling_wire
         body.update(native_sampling_wire(self._pack.tool_dialect, opts))
         # stream_options only when the pack/endpoint advertises support.
-        if stream and should_send_stream_options(caps):
+        if self._is_openrouter():
+            body["usage"] = {"include": True}
+        # Generic endpoints vary. An operator can opt in for an exact base
+        # URL after checking its contract; never retry a paid request merely
+        # to remove a rejected usage option.
+        usage_endpoints = {v.strip().rstrip("/") for v in _env("DM_OPENAI_COMPAT_USAGE_ENDPOINTS").split(",") if v.strip()}
+        if stream and (should_send_stream_options(caps) or self.base_url in usage_endpoints):
             body["stream_options"] = {"include_usage": True}
         return body
 
@@ -247,7 +267,7 @@ class OpenAICompatibleProvider:
         return CompletionResult(
             text=str(message.get("content") or ""),
             tool_calls=tool_calls,
-            usage=dict(data.get("usage") or {}),
+            usage=self._usage(data),
             finish_reason=normalize_finish_reason(
                 str(choice.get("finish_reason") or "stop"),
                 provider=self._pack.provider,
@@ -303,8 +323,10 @@ class OpenAICompatibleProvider:
                             data = json.loads(payload)
                         except json.JSONDecodeError:
                             continue
-                        if data.get("usage"):
-                            usage = dict(data["usage"])
+                        if isinstance(data.get("usage"), dict):
+                            # Usage-only final SSE frames have no choices. Merge
+                            # counters from cumulative snapshots, never sum them.
+                            usage.update({k:v for k,v in self._usage(data).items() if v is not None})
                         choice = (data.get("choices") or [{}])[0]
                         delta = choice.get("delta") or {}
                         fr = choice.get("finish_reason")

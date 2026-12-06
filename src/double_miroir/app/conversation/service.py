@@ -169,6 +169,7 @@ class ConversationService:
         self.lifecycle = WorkspaceLifecycle(self)
         self.call_port.record_sink = self._persist_call_record
         self.call_port.before_aux = self._reserve_aux_call
+        self.call_port.before_main = self._reserve_main_call
         self.compiler = compiler or PromptCompiler()
         if connections is None:
             from double_miroir.app.connections import ConnectionService
@@ -4081,21 +4082,21 @@ class ConversationService:
                 main_max_tokens = int(
                     (working.get("locked_inference") or {}).get("main_max_tokens", main_max_tokens)
                 )
-            if worker_mode or working.get("multi_turn") or (working.get("agentic_route") or {}).get("strategy") == "delegated":
-                from math import isfinite
-                rate = float(getattr(pack, "cost_per_1k_tokens_usd", 0) or 0)
-                estimate = prepare_request_body(
-                    dialect=pack.tool_dialect, provider=pack.provider, model=pack.model,
-                    messages=messages, tools=stream_tools, max_tokens=main_max_tokens,
-                    temperature=main_temperature, options=effort_options, stream=True)
-                budget = self.orchestrator.get(run_id).budget
-                if (not isfinite(rate) or rate < 0
-                        or (rate == 0 and not pack.provider.startswith("mock-"))
-                        or budget.would_exceed(extra_cost=(estimate.tokens_est + main_max_tokens) * rate / 1000)):
-                    finish_reason = "budget_exceeded"
-                    got_terminal_chunk = True
-                    working["tool_stop_reason"] = "worker_call_budget" if worker_mode else "delegated_turn_call_budget"
-                    break
+            # Every chat path, including the direct route, has a pre-send estimate.
+            from math import isfinite
+            rate = float(getattr(pack, "cost_per_1k_tokens_usd", 0) or 0)
+            estimate = prepare_request_body(
+                dialect=pack.tool_dialect, provider=pack.provider, model=pack.model,
+                messages=messages, tools=stream_tools, max_tokens=main_max_tokens,
+                temperature=main_temperature, options=effort_options, stream=True)
+            budget = self.orchestrator.get(run_id).budget
+            if (not isfinite(rate) or rate < 0
+                    or (rate == 0 and not pack.provider.startswith("mock-") and pack.provider != "ollama")
+                    or budget.would_exceed(extra_cost=(estimate.tokens_est + main_max_tokens) * rate / 1000)):
+                finish_reason = "budget_exceeded"
+                got_terminal_chunk = True
+                working["tool_stop_reason"] = "main_call_budget"
+                break
             self._execution_guard(run_id)
             self.context_authority.check(run,working,"main" if tool_round==0 else "main_after_tools")
             if working.get("multi_turn"):
@@ -4733,6 +4734,40 @@ class ConversationService:
             "phases": plan["phases"], "call_port": working["call_port_summary"],
         })
 
+    def _reserve_main_call(self, provider, messages, max_tokens, phase, run_id, rate, *, tools=None, temperature=None, options=None):
+        """Conservative local reservation, not a supplier price guarantee.
+
+        Same request body and output ceiling as the actual call. Durable
+        reservation remains charged when usage is absent or interrupted.
+        """
+        from math import isfinite
+        from double_miroir.domain.errors import BudgetExceededError
+        self._execution_guard(run_id)
+        run = self.orchestrator.get(run_id)
+        pack = provider.pack
+        if not isfinite(rate) or rate < 0 or (rate == 0 and not pack.provider.startswith("mock-") and pack.provider != "ollama"):
+            raise BudgetExceededError("unknown_main_tariff")
+        if type(max_tokens) is not int or max_tokens <= 0:
+            raise BudgetExceededError("unbounded_main_output")
+        prepared = prepare_request_body(dialect=pack.tool_dialect, provider=pack.provider, model=pack.model,
+            messages=messages, tools=tools, max_tokens=max_tokens, temperature=temperature,
+            tool_choice="auto" if tools else None, options=options or {}, stream=True)
+        amount = (prepared.tokens_est + max_tokens) * rate / 1000
+        events = self.orchestrator.journal.list_events(run_id)
+        settled = {e.payload.get("reservation_id") for e in events if e.event_type == "run.call_record"}
+        pending = [float(e.payload.get("budget_floor", 0)) for e in events
+                   if e.event_type in {"run.main_reserved", "run.aux_reserved"}
+                   and e.payload.get("reservation_id") not in settled]
+        floor = max([run.budget.cost_usd_used] + pending)
+        if run.cancel_requested or run.budget.steps_used >= run.budget.max_steps or floor + amount > run.budget.max_cost_usd:
+            raise BudgetExceededError("main_cost_limit")
+        reservation = {"reservation_id": str(uuid4()), "reserved_cost_usd": amount}
+        self.orchestrator.journal.append(run_id, "run.main_reserved", payload={
+            **reservation, "phase":phase, "budget_floor":floor+amount, "provider":pack.provider, "model":pack.model})
+        self.orchestrator.update_run(run.model_copy(update={"budget":run.budget.model_copy(
+            update={"cost_usd_used":floor+amount})}))
+        return reservation
+
     def _reserve_aux_call(self, provider, messages, max_tokens, phase, run_id, rate):
         """One shared admission gate for every metered auxiliary on a chat run."""
         from math import isfinite
@@ -4793,16 +4828,22 @@ class ConversationService:
         if record.reservation_id:
             run = self.orchestrator.get(rid)
             reserved = float(record.reserved_cost_usd or 0)
-            charge = max(reserved, float(record.cost_usd or 0))
+            # Keep full reservation for failed/incomplete calls or missing usage.
+            # A complete main receipt may settle to the known estimated/reported
+            # charge; aux reservations retain their existing conservative floor.
+            if record.phase.startswith("main") and record.ok and not record.interrupted and record.cost_usd is not None:
+                charge = float(record.cost_usd)
+            else:
+                charge = max(reserved, float(record.cost_usd or 0))
             record.budget_charge_usd = charge
-            if charge > reserved:
+            if charge != reserved:
                 self.orchestrator.update_run(run.model_copy(update={"budget": run.budget.model_copy(
                     update={"cost_usd_used": run.budget.cost_usd_used + charge - reserved})}))
         # Only metadata, not request text, tool outputs, endpoint or errors.
         payload = {k:v for k,v in record.to_dict().items() if k in {
             "phase","provider","model","kind","attempt","ok","interrupted","input_tokens",
             "output_tokens","reflection_tokens","cache_read_tokens","cache_write_tokens",
-            "quality","cost_usd","latency_ms","ttft_ms","reservation_id","reserved_cost_usd","budget_charge_usd","embedding_dims"}}
+            "quality","cost_usd","cost_source","provider_reported_cost_usd","latency_ms","ttft_ms","reservation_id","reserved_cost_usd","budget_charge_usd","embedding_dims"}}
         if record.kind == "embedding":
             payload["input_tokens"] = None  # CallPort embedding records may contain vector dimensions
         self.orchestrator.journal.append(rid,"run.call_record",payload=payload)
@@ -4844,10 +4885,14 @@ class ConversationService:
         charged = prior is not None and bool(prior.reservation_id)
         if charged:
             usage.cost_usd = prior.cost_usd
+            usage.cost_source = prior.cost_source
+            usage.provider_reported_cost_usd = prior.provider_reported_cost_usd
             usage.provider, usage.model, usage.quality = prior.provider, prior.model, prior.quality
         run = run.model_copy(update={"budget": apply_usage_to_budget(run.budget, replace(usage, cost_usd=0.0) if charged else usage)})
         self.orchestrator.update_run(run)
         entry = usage.to_dict()
+        if charged:
+            entry.update(reserved_cost_usd=prior.reserved_cost_usd, budget_charge_usd=prior.budget_charge_usd)
         entry["connection_id"] = working.get("connection_id")
         entry["endpoint"] = working.get("endpoint")
         entry["wire_id"] = working.get("wire_id")

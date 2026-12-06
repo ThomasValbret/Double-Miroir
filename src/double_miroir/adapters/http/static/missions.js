@@ -210,7 +210,7 @@
       const run=await host.api(base(id)+"/runs/"+encodeURIComponent(rid));
       if(!still(e,id)||seq!==inspectorSeq)return;
       const lines=[run.provider+" / "+run.model, "État : "+run.state,
-        "Coût estimé : "+money(run.budget.cost_usd_used)+" / "+money(run.budget.max_cost_usd),
+        "Budget engagé : "+money(run.budget.cost_usd_used)+" / "+money(run.budget.max_cost_usd),
         "Étapes : "+run.budget.steps_used+" / "+run.budget.max_steps,
         "", "Journal (derniers "+run.events.length+" / "+run.event_count+")",
         ...run.events.map(x=>[x.seq,x.type,x.state,x.tool,x.refused?"refusé":x.ok===undefined?"":x.ok?"ok":"échec"].filter(Boolean).join(" · ")),
