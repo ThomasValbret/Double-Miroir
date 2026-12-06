@@ -100,15 +100,23 @@ def test_browser_offline_login_render_and_scope(monkeypatch,tmp_path):
             assert "fixture-password123" not in login.post_data
             # UX-1: project management is a separate page; changing its
             # selection must not silently change the current conversation.
-            expect(page.locator("#composer-project-label")).to_have_text("Aucun projet actif")
+            expect(page.locator("#composer-project-label")).to_have_text("Projet actif : UI fixture")
             page.locator("#btn-toggle-projects").click()
             expect(page.locator("#projects-rail")).to_be_visible()
             page.locator("#project-select").select_option(str(project.id))
             expect(page.locator("#project-new-chat")).to_be_enabled()
             page.locator("#project-select").select_option("")
+            expect(page.locator("#project-new-chat")).to_be_disabled()
             page.locator("#projects-back").click()
             expect(page.locator("#projects-rail")).to_be_hidden()
+            expect(page.locator("#composer-project-label")).to_have_text("Projet actif : UI fixture")
+            page.locator("#btn-toggle-threads").click()
+            expect(page.locator("#threads-rail")).to_be_visible()
+            page.locator("#history-new").click()
             expect(page.locator("#composer-project-label")).to_have_text("Aucun projet actif")
+            # The history drawer may remain open on mobile after creation.
+            if page.locator("#threads-rail").is_visible():
+                page.locator("#threads-rail-close").click()
             expect(page.locator("#composer-sources")).to_have_text("")
             page.locator("#chat-provider").select_option(value=page.locator("#chat-provider option[data-provider='mock-beta']").first.get_attribute("value"))
             # Real automatic saves, no save button, on the actual mobile chat.
