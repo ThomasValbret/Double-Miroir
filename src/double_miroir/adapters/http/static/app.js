@@ -1047,9 +1047,10 @@
       const b=row.budget || {};
       const lines=[row.provider+" / "+row.model, "État : "+row.state,
         "Budget engagé (estimations/réservations) : "+Number(b.cost_usd_used||0).toFixed(6)+" $ / "+b.max_cost_usd+" $",
-        "Coût connu : "+(row.cost_summary?.known_subtotal_usd==null?"inconnu":Number(row.cost_summary.known_subtotal_usd).toFixed(6)+" $")+
+        "Sous-total chiffré (partiel si inconnus) : "+(row.cost_summary?.known_subtotal_usd==null?"inconnu":Number(row.cost_summary.known_subtotal_usd).toFixed(6)+" $")+
           " · appels sans coût : "+(row.cost_summary?.unknown_calls??"?"),
         "Coût déclaré fournisseur : "+(row.cost_summary?.provider_reported_subtotal_usd==null?"non disponible":Number(row.cost_summary.provider_reported_subtotal_usd).toFixed(6)+" $"),
+        "Coût selon tarif indicatif : "+(row.cost_summary?.tariff_estimate_subtotal_usd==null?"non disponible":Number(row.cost_summary.tariff_estimate_subtotal_usd).toFixed(6)+" $"),
         "Étapes : "+b.steps_used+" / "+b.max_steps,"","Contexte initial (métadonnées enregistrées)"];
       for(const x of row.contexts||[]){
         const g=x.generation||{};

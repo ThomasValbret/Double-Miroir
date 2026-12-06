@@ -166,7 +166,9 @@
       $("#chat-usage-price").textContent=row.cost_eur==null?(row.cost_usd==null?"— €":Number(row.cost_usd).toFixed(4)+" $ · — €"):
         Number(row.cost_eur).toLocaleString("fr-FR",{minimumFractionDigits:4,maximumFractionDigits:4})+" €"+(row.cost_usd_unknown_calls?"*":"");
       $("#chat-usage-note").textContent=(row.legacy_runs?"Historique partiel. ":"")+
-        (row.cost_eur==null?"Taux EUR ou coût indisponible. ":"Estimé · taux "+row.fx_date+". ")+
+        (row.cost_eur==null?"Taux EUR ou coût indisponible. ":"Sous-total chiffré · taux "+row.fx_date+". ")+
+        (row.provider_reported_calls?row.provider_reported_calls+" coût(s) déclaré(s) fournisseur. ":"")+
+        (row.tariff_estimate_calls?row.tariff_estimate_calls+" estimation(s) locale(s). ":"")+
         (row.cost_usd_unknown_calls||row.input_tokens_unknown_calls||row.output_tokens_unknown_calls||row.cache_read_tokens_unknown_calls?"* données incomplètes. ":"")+
         (row.durable?"":"Démo.");
     }catch(ex){if(seq===usageSeq){clearUsage();$("#chat-usage-note").textContent=ex.message;}}

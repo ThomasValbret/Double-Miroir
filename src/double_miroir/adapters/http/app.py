@@ -1105,12 +1105,14 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         rows = calls or usage
         known = [r["cost_usd"] for r in rows if r.get("cost_usd") is not None]
         reported = [r["provider_reported_cost_usd"] for r in rows if r.get("provider_reported_cost_usd") is not None]
+        estimated = [r["cost_usd"] for r in rows if r.get("cost_source")=="tariff_estimate" and r.get("cost_usd") is not None]
         return JSONResponse({"run_id":str(rid),"state":run.state.value,
             "provider":run.provider,"model":run.model,
             "budget":run.budget.model_dump(mode="json"),
             "contexts":contexts[-16:],"usage":rows[-64:],"usage_count":len(rows),
             "cost_summary":{"known_subtotal_usd":sum(known) if known else None,"unknown_calls":len(rows)-len(known),
-                            "provider_reported_subtotal_usd":sum(reported) if reported else None,"provider_reported_calls":len(reported)},
+                            "provider_reported_subtotal_usd":sum(reported) if reported else None,"provider_reported_calls":len(reported),
+                            "tariff_estimate_subtotal_usd":sum(estimated) if estimated else None,"tariff_estimate_calls":len(estimated)},
             "trace":trace[-100:],"trace_count":len(trace)})
 
     async def stream_events(request: Request) -> Response:

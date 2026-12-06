@@ -183,6 +183,8 @@ def estimate_cost_usd(usage: NormalizedUsage, *, cost_per_1k: float = 0.0) -> fl
         billable = usage.input_tokens + usage.billable_output_tokens()
     else:
         return None
+    if billable == 0 and not usage.provider.startswith("mock-"):
+        return None  # An empty counter is not authoritative evidence of a free request.
     return (billable / 1000.0) * float(cost_per_1k)
 
 

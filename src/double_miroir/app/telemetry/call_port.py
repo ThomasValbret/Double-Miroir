@@ -135,8 +135,9 @@ class CallPort:
             self._cost_usd_total = 0.0
 
     @property
-    def cost_usd_total(self) -> float:
-        return float(self._cost_usd_total)
+    def cost_usd_total(self) -> float | None:
+        with self._lock:
+            return None if any(r.cost_usd is None for r in self._records) else float(self._cost_usd_total)
 
     def _accumulate(self, rec: CallRecord) -> None:
         # Journal failure is not a successful accounting receipt.

@@ -219,7 +219,11 @@ class OpenAICompatibleProvider:
         # stream_options only when the pack/endpoint advertises support.
         if self._is_openrouter():
             body["usage"] = {"include": True}
-        if stream and should_send_stream_options(caps):
+        # Generic endpoints vary. An operator can opt in for an exact base
+        # URL after checking its contract; never retry a paid request merely
+        # to remove a rejected usage option.
+        usage_endpoints = {v.strip().rstrip("/") for v in _env("DM_OPENAI_COMPAT_USAGE_ENDPOINTS").split(",") if v.strip()}
+        if stream and (should_send_stream_options(caps) or self.base_url in usage_endpoints):
             body["stream_options"] = {"include_usage": True}
         return body
 

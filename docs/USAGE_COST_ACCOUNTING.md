@@ -26,3 +26,18 @@ de tokens, non une garantie de facturation distante; aucun appel réel ni accès
 au compte de facturation pour cette correction. Les contrôles et reçus de
 l'auxiliaire existants sont conservés. Une tarification par modèle/connexion
 et une réconciliation avec facturation fournisseur restent à qualifier.
+
+Revision: the original trace does not establish an OpenRouter endpoint, and
+AllRouter and OpenRouter must not be conflated. For a generic compatible
+endpoint confirmed to support the standard stream option, an operator may
+set DM_OPENAI_COMPAT_USAGE_ENDPOINTS to a comma-separated list of exact
+base URLs; no credentials or query strings, no automatic inference retry.
+This is opt-in and does not infer a provider contract from the model name.
+Conversation totals now separate the declared-provider subtotal, tariff
+estimates and unknowns; old records remain incomplete. Tests include
+refusal before sending an unaffordable main call and rejection of an empty
+token placeholder as proof of a free request.
+
+CI first run and explicit retry (47598189963 and 47598189866) failed
+before any job steps, with unavailable job logs. Infrastructure cause
+suspected but not established; tests not qualified until an actual run.
