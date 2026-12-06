@@ -98,11 +98,18 @@ def test_browser_offline_login_render_and_scope(monkeypatch,tmp_path):
             login=next(req for req in posts if req.url.endswith("/auth/login"))
             assert "password_cipher" in login.post_data_json
             assert "fixture-password123" not in login.post_data
+            # UX-1: project management is a separate page; changing its
+            # selection must not silently change the current conversation.
+            expect(page.locator("#composer-project-label")).to_have_text("Aucun projet actif")
+            page.locator("#btn-toggle-projects").click()
+            expect(page.locator("#projects-rail")).to_be_visible()
+            page.locator("#project-select").select_option(str(project.id))
+            expect(page.locator("#project-new-chat")).to_be_enabled()
             page.locator("#project-select").select_option("")
+            page.locator("#projects-back").click()
+            expect(page.locator("#projects-rail")).to_be_hidden()
             expect(page.locator("#composer-project-label")).to_have_text("Aucun projet actif")
             expect(page.locator("#composer-sources")).to_have_text("")
-            page.locator("#btn-toggle-projects").click()
-            expect(page.locator("#projects-rail")).to_be_hidden()
             page.locator("#chat-provider").select_option(value=page.locator("#chat-provider option[data-provider='mock-beta']").first.get_attribute("value"))
             # Real automatic saves, no save button, on the actual mobile chat.
             expect(page.locator("#chat-advanced")).to_be_hidden()
@@ -149,6 +156,8 @@ def test_browser_offline_login_render_and_scope(monkeypatch,tmp_path):
             assert len(calls)==1
             assert "UI_SYSTEM_SENTINEL" in str(calls[0]) and "UI_BIO_SENTINEL" in str(calls[0])
             import re
+            if not page.locator(".chat-usage").evaluate("(el) => el.open"):
+                page.locator(".chat-usage summary").click()
             expect(page.locator("#chat-usage-price")).to_have_text(re.compile(r"\d+,\d{4} €"))
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+2")
             selected_provider=page.locator("#chat-provider").input_value()

@@ -234,7 +234,7 @@ def test_browser_multi_chat_real_cycle(monkeypatch,tmp_path):
             expect(page.locator("#multi-cycle-status")).to_contain_text("STOPPED",timeout=20000)
             assert len(calls)==11
             page.set_viewport_size({"width":390,"height":844})
-            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+2")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+2"), page.evaluate("""() => [...document.querySelectorAll('body *')].filter(e => {const r=e.getBoundingClientRect();return r.width && (r.right>innerWidth+2 || r.left < -2) && !e.closest('nav, #chat-log, #multi-config');}).slice(0,20).map(e => ({tag:e.tagName,id:e.id,cls:String(e.className),width:e.getBoundingClientRect().width,right:e.getBoundingClientRect().right}))""")
             browser.close()
     finally:
         release.set();stop_release.set()

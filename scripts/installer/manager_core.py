@@ -419,6 +419,20 @@ class Manager:
                                    and re.fullmatch(r"[a-zA-Z0-9_.-]+",str(raw[k]))}
                         except (ValueError,TypeError):pass
                         break
+            # initdb takes the password via a file, but raw subprocess
+            # diagnostics can still contain private paths. Only expose fixed
+            # categories derived from the output, never the output itself.
+            if sensitive and executable.lower() in {"initdb", "initdb.exe"} and not typed:
+                raw_output=(r.stderr+"\n"+r.stdout).lower()
+                categories=(
+                    ("permission", ("permission denied", "access is denied", "access denied", "administrator", "cannot be run as root")),
+                    ("locale", ("invalid locale", "locale name", "could not set locale", "locale provider")),
+                    ("runtime", ("not found", "could not find", "could not load", "dll", "could not execute", "could not start")),
+                    ("directory", ("directory", "file already exists")),
+                    ("bootstrap", ("bootstrap", "child process", "post-bootstrap")),
+                )
+                code=next((name for name, needles in categories if any(n in raw_output for n in needles)), "unclassified")
+                typed={"stage":"database.provision","error_type":"InitdbFailure","code":code}
             if typed:details["helper"]=typed
             self.checkpoint(self.current_stage,"command_failed",**details)
             detail=json.dumps(typed) if typed else "" if sensitive else self.redact((r.stderr or r.stdout)[-1400:])

@@ -533,3 +533,29 @@ button:disabled { opacity:.5; cursor:not-allowed; }
   .chat-layout[data-history] .chat-log { max-height:55vh; }
   .top { flex-wrap:wrap; }
 }
+
+/* Mobile: constrain actual layout tracks and controls rather than clipping
+   the document, which would hide an inaccessible control. */
+@media (max-width:760px) {
+  .top { flex-wrap:nowrap; min-width:0; max-width:100%; }
+  .top nav { max-width:100%; min-width:0; }
+  .panel, .chat-layout[data-history], .chat-layout[data-history] .chat-main,
+  .composer-and-usage, #multi-config, #multi-cycle, #multi-consent {
+    min-width:0; max-width:100%;
+  }
+  .chat-layout[data-history] #threads-rail,
+  .chat-layout[data-history] > aside:not(#threads-rail) {
+    grid-column:auto; margin:0; inset-inline:auto; max-width:100vw;
+  }
+  .chat-layout[data-history] #threads-rail { left:0; }
+  .chat-layout[data-history] > aside:not(#threads-rail) { right:0; }
+  .chat-main .row, .chat-main label, .chat-main .row > * {
+    min-width:0; max-width:100%; overflow-wrap:anywhere;
+  }
+  .chat-main input, .chat-main select, .chat-main textarea,
+  .chat-main button { max-width:100%; }
+  #multi-participants, .multi-participant, #multi-consent {
+    grid-template-columns:minmax(0,1fr);
+  }
+  .chat-usage dl { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
+}
