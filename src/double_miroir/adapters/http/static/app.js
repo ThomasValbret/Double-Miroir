@@ -164,7 +164,7 @@
   window.DMNavigation = navigation;
   function updateChatIdentity(conv) {
     state.temporary = !!conv?.temporary;
-    state.currentTitle = conv?.title || "Nouveau chat";
+    state.currentTitle = conv?.display_title || conv?.title || "Nouveau chat";
     $("#current-chat-title").textContent = state.currentTitle;
     $("#temporary-notice").hidden = !state.temporary;
   }
@@ -310,7 +310,7 @@
       }
     }
     if(!conv){
-      conv=await api("/conversations",{method:"POST",json:{title:temporary?"Chat temporaire":"Nouveau chat",project_id:temporary?null:(projectId||null),temporary}});
+      conv=await api("/conversations",{method:"POST",json:{title:temporary?"Chat temporaire":"",project_id:temporary?null:(projectId||null),temporary}});
     }
     if(token!==state.token)return;
     const msgs=await api("/conversations/"+conv.id+"/messages");
@@ -2047,8 +2047,8 @@
         if(!archived&&scope!=="temporary"){
           const found=await api("/conversations/search?q="+encodeURIComponent(q)+"&limit=100");
           const ids=new Set((found.hits||[]).map(h=>h.conversation_id||h.id));
-          rows=rows.filter(c=>ids.has(c.id)||String(c.title||"").toLowerCase().includes(needle));
-        }else rows=rows.filter(c=>String(c.title||"").toLowerCase().includes(needle));
+          rows=rows.filter(c=>ids.has(c.id)||String(c.display_title||c.title||"").toLowerCase().includes(needle));
+        }else rows=rows.filter(c=>String(c.display_title||c.title||"").toLowerCase().includes(needle));
       }
       if(seq!==threadQuerySeq||token!==state.token)return;
       rows=window.DMWorkspaceNavigation.sortThreads(rows);
@@ -2059,7 +2059,7 @@
       for (const c of rows) {
         const li = document.createElement("li");
         const id = c.conversation_id || c.id;
-        li.innerHTML = `<button type="button" class="ghost">${escapeHtml(c.title || id.slice(0, 8))}</button>`;
+        li.innerHTML = `<button type="button" class="ghost">${escapeHtml(c.display_title || c.title || "Nouveau chat")}</button>`;
         const open = li.querySelector("button");
         open.disabled = !!c.archived;
         if(id===state.conversationId){li.classList.add("current-thread");open.setAttribute("aria-current","page");}
