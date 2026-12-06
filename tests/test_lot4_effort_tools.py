@@ -248,9 +248,13 @@ def test_openai_stream_includes_reasoning_effort(monkeypatch):
     assert chunks[-1].finish_reason == "length"
 
 
-def test_search_distinguishes_consulted_and_claims():
+def test_search_distinguishes_consulted_and_claims(monkeypatch):
+    from double_miroir.app.research.web_public import PublicWebBackend
+    from test_web_public_research import _mock_fetch
+    monkeypatch.setattr("double_miroir.app.research.web_public.get_public_backend",
+                        lambda: PublicWebBackend(fetch_fn=_mock_fetch, allow_network=False, stub_fallback=False))
     stack = build_read_tool_stack()
-    out = stack.search.search("assembly hash", run_id=uuid4())
+    out = stack.search.search("ReAct orchestrator", run_id=uuid4())
     assert out["hit_count"] >= 1
     assert len(out["consulted"]) == out["hit_count"]
     assert out["claims"] == []
