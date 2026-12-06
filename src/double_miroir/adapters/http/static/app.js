@@ -37,7 +37,7 @@
   ];
 
   function persistWorkspace() {
-    if (state.conversationId) localStorage.setItem("dm_conversation_id", state.conversationId);
+    if (state.conversationId && !state.temporary) localStorage.setItem("dm_conversation_id", state.conversationId);
     else localStorage.removeItem("dm_conversation_id");
     if (state.projectId) localStorage.setItem("dm_project_id", state.projectId);
     else localStorage.removeItem("dm_project_id");
@@ -45,7 +45,7 @@
     if (state.lastModel) localStorage.setItem("dm_model", state.lastModel);
     else localStorage.removeItem("dm_model");
     localStorage.setItem("dm_effort", state.lastEffort);
-    if (state.activeRunId) {
+    if (state.activeRunId && !state.temporary) {
       localStorage.setItem("dm_active_run_id", state.activeRunId);
       localStorage.setItem("dm_last_event_seq", String(state.lastEventSeq || 0));
       localStorage.setItem(
@@ -221,6 +221,7 @@
   async function afterAuth(data) {
     state.token = data.token;
     state.profile = data.profile;
+    state.managedProjectId=null;state.historyProjectId=null;
     localStorage.setItem("dm_token", state.token);
     showApp();
     await bootstrapWorkspace();
@@ -323,19 +324,22 @@
     if(msgs.multi_chat){state.activeRunId=null;state.lastEventSeq=0;}
     persistWorkspace(); restoreComposerDraft();
     if(!forceNew)await reattachActiveRun();
+    $("#btn-cancel-run").hidden=!state.activeRunId;
     await refreshProjectsRail();await refreshThreads();
     updateComposerProjectLabel();
   }
 
+  let projectRefreshSeq=0;
   async function refreshProjectsRail() {
     const sel = $("#project-select");
     if (!sel) return;
+    const sequence=++projectRefreshSeq;
     try {
       const token=state.token;
       const data = await api("/projects");
-      if(token!==state.token)return;
+      if(token!==state.token||sequence!==projectRefreshSeq)return;
       state.projects = data.projects || [];
-      if(!state.projects.some(p=>p.id===state.managedProjectId))state.managedProjectId=state.projects.some(p=>p.id===state.projectId)?state.projectId:null;
+      if(state.managedProjectId===null||(state.managedProjectId!==""&&!state.projects.some(p=>p.id===state.managedProjectId)))state.managedProjectId=state.projects.some(p=>p.id===state.projectId)?state.projectId:"";
       sel.innerHTML = "";
       for (const p of state.projects) {
         const opt = document.createElement("option");
@@ -1417,14 +1421,17 @@
       return;
     }
     const token = state.token, priorConversation = state.conversationId;
+    const listed=await api("/conversations");
+    const row=(listed.conversations||[]).find(x=>x.id===conversationId);
+    if(!row||row.archived)throw new Error("Fil inaccessible ou archivé");
     const msgs = await api(`/conversations/${conversationId}/messages`);
     if (token !== state.token || priorConversation !== state.conversationId || state.activeRunId || state.sending || state.switching) return;
     if (conversationId !== priorConversation) {
-      await window.DMMulti?.flush();
+      await window.DMPersonal?.flush();await window.DMMulti?.flush();
       if(token!==state.token||priorConversation!==state.conversationId)return;
       saveComposerDraft();
       state.conversationId = conversationId;
-      state.projectId = projectId || null;
+      state.projectId = row.project_id || null;updateChatIdentity(row);
       clearPendingAttachments();
       persistWorkspace();
       restoreComposerDraft(); hideRail();
@@ -1433,7 +1440,7 @@
       await refreshComposerSources();
     }
     renderThread(msgs.messages || []);
-    setChatStatus(`Fil ${String(conversationId).slice(0, 8)} · mission actualisée`);
+    setChatStatus("Conversation ouverte");
     activateTab("overview");
     refreshArtifacts().catch(() => {});
   }
@@ -1530,7 +1537,7 @@
       await window.DMPersonal?.flush();await window.DMMulti?.flush();
       saveComposerDraft();clearPendingAttachments();hideRail();clearAgenticStatus();
       await bootstrapWorkspace({forceNew:true,projectId,temporary});
-      $("#threads-scope").value="all";$("#threads-archived").checked=false;$("#threads-search").value="";
+      $("#threads-scope").value=temporary?"temporary":"all";$("#threads-archived").checked=false;$("#threads-search").value="";
       await refreshThreads();activateTab("overview");
       $("#chat-input").focus();
     }catch(ex){setChatError(ex.message);projectStatus(ex.message);}
@@ -1540,9 +1547,6 @@
   $("#history-new").addEventListener("click",()=>newChat());
   $("#btn-temporary-chat").addEventListener("click",()=>newChat(null,true));
 
-  $("#btn-cancel-run").hidden = true;
-    await bootstrapWorkspace({ forceNew: true });
-  });
 
   $("#btn-cancel-run")?.addEventListener("click", async () => {
     if (!state.activeRunId) return;
@@ -2047,8 +2051,10 @@
       }
       if(seq!==threadQuerySeq||token!==state.token)return;
       rows=window.DMWorkspaceNavigation.sortThreads(rows);
+      const current=rows.find(x=>x.id===state.conversationId);if(current)updateChatIdentity(current);
       ul.replaceChildren();
-      $("#threads-status").textContent=rows.length?rows.length+" conversation(s)":"Aucune conversation dans cette vue";
+      const project=scope==="project"?state.projects.find(p=>p.id===(state.historyProjectId||state.projectId)):null;
+      $("#threads-status").textContent=(project?project.name+" · ":"")+(rows.length?rows.length+" conversation(s)":"Aucune conversation dans cette vue");
       for (const c of rows) {
         const li = document.createElement("li");
         const id = c.conversation_id || c.id;
@@ -2119,7 +2125,7 @@
   $("#threads-archived").addEventListener("change",()=>refreshThreads());
   $("#threads-search").addEventListener("input",()=>refreshThreads());
   $("#project-select").addEventListener("change",async e=>{
-    state.managedProjectId=e.target.value||null;
+    state.managedProjectId=e.target.value||"";
     projectStatus("");await refreshProjectsRail();
   });
   $("#project-open-chat").addEventListener("click",()=>{
