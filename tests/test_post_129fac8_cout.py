@@ -173,7 +173,7 @@ def test_local_summary_cache_hits_measured():
         def stream(self, messages, **kwargs):
             yield StreamChunk(text="", index=0, done=True)
 
-    # First call falls back to transcript and stores summary.
+    # A fallback is not a validated summary and must not poison the cache.
     text1 = compact_history(
         Boom(),
         old_messages=msgs,
@@ -190,7 +190,20 @@ def test_local_summary_cache_hits_measured():
         profile_id=profile,
     )
     assert text2 == text1
-    assert SUMMARY_CACHE.hits > before
+    assert SUMMARY_CACHE.hits == before
+
+    class Good(Boom):
+        def complete(self, request):
+            return CompletionResult(text="FAITS_ETABLIS : résumé validé", finish_reason="stop")
+
+    good = compact_history(Good(), old_messages=msgs,
+        params=InferenceParams(temperature=0, max_tokens=64),
+        conversation_id=conv_id, profile_id=profile)
+    assert good == "FAITS_ETABLIS : résumé validé"
+    assert compact_history(Boom(), old_messages=msgs,
+        params=InferenceParams(temperature=0, max_tokens=64),
+        conversation_id=conv_id, profile_id=profile) == good
+    assert SUMMARY_CACHE.hits == before + 1
 
 
 def test_embed_cache_invalidated_on_forget():
