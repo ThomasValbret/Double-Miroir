@@ -186,13 +186,18 @@ def test_voice_interrupt_respects_policy_flag():
         stack.multimodal.voice.interrupt(session.id)
 
 
-def test_context_builder_includes_research_evidence():
+def test_context_builder_includes_research_evidence(monkeypatch):
+    from double_miroir.app.research.web_public import PublicWebBackend
+    from test_web_public_research import _mock_fetch
+    monkeypatch.setattr("double_miroir.app.research.web_public.get_public_backend",
+                        lambda: PublicWebBackend(fetch_fn=_mock_fetch, allow_network=False, stub_fallback=False))
     stack = build_phase6_tool_stack()
     profile_id = uuid4()
     project_id = uuid4()
     run_id = uuid4()
     stack.research.run(
         "citations must match retrieved spans",
+        families=["web_public"],
         profile_id=profile_id,
         project_id=project_id,
         run_id=run_id,
