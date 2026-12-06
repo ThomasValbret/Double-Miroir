@@ -29,6 +29,8 @@ class NormalizedUsage:
     reflection_included_in_output: bool = False
     raw: dict[str, Any] = field(default_factory=dict)
     cost_usd: float | None = None
+    cost_source: str = "unknown"  # tariff_estimate | provider_reported | mock | unknown
+    provider_reported_cost_usd: float | None = None
     latency_ms: float | None = None
     ttft_ms: float | None = None  # time to first token
     transmitted_chars: int | None = None
@@ -51,11 +53,11 @@ class NormalizedUsage:
 
 
 def _as_int(value: Any) -> int | None:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     try:
         parsed = int(value)
-        return parsed if parsed >= 0 else None
+        return parsed if parsed >= 0 and float(value) == parsed else None
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -155,7 +157,15 @@ def normalize_usage(
         latency_ms=latency_ms,
         ttft_ms=ttft_ms,
     )
-    usage.cost_usd = estimate_cost_usd(usage, cost_per_1k=cost_per_1k)
+    reported = raw.get("_openrouter_reported_cost_usd")
+    if isinstance(reported, (int, float)) and not isinstance(reported, bool) and isfinite(reported) and reported >= 0:
+        usage.provider_reported_cost_usd = float(reported)
+        usage.cost_usd = float(reported)
+        usage.cost_source = "provider_reported"
+    else:
+        usage.cost_usd = estimate_cost_usd(usage, cost_per_1k=cost_per_1k)
+        if usage.cost_usd is not None:
+            usage.cost_source = "mock" if provider.startswith("mock-") else "tariff_estimate"
     return usage
 
 
@@ -164,24 +174,16 @@ def estimate_cost_usd(usage: NormalizedUsage, *, cost_per_1k: float = 0.0) -> fl
         return None
     if cost_per_1k == 0:
         return 0.0 if usage.provider.startswith("mock-") else None
-    if usage.input_tokens is None and usage.output_tokens is None and usage.total_tokens is None:
+    # A single reported side cannot establish the complete price.
+    # A flat tariff can use the full total, or both sides + separate reasoning.
+    # No guessed cache discount: the pack has no cache-specific tariff.
+    if usage.total_tokens is not None:
+        billable = max(usage.total_tokens, (usage.input_tokens or 0) + (usage.billable_output_tokens() or 0))
+    elif usage.input_tokens is not None and usage.output_tokens is not None:
+        billable = usage.input_tokens + usage.billable_output_tokens()
+    else:
         return None
-    billable = 0
-    if usage.input_tokens is not None:
-        # Cache reads are often cheaper; count full input for conservative estimate
-        # then subtract a fraction for cache hits when known.
-        billable += usage.input_tokens
-        if usage.cache_read_tokens:
-            # Conservative: treat cache read as 10% of full rate.
-            billable -= int(min(usage.cache_read_tokens, usage.input_tokens) * 0.9)
-    out = usage.billable_output_tokens()
-    if out is not None:
-        billable += out
-    elif usage.total_tokens is not None and usage.input_tokens is None:
-        billable += usage.total_tokens
-    if billable <= 0 and usage.total_tokens:
-        billable = usage.total_tokens
-    return round((billable / 1000.0) * float(cost_per_1k), 6)
+    return (billable / 1000.0) * float(cost_per_1k)
 
 
 def apply_usage_to_budget(budget: Budget, usage: NormalizedUsage) -> Budget:

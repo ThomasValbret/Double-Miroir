@@ -91,6 +91,8 @@ class CallRecord:
     cache_write_tokens: int | None = None
     quality: str = "unknown"
     cost_usd: float | None = None
+    cost_source: str = "unknown"
+    provider_reported_cost_usd: float | None = None
     prompt_id: str = ""
     prompt_version: str = ""
     prompt_fingerprint: str = ""
@@ -113,11 +115,14 @@ class CallPort:
     _cost_usd_total: float = 0.0
     record_sink: Callable[[CallRecord], None] | None = None
     before_aux: Callable[..., dict[str, Any]] | None = None
+    before_main: Callable[..., dict[str, Any]] | None = None
     _lock: Any = field(default_factory=RLock, repr=False)
 
-    def _reserve(self, provider, messages, max_tokens, phase, kind, run_id, rate):
+    def _reserve(self, provider, messages, max_tokens, phase, kind, run_id, rate, **wire):
         if self.before_aux is not None and run_id is not None and kind == "aux":
             return self.before_aux(provider, messages, max_tokens, phase, run_id, rate)
+        if self.before_main is not None and run_id is not None and kind in {"main", "retry"}:
+            return self.before_main(provider, messages, max_tokens, phase, run_id, rate, **wire)
         return {}
 
     def records(self) -> list[CallRecord]:
@@ -207,7 +212,9 @@ class CallPort:
             "embedding_calls": embedding,
             "error_calls": errors,
             "retry_calls": retries,
-            "cost_usd_total": round(sum(r.cost_usd or 0 for r in records), 8),
+            "cost_usd_total": (sum(r.cost_usd for r in records) if all(r.cost_usd is not None for r in records) else None),
+            "known_cost_usd_subtotal": sum(r.cost_usd for r in records if r.cost_usd is not None),
+            "budget_charge_usd_total": sum(r.budget_charge_usd for r in records if r.budget_charge_usd is not None),
             "unknown_cost_calls": sum(r.cost_usd is None for r in records),
             "by_phase": by_phase,
             "ttft_ms_p50": _p50(ttfts),
@@ -273,7 +280,7 @@ class CallPort:
             if cost_per_1k is not None
             else float(getattr(pack, "cost_per_1k_tokens_usd", 0.0) or 0.0)
         )
-        reservation = self._reserve(provider, request.messages or [], request.max_tokens, phase, kind, run_id, rate)
+        reservation = self._reserve(provider, request.messages or [], request.max_tokens, phase, kind, run_id, rate, tools=request.tools, temperature=request.temperature, options=request.options)
         prefix_fp = stable_prefix_fingerprint(request.messages or [])
         t0 = time.perf_counter()
         err = ""
@@ -315,6 +322,8 @@ class CallPort:
                 cache_write_tokens=nu.cache_write_tokens,
                 quality=nu.quality,
                 cost_usd=nu.cost_usd,
+                cost_source=nu.cost_source,
+                provider_reported_cost_usd=nu.provider_reported_cost_usd,
                 prompt_id=str(meta.get("prompt_id") or ""),
                 prompt_version=str(meta.get("prompt_version") or ""),
                 prompt_fingerprint=str(meta.get("prompt_fingerprint") or ""),
@@ -348,7 +357,7 @@ class CallPort:
             if cost_per_1k is not None
             else float(getattr(pack, "cost_per_1k_tokens_usd", 0.0) or 0.0)
         )
-        reservation = self._reserve(provider, messages, stream_kwargs.get("max_tokens"), phase, kind, run_id, rate)
+        reservation = self._reserve(provider, messages, stream_kwargs.get("max_tokens"), phase, kind, run_id, rate, tools=stream_kwargs.get("tools"), temperature=stream_kwargs.get("temperature"), options=stream_kwargs.get("options"))
         prefix_fp = stable_prefix_fingerprint(messages)
         t0 = time.perf_counter()
         ttft = None
@@ -370,6 +379,7 @@ class CallPort:
                 input_tokens=nu.input_tokens, output_tokens=nu.output_tokens,
                 reflection_tokens=nu.reflection_tokens, cache_read_tokens=nu.cache_read_tokens,
                 cache_write_tokens=nu.cache_write_tokens, quality=nu.quality, cost_usd=nu.cost_usd,
+                cost_source=nu.cost_source, provider_reported_cost_usd=nu.provider_reported_cost_usd,
                 prompt_id=str(meta.get("prompt_id") or ""), prompt_version=str(meta.get("prompt_version") or ""),
                 prompt_fingerprint=str(meta.get("prompt_fingerprint") or ""),
                 run_id=str(run_id) if run_id else "", prefix_fingerprint=prefix_fp, **reservation)

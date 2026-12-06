@@ -1046,21 +1046,24 @@
       if(seq !== inspectionSeq || token !== state.token || conversation !== state.conversationId)return;
       const b=row.budget || {};
       const lines=[row.provider+" / "+row.model, "État : "+row.state,
-        "Coût estimé : "+Number(b.cost_usd_used||0).toFixed(6)+" $ / "+b.max_cost_usd+" $",
+        "Budget engagé (estimations/réservations) : "+Number(b.cost_usd_used||0).toFixed(6)+" $ / "+b.max_cost_usd+" $",
+        "Coût connu : "+(row.cost_summary?.known_subtotal_usd==null?"inconnu":Number(row.cost_summary.known_subtotal_usd).toFixed(6)+" $")+
+          " · appels sans coût : "+(row.cost_summary?.unknown_calls??"?"),
+        "Coût déclaré fournisseur : "+(row.cost_summary?.provider_reported_subtotal_usd==null?"non disponible":Number(row.cost_summary.provider_reported_subtotal_usd).toFixed(6)+" $"),
         "Étapes : "+b.steps_used+" / "+b.max_steps,"","Contexte initial (métadonnées enregistrées)"];
       for(const x of row.contexts||[]){
         const g=x.generation||{};
         lines.push("Entrée estimée : "+(g.input_tokens??"non mesurée")+" tokens",
-          "Sortie effective : "+(g.output_tokens??"non mesurée")+" tokens",
+          "Plafond de sortie autorisé : "+(g.effective_ceiling??g.output_tokens??"inconnu")+" tokens",
           "Fenêtre : "+(g.window??"inconnue")+" · "+(g.measure_quality||""),
           "Blocs : "+x.blocks+" · mémoires : "+x.memory_hits+" · historique : "+x.history_blocks,
           "Empreinte : "+(x.request_hash||"indisponible"));
         if(g.adjustment_reason)lines.push("Ajustement : "+g.adjustment_reason);
       }
       lines.push("","Appels enregistrés ("+row.usage_count+")");
-      for(const u of row.usage||[])lines.push([u.purpose||u.kind,u.model,"in="+(u.input_tokens??"?"),
+      for(const u of row.usage||[])lines.push([u.phase||u.purpose||u.kind,u.model,"in="+(u.input_tokens??"?"),
         "out="+(u.output_tokens??"?"),"cache="+(u.cache_read_tokens??"?"),
-        u.cost_usd==null?"coût inconnu":u.cost_usd+" $",u.latency_ms==null?"":u.latency_ms+" ms",u.quality].filter(Boolean).join(" · "));
+        u.cost_usd==null?"coût inconnu":u.cost_usd+" $ ("+(u.cost_source||"source non attestée")+")",u.reserved_cost_usd==null?"":"réservé="+Number(u.reserved_cost_usd).toFixed(6)+" $",u.budget_charge_usd==null?"":"engagé="+Number(u.budget_charge_usd).toFixed(6)+" $",u.latency_ms==null?"":u.latency_ms+" ms",u.quality].filter(Boolean).join(" · "));
       lines.push("","Décisions et outils ("+row.trace_count+")");
       for(const e of row.trace||[])lines.push([e.seq,e.type,e.strategy,e.method,e.phase,e.role,e.tool,e.status,e.outcome,e.finish_reason,e.refused?"refusé":e.ok===false?"échec":e.ok===true?"ok":""].filter(Boolean).join(" · "));
       $("#chat-run-inspector-body").textContent=lines.join("\n");
