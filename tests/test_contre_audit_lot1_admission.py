@@ -349,15 +349,6 @@ def test_idempotency_fingerprint_includes_connection():
     store = MemoryConnectionStore()
     connections = ConnectionService(store=store)
     gateway = ProviderGateway(register_http=False)
-    owner = uuid4()
-    conn = connections.add(
-        kind="openai-compatible",
-        label="Z",
-        api_key="k",
-        base_url="https://z.example/v1",
-        models=["m"],
-        profile_id=owner,
-    )
     import double_miroir.app.connections.materialize as mat
 
     def _mat(conns, c, *, model=""):
@@ -384,8 +375,10 @@ def test_idempotency_fingerprint_includes_connection():
             ),
         )
         profile, _ = svc.bootstrap_profile(email="idem@ex.com", display_name="I")
-        connections._items[conn.id].profile_id = profile.id  # noqa: SLF001
-        store.upsert(connections.get(conn.id))
+        conn = connections.add(kind="openai-compatible", label="Z", api_key="k",
+            base_url="https://z.example/v1", models=["m", "m-other"], profile_id=profile.id)
+        other = connections.add(kind="openai-compatible", label="Z2", api_key="k",
+            base_url="https://z.example/v1", models=["m"], profile_id=profile.id)
         conv = svc.create_conversation(profile_id=profile.id)
         key = "idem-conn-1"
         run1, msg1 = svc.send_message(
@@ -416,8 +409,8 @@ def test_idempotency_fingerprint_includes_connection():
                 actor=profile.id,
                 content="same",
                 provider="openai-compatible",
-                model="m-other",
-                connection_id=conn.id,
+                model="m",
+                connection_id=other.id,
                 idempotency_key=key,
                 start_executor=False,
             )
