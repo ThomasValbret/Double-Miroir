@@ -7,6 +7,10 @@
     conversationId: localStorage.getItem("dm_conversation_id") || null,
     projectId: localStorage.getItem("dm_project_id") || null,
     projects: [],
+    temporary: false,
+    managedProjectId: null,
+    historyProjectId: null,
+    currentTitle: "",
     pendingAttachmentIds: [],
     pendingAttachments: {}, // id → {filename, parse_status, origin}
     artifacts: [],
@@ -62,7 +66,7 @@
 
   function saveComposerDraft() {
     const input = $("#chat-input");
-    if (!input || !state.conversationId) return;
+    if (!input || !state.conversationId || state.temporary) return;
     const text = String(input.value || "");
     if (text.trim()) localStorage.setItem(draftKey(state.conversationId), text);
     else localStorage.removeItem(draftKey(state.conversationId));
@@ -75,7 +79,7 @@
       input.value = "";
       return;
     }
-    input.value = localStorage.getItem(draftKey(state.conversationId)) || "";
+    input.value = state.temporary ? "" : (localStorage.getItem(draftKey(state.conversationId)) || "");
     if (typeof autosizeChatInput === "function") autosizeChatInput();
   }
 
@@ -154,7 +158,17 @@
   }
 
   const $ = (sel) => document.querySelector(sel);
-  const $$ = (sel) => [...document.querySelectorAll(sel)];
+  const $ = (sel) => [...document.querySelectorAll(sel)];
+  const navigation = window.DMWorkspaceNavigation.create(document, () => matchMedia("(max-width: 760px)").matches);
+  navigation.reset();
+  window.DMNavigation = navigation;
+  function updateChatIdentity(conv) {
+    state.temporary = !!conv?.temporary;
+    state.currentTitle = conv?.title || "Nouveau chat";
+    $("#current-chat-title").textContent = state.currentTitle;
+    $("#temporary-notice").hidden = !state.temporary;
+  }
+  function projectStatus(message) { $("#project-page-status").textContent=message||""; }
 
   async function api(path, opts = {}) {
     const headers = Object.assign({ Accept: "application/json" }, opts.headers || {});
@@ -189,9 +203,10 @@
   function showApp() {
     $("#view-login").hidden = true;
     $("#view-app").hidden = false;
+    navigation.reset();
   }
   function showLogin() {
-    clearAgenticStatus(); inspectionSeq++;
+    clearAgenticStatus(); inspectionSeq++; navigation.reset();
     $("#chat-run-inspector").hidden=true; $("#chat-run-inspector-body").textContent="";
     $("#citation-panel").hidden=true; $("#citation-body").textContent="";
     if(state.activeEs){state.activeEs.close();state.activeEs=null;}
@@ -277,101 +292,38 @@
     }
   }
 
-  async function resolveProjectForWorkspace() {
-    // Always honor the active project when set — forceNew must not fall back to Personal.
-    if (state.projectId) {
-      try {
-        const listed = await api("/projects");
-        const found = (listed.projects || []).find((p) => p.id === state.projectId) || null;
-        if (found) return found;
-      } catch {}
-    }
-    // Bootstrap first project only when none is active.
-    const listed = await api("/projects");
-    let project = (listed.projects || []).find((p) => p.name === "Personal") || null;
-    if (!project) {
-      project = await api("/projects", {
-        method: "POST",
-        json: { name: "Personal", instructions: "" },
-      });
-    }
-    return project;
-  }
-
-  async function bootstrapWorkspace({ forceNew = false } = {}) {
-    // Restore resume keys before any persist that could erase them.
-    if (!state.activeRunId) {
-      state.activeRunId = localStorage.getItem("dm_active_run_id") || null;
-    }
-    if (!state.lastEventSeq && state.activeRunId) {
-      state.lastEventSeq =
-        Number(localStorage.getItem(`dm_run_cursor_${state.activeRunId}`) || 0) || 0;
-    }
-
-    if (!forceNew && state.conversationId) {
-      try {
-        const listed = await api("/conversations");
-        const actual = (listed.conversations||[]).find(x=>x.id===state.conversationId);
-        if(!actual)throw new Error("Fil inaccessible");
-        state.projectId = actual.project_id || null;
-        const msgs = await api(`/conversations/${state.conversationId}/messages`);
-        renderThread(msgs.messages || []);
-        setChatStatus(`Fil ${state.conversationId.slice(0, 8)} · modèle sélectionné ci-dessous`);
-        if(msgs.multi_chat){state.activeRunId=null;state.lastEventSeq=0;}
-        await reattachActiveRun();
-        persistWorkspace();
-        restoreComposerDraft();
-        await refreshProjectsRail();
-        await refreshThreads();
-        updateComposerProjectLabel();
-        return;
-      } catch {
-        state.conversationId = null; state.activeRunId=null; state.lastEventSeq=0; persistWorkspace();
-        // Keep projectId — do not silently jump to Personal.
+  async function bootstrapWorkspace({ forceNew = false, projectId = state.projectId, temporary = false } = {}) {
+    const token=state.token;
+    // Explicit creation is the only path that creates a new chat when a
+    // usable saved conversation already exists. Never auto-create a project.
+    const listed=await api("/conversations");
+    if(token!==state.token)return;
+    const rows=listed.conversations||[];
+    let conv=null;
+    if(!forceNew){
+      conv=rows.find(x=>x.id===state.conversationId&&!x.archived&&!x.temporary);
+      if(!conv){
+        conv=window.DMWorkspaceNavigation.sortThreads(rows.filter(x=>!x.archived&&!x.temporary))[0];
+        if(state.conversationId)setChatStatus("Ancien fil indisponible dans les fils actifs. Vérifiez les archives.");
       }
     }
-
-    if (forceNew && !state.projectId && state.conversationId) {
-      const conv = await api("/conversations",{method:"POST",json:{title:"Nouveau chat"}});
-      state.conversationId=conv.id; state.activeRunId=null; state.lastEventSeq=0;
-      persistWorkspace(); renderThread([]); restoreComposerDraft(); await refreshThreads(); return;
+    if(!conv){
+      conv=await api("/conversations",{method:"POST",json:{title:temporary?"Chat temporaire":"Nouveau chat",project_id:temporary?null:(projectId||null),temporary}});
     }
-    const project = await resolveProjectForWorkspace();
-    state.projectId = project.id;
-    await refreshProjectsRail();
-    updateComposerProjectLabel();
-
-    if (!forceNew) {
-      const listed = await api("/conversations");
-      const existing = (listed.conversations || [])
-        .filter((c) => c.project_id === state.projectId)
-        .sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))[0];
-      if (existing) {
-        state.conversationId = existing.id;
-        const msgs = await api(`/conversations/${state.conversationId}/messages`);
-        renderThread(msgs.messages || []);
-        setChatStatus(`Fil ${state.conversationId.slice(0, 8)}`);
-        if(msgs.multi_chat){state.activeRunId=null;state.lastEventSeq=0;}
-        await reattachActiveRun();
-        persistWorkspace();
-        restoreComposerDraft();
-        await refreshThreads();
-        return;
-      }
+    if(token!==state.token)return;
+    const msgs=await api("/conversations/"+conv.id+"/messages");
+    if(token!==state.token)return;
+    if(state.conversationId!==conv.id || forceNew){
+      state.activeRunId=null;state.lastEventSeq=0;
+      if(state.activeEs){state.activeEs.close();state.activeEs=null;}
     }
-
-    const conv = await api("/conversations", {
-      method: "POST",
-      json: { project_id: project.id, title: forceNew ? "Nouveau chat" : "Overview" },
-    });
-    state.conversationId = conv.id;
-    state.activeRunId = null;
-    state.lastEventSeq = 0;
-    persistWorkspace();
-    restoreComposerDraft();
-    $("#chat-log").innerHTML = "";
-    setChatStatus(`Nouveau fil ${state.conversationId.slice(0, 8)} · ${project.name || ""}`);
-    await refreshThreads();
+    state.conversationId=conv.id; state.projectId=conv.project_id||null;
+    updateChatIdentity(conv); navigation.close();
+    renderThread(msgs.messages||[]);
+    if(msgs.multi_chat){state.activeRunId=null;state.lastEventSeq=0;}
+    persistWorkspace(); restoreComposerDraft();
+    if(!forceNew)await reattachActiveRun();
+    await refreshProjectsRail();await refreshThreads();
     updateComposerProjectLabel();
   }
 
@@ -379,21 +331,23 @@
     const sel = $("#project-select");
     if (!sel) return;
     try {
+      const token=state.token;
       const data = await api("/projects");
+      if(token!==state.token)return;
       state.projects = data.projects || [];
+      if(!state.projects.some(p=>p.id===state.managedProjectId))state.managedProjectId=state.projects.some(p=>p.id===state.projectId)?state.projectId:null;
       sel.innerHTML = "";
       for (const p of state.projects) {
         const opt = document.createElement("option");
         opt.value = p.id;
         opt.textContent = p.name;
-        if (p.id === state.projectId) opt.selected = true;
+        if (p.id === state.managedProjectId) opt.selected = true;
         sel.appendChild(opt);
       }
       const none = document.createElement("option"); none.value = ""; none.textContent = "Hors projet";
-      sel.prepend(none); sel.value = state.projectId || "";
-      const active = state.projects.find((p) => p.id === state.projectId);
+      sel.prepend(none); sel.value = state.managedProjectId || "";
+      const active = state.projects.find((p) => p.id === state.managedProjectId);
       if (active) {
-        state.projectId = active.id;
         $("#project-instructions").value = active.instructions || "";
         $("#project-memory-policy").value = active.memory_policy || "inherit";
         $("#project-source-url").value = active.source_url || "";
@@ -410,7 +364,7 @@
         $("#project-url-version").textContent = ""; $("#project-memory-policy").value = "inherit";
         await refreshProjectSources(); await refreshComposerSources();
       }
-      document.querySelector(".chat-layout")?.classList.add("with-threads");
+      for(const id of ["project-instructions","project-memory-policy","project-source-url","btn-save-project","project-open-chat","project-new-chat"])$("#"+id).disabled=!active;
       updateComposerProjectLabel();
     } catch (ex) {
       sel.innerHTML = `<option>${escapeHtml(String(ex.message || ex))}</option>`;
@@ -420,12 +374,12 @@
   async function refreshProjectSources() {
     const ul = $("#project-sources-list");
     if (!ul) return;
-    const project = state.projectId, token = state.token;
+    const project = state.managedProjectId, token = state.token;
     ul.replaceChildren();
     if (!project) return;
     try {
       const data = await api(`/projects/${project}/sources`);
-      if (project !== state.projectId || token !== state.token) return;
+      if (project !== state.managedProjectId || token !== state.token) return;
       for (const s of data.sources || []) {
         const li = document.createElement("li");
         li.innerHTML = `<label class="row">
@@ -437,10 +391,10 @@
           target.disabled = true;
           try {
             await api(`/project-sources/${s.id}`, {method:"PATCH", json:{selected:checked}});
-            if (project === state.projectId && token === state.token) await refreshComposerSources();
+            if (project === state.managedProjectId && token === state.token) await refreshComposerSources();
           } catch (ex) {
             target.checked = !checked;
-            if (project === state.projectId && token === state.token) setChatError(ex.message);
+            if (project === state.managedProjectId && token === state.token) projectStatus(ex.message);
           } finally { target.disabled = false; }
         });
         ul.appendChild(li);
@@ -449,7 +403,7 @@
         ul.innerHTML = `<li class="hint">Aucune source — importez depuis le composeur</li>`;
       }
     } catch (ex) {
-      if (project === state.projectId && token === state.token) ul.innerHTML = `<li class="error">${escapeHtml(String(ex.message || ex))}</li>`;
+      if (project === state.managedProjectId && token === state.token) ul.innerHTML = `<li class="error">${escapeHtml(String(ex.message || ex))}</li>`;
     }
   }
 
@@ -481,7 +435,7 @@
     const panel = $("#citation-panel");
     const body = $("#citation-body");
     if (!panel || !body || !ref) return;
-    panel.hidden = false;
+    inspectionSeq++; navigation.show("citation-panel");
     body.innerHTML = `
       <div><strong>${escapeHtml(ref.title || "Source")}</strong></div>
       <div class="hint">${escapeHtml(ref.uri || "")} · ${escapeHtml(ref.locator || "")}</div>
@@ -503,8 +457,7 @@
   }
 
   function renderThread(messages) {
-    $("#chat-run-inspector").hidden = true;
-    $("#citation-panel").hidden = true;
+    inspectionSeq++; navigation.close();
     if (state.agenticConversation !== state.conversationId) clearAgenticStatus();
     const log = $("#chat-log");
     log.innerHTML = "";
@@ -1022,8 +975,7 @@
     state.railArtifactVersion = version;
     const rail = $("#chat-canvas-rail");
     const layout = document.querySelector(".chat-layout");
-    rail.hidden = false;
-    layout.classList.add("with-rail");
+    inspectionSeq++; navigation.show("chat-canvas-rail");
     $("#rail-title").textContent = title || "Code";
     $("#rail-snippet").textContent = snippet || "";
   }
@@ -1031,13 +983,12 @@
   function hideRail() {
     state.railArtifactId = null;
     state.railArtifactVersion = null;
-    $("#chat-canvas-rail").hidden = true;
-    document.querySelector(".chat-layout").classList.remove("with-rail");
+    navigation.close("chat-canvas-rail");
   }
 
   let inspectionSeq = 0;
   $("#chat-run-inspector-close")?.addEventListener("click", () => {
-    inspectionSeq++; $("#chat-run-inspector").hidden = true;
+    inspectionSeq++; navigation.close("chat-run-inspector");
   });
   async function inspectChatRun(runId) {
     const seq = ++inspectionSeq, token = state.token, conversation = state.conversationId;
@@ -1068,7 +1019,7 @@
       lines.push("","Décisions et outils ("+row.trace_count+")");
       for(const e of row.trace||[])lines.push([e.seq,e.type,e.strategy,e.method,e.phase,e.role,e.tool,e.status,e.outcome,e.finish_reason,e.refused?"refusé":e.ok===false?"échec":e.ok===true?"ok":""].filter(Boolean).join(" · "));
       $("#chat-run-inspector-body").textContent=lines.join("\n");
-      $("#chat-run-inspector").hidden=false;
+      navigation.show("chat-run-inspector");
       $("#chat-run-inspector").scrollIntoView({block:"nearest"});
     } catch(ex){if(seq===inspectionSeq&&token===state.token&&conversation===state.conversationId)setChatError(ex.message);}
   }
@@ -1373,7 +1324,9 @@
           (async () => {
             try {
               const msgs = await api(`/conversations/${conversationId}/messages`);
+              if(conversationId!==state.conversationId)return;
               renderThread(msgs.messages || []);
+              await refreshThreads();
               const last = (msgs.messages || [])
                 .slice()
                 .reverse()
@@ -1381,6 +1334,7 @@
               if (last && (last.artifact_refs || []).length) {
                 const r = last.artifact_refs[0];
                 const c = await api(`/artifacts/${r.artifact_id}/content?version=${r.version}`);
+                if(conversationId!==state.conversationId)return;
                 showRail(r.artifact_id, r.title, (c.content || "").slice(0, 1200), r.version);
                 await refreshArtifacts();
                 await refreshLibrary();
@@ -1500,6 +1454,8 @@
     $$("[data-panel]").forEach((p) => {
       p.hidden = p.getAttribute("data-panel") !== name;
     });
+    if(name!=="overview"){inspectionSeq++;navigation.close();}
+    if(name==="projects"){projectStatus("");refreshProjectsRail();}
     if (name === "missions") window.DMMissions?.open();
     else window.DMMissions?.close();
     if (name === "capabilities") refreshCapabilities();
@@ -1567,16 +1523,24 @@
     showLogin();
   });
 
-  $("#btn-new-chat")?.addEventListener("click", async () => {
-    if (state.sending || state.activeRunId || state.switching) { setChatError("Attendez la fin du run ou arrêtez-le avant de changer de fil."); return; }
-    try{await window.DMMulti?.flush();}catch(ex){setChatError(ex.message);return;}
-    saveComposerDraft(); clearPendingAttachments(); hideRail(); clearAgenticStatus();
-    if (state.activeEs) {
-      try { state.activeEs.close(); } catch {}
-      state.activeEs = null;
-    }
-    state.activeRunId = null;
-    $("#btn-cancel-run").hidden = true;
+  async function newChat(projectId=null,temporary=false) {
+    if(state.sending||state.activeRunId||state.switching){setChatError("Terminez le run avant de changer de fil.");return;}
+    state.switching=true;
+    try{
+      await window.DMPersonal?.flush();await window.DMMulti?.flush();
+      saveComposerDraft();clearPendingAttachments();hideRail();clearAgenticStatus();
+      await bootstrapWorkspace({forceNew:true,projectId,temporary});
+      $("#threads-scope").value="all";$("#threads-archived").checked=false;$("#threads-search").value="";
+      await refreshThreads();activateTab("overview");
+      $("#chat-input").focus();
+    }catch(ex){setChatError(ex.message);projectStatus(ex.message);}
+    finally{state.switching=false;}
+  }
+  $("#btn-new-chat").addEventListener("click",()=>newChat(state.projectId));
+  $("#history-new").addEventListener("click",()=>newChat());
+  $("#btn-temporary-chat").addEventListener("click",()=>newChat(null,true));
+
+  $("#btn-cancel-run").hidden = true;
     await bootstrapWorkspace({ forceNew: true });
   });
 
@@ -1592,8 +1556,7 @@
 
 
   $("#citation-close")?.addEventListener("click", () => {
-    const panel = $("#citation-panel");
-    if (panel) panel.hidden = true;
+    navigation.close("citation-panel");
   });
 
   function composerSelection() {
@@ -1652,11 +1615,13 @@
     if (!input.value.startsWith(b.dataset.researchPrefix)) input.value = b.dataset.researchPrefix + input.value;
     autosizeChatInput(); saveComposerDraft(); input.focus();
   }));
-  $("#btn-toggle-projects")?.addEventListener("click", () => {
-    const rail = $("#projects-rail"), toggle = $("#btn-toggle-projects");
-    rail.hidden = !rail.hidden;
-    document.querySelector(".chat-layout").classList.toggle("projects-collapsed",rail.hidden);
-    toggle.setAttribute("aria-expanded", String(!rail.hidden));
+  for(const id of ["btn-toggle-projects","history-projects"])$("#"+id).addEventListener("click",()=>activateTab("projects"));
+  $("#projects-back").addEventListener("click",()=>activateTab("overview"));
+  document.addEventListener("keydown",ev=>{
+    if(ev.key==="Escape"&&!$("#view-app").hidden){
+      if(navigation.current()){inspectionSeq++;navigation.close();}
+      else if(!$("#threads-rail").hidden)navigation.history(false);
+    }
   });
   $("#chat-input")?.addEventListener("input", () => {
     autosizeChatInput();
@@ -2061,29 +2026,38 @@
   });
 
   let threadQuerySeq = 0;
-  async function refreshThreads(q = "") {
+  async function refreshThreads(q = $("#threads-search")?.value.trim() || "") {
     const seq=++threadQuerySeq, token=state.token;
     const ul = $("#threads-list");
     if (!ul) return;
-    ul.innerHTML = "";
+    $("#threads-status").textContent="Chargement…";
     try {
       let rows = [];
       const archived = $("#threads-archived")?.checked;
-      if (q && !archived) {
-        const data = await api(`/conversations/search?q=${encodeURIComponent(q)}`);
-        rows = data.hits || [];
-      } else {
-        const data = await api(archived ? "/conversations?archived=1" : "/conversations");
-        rows = (data.conversations || []).filter(c=>!q || String(c.title).toLowerCase().includes(q.toLowerCase())).map(c=>({...c,title:c.title||"Sans titre"}));
+      const scope=$("#threads-scope").value;
+      const data=await api(archived?"/conversations?archived=1":"/conversations");
+      rows=window.DMWorkspaceNavigation.filterThreads(data.conversations||[],scope,state.historyProjectId||state.projectId,archived);
+      if(q){
+        const needle=q.toLowerCase();
+        if(!archived&&scope!=="temporary"){
+          const found=await api("/conversations/search?q="+encodeURIComponent(q)+"&limit=100");
+          const ids=new Set((found.hits||[]).map(h=>h.conversation_id||h.id));
+          rows=rows.filter(c=>ids.has(c.id)||String(c.title||"").toLowerCase().includes(needle));
+        }else rows=rows.filter(c=>String(c.title||"").toLowerCase().includes(needle));
       }
       if(seq!==threadQuerySeq||token!==state.token)return;
+      rows=window.DMWorkspaceNavigation.sortThreads(rows);
+      ul.replaceChildren();
+      $("#threads-status").textContent=rows.length?rows.length+" conversation(s)":"Aucune conversation dans cette vue";
       for (const c of rows) {
         const li = document.createElement("li");
         const id = c.conversation_id || c.id;
         li.innerHTML = `<button type="button" class="ghost">${escapeHtml(c.title || id.slice(0, 8))}</button>`;
         const open = li.querySelector("button");
         open.disabled = !!c.archived;
-        if (Number.isInteger(c.lifecycle_revision)) {
+        if(id===state.conversationId){li.classList.add("current-thread");open.setAttribute("aria-current","page");}
+        const detail=document.createElement("small");detail.textContent=(state.projects.find(p=>p.id===c.project_id)?.name||(c.project_id?"Projet":"Hors projet"))+(c.temporary?" · temporaire":"");li.appendChild(detail);
+        if (!c.temporary && Number.isInteger(c.lifecycle_revision)) {
           const action = document.createElement("button");
           action.type = "button"; action.className = "ghost";
           action.textContent = c.archived ? "Restaurer" : "Archiver";
@@ -2093,11 +2067,13 @@
             try {
               if(state.conversationId===id)await window.DMMulti?.flush();
               await api(`/conversations/${id}/lifecycle`, {method:"POST",json:{action:c.archived?"restore":"archive",revision:c.lifecycle_revision}});
+              if(c.archived){$("#threads-archived").checked=false;$("#threads-search").value="";}
               if (!c.archived && state.conversationId===id) {
                 saveComposerDraft(); state.conversationId=null; state.activeRunId=null;
-                persistWorkspace(); renderThread([]); restoreComposerDraft();
+                updateChatIdentity(null);persistWorkspace(); renderThread([]); restoreComposerDraft();
+                await bootstrapWorkspace();
               }
-              await refreshThreads(q);
+              await refreshThreads();
             } catch(ex) { setChatError(ex.message); action.disabled=false; }
           });
           li.appendChild(action);
@@ -2106,7 +2082,7 @@
           if (state.sending || state.activeRunId || state.switching) { setChatError("Terminez le run avant de changer de fil."); return; }
           state.switching=true;
           try {
-          await window.DMMulti?.flush();
+          await window.DMPersonal?.flush();await window.DMMulti?.flush();
           const msgs = await api(`/conversations/${id}/messages`);
           if(token!==state.token)return;
           if (state.activeEs) {
@@ -2115,7 +2091,7 @@
           }
           saveComposerDraft();
           state.conversationId = id;
-          state.projectId = c.project_id || null;
+          state.projectId = c.project_id || null;updateChatIdentity(c);
           hideRail(); clearAgenticStatus();
           clearPendingAttachments();
           persistWorkspace();
@@ -2127,96 +2103,48 @@
           await refreshComposerSources();
           if(msgs.multi_chat){state.activeRunId=null;state.lastEventSeq=0;}
           await reattachActiveRun();
+          await refreshThreads();if(matchMedia("(max-width: 760px)").matches)navigation.history(false);
           } catch(ex){setChatError(ex.message);} finally {state.switching=false;}
         });
         ul.appendChild(li);
       }
     } catch (ex) {
-      if(seq===threadQuerySeq&&token===state.token)ul.innerHTML = `<li class="error">${escapeHtml(String(ex.message || ex))}</li>`;
+      if(seq===threadQuerySeq&&token===state.token)$("#threads-status").textContent="Historique indisponible : "+ex.message;
     }
   }
 
-  function toggleThreadsRail(force) {
-    // Projects rail is always visible; this toggles the compact secondary threads panel.
-    const rail = $("#threads-rail");
-    const layout = document.querySelector(".chat-layout");
-    if (!rail || !layout) return;
-    const open = force === undefined ? rail.hidden : !!force;
-    rail.hidden = !open;
-    layout.classList.add("with-threads");
-    if (open) refreshThreads($("#threads-search")?.value || $("#threads-search-alt")?.value || "");
-  }
-
-  $("#btn-toggle-threads")?.addEventListener("click", () => {
-    refreshThreads($("#threads-search")?.value || "");
+  $("#btn-toggle-threads").addEventListener("click",()=>{navigation.history($("#threads-rail").hidden);if(!$("#threads-rail").hidden)refreshThreads();});
+  $("#threads-rail-close").addEventListener("click",()=>navigation.history(false));
+  $("#threads-scope").addEventListener("change",()=>{state.historyProjectId=null;refreshThreads();});
+  $("#threads-archived").addEventListener("change",()=>refreshThreads());
+  $("#threads-search").addEventListener("input",()=>refreshThreads());
+  $("#project-select").addEventListener("change",async e=>{
+    state.managedProjectId=e.target.value||null;
+    projectStatus("");await refreshProjectsRail();
   });
-  $("#threads-rail-close")?.addEventListener("click", () => toggleThreadsRail(false));
-  $("#threads-archived")?.addEventListener("change",()=>refreshThreads($("#threads-search")?.value||""));
-  $("#threads-search")?.addEventListener("input", (e) => {
-    refreshThreads(e.target.value.trim());
+  $("#project-open-chat").addEventListener("click",()=>{
+    if(!state.managedProjectId)return;
+    state.historyProjectId=state.managedProjectId;
+    $("#threads-scope").value="project";$("#threads-archived").checked=false;$("#threads-search").value="";
+    activateTab("overview");navigation.history(true);refreshThreads();
   });
-  $("#threads-search-alt")?.addEventListener("input", (e) => {
-    refreshThreads(e.target.value.trim());
+  $("#project-new-chat").addEventListener("click",()=>newChat(state.managedProjectId));
+  $("#project-create-form").addEventListener("submit",async e=>{
+    e.preventDefault();const token=state.token;
+    const button=e.target.querySelector("button");button.disabled=true;
+    try{
+      const project=await api("/projects",{method:"POST",json:{name:new FormData(e.target).get("name"),instructions:"",memory_policy:"inherit"}});
+      if(token!==state.token)return;
+      state.managedProjectId=project.id;e.target.reset();await refreshProjectsRail();projectStatus("Projet créé.");
+    }catch(ex){projectStatus(ex.message);}finally{button.disabled=false;}
   });
-
-  $("#project-select")?.addEventListener("change", async (e) => {
-    if (state.sending || state.activeRunId || state.switching) { e.target.value = state.projectId || ""; setChatError("Attendez la fin du run ou arrêtez-le avant de changer de projet."); return; }
-    try{await window.DMMulti?.flush();}catch(ex){e.target.value=state.projectId||"";setChatError(ex.message);return;}
-    saveComposerDraft(); hideRail(); clearAgenticStatus();
-    state.projectId = e.target.value;
-    state.conversationId = null;
-    state.activeRunId = null;
-    state.lastEventSeq = 0;
-    clearPendingAttachments();
-    persistWorkspace();
-    // A deliberate hors-projet selection creates an unscoped thread.
-    if (!state.projectId) {
-      const conv = await api("/conversations", {method:"POST",json:{title:"Nouveau chat"}});
-      state.projectId = null; state.conversationId = conv.id; persistWorkspace();
-      renderThread([]); restoreComposerDraft(); await refreshThreads();
-    } else await bootstrapWorkspace({ forceNew: true });
-    await refreshProjectsRail();
-    updateComposerProjectLabel();
-  });
-
-  $("#project-create-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    if (state.sending || state.activeRunId || state.switching) { setChatError("Terminez le run avant de changer de projet."); return; }
-    try{await window.DMMulti?.flush();}catch(ex){setChatError(ex.message);return;}
-    saveComposerDraft();
-    const fd = new FormData(e.target);
-    const project = await api("/projects", {
-      method: "POST",
-      json: {
-        name: fd.get("name"),
-        instructions: "",
-        memory_policy: "inherit",
-      },
-    });
-    e.target.reset();
-    state.projectId = project.id;
-    state.conversationId = null;
-    state.activeRunId = null;
-    state.lastEventSeq = 0;
-    clearPendingAttachments();
-    persistWorkspace();
-    await bootstrapWorkspace({ forceNew: true });
-    await refreshProjectsRail();
-    updateComposerProjectLabel();
-  });
-
-  $("#btn-save-project")?.addEventListener("click", async () => {
-    if (!state.projectId) return;
-    await api(`/projects/${state.projectId}`, {
-      method: "PATCH",
-      json: {
-        instructions: $("#project-instructions")?.value || "",
-        memory_policy: $("#project-memory-policy")?.value || "inherit",
-        source_url: $("#project-source-url")?.value || "",
-      },
-    });
-    await refreshProjectsRail();
-    setChatStatus("Projet enregistré");
+  $("#btn-save-project").addEventListener("click",async()=>{
+    const project=state.managedProjectId;
+    if(!project)return;
+    try{
+      await api("/projects/"+project,{method:"PATCH",json:{instructions:$("#project-instructions").value,memory_policy:$("#project-memory-policy").value,source_url:$("#project-source-url").value}});
+      await refreshProjectsRail();projectStatus("Projet enregistré.");
+    }catch(ex){projectStatus(ex.message);}
   });
 
   async function refreshLocalFolders() {
