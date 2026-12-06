@@ -26,8 +26,7 @@
     return {id:crypto.randomUUID(),name:"Participant "+((c.config?.participants||[]).length+1),color,provider:model.provider,model:model.model,connection_id:model.connection_id||null,effort:"auto",max_output_tokens:"auto",max_cost_usd:1,settings:{},native_settings:{}};
   }
   function hidePanel(){
-    $("#multi-advanced").hidden=true;$("#btn-multi-advanced").setAttribute("aria-expanded","false");
-    if($("#chat-advanced").hidden)document.querySelector(".chat-layout").classList.remove("with-advanced");
+    window.DMNavigation.close("multi-advanced");
     settingsSeq++;
   }
   function setMode(on){
@@ -84,7 +83,7 @@
       if(token!==host.state.token)return;
       await host.openMissionChat(row.id,row.project_id||null);
       await threadChanged();await host.refreshThreads();
-      if(current(ctx)&&ctx.config){document.querySelector(".chat-layout").classList.remove("projects-collapsed");$("#projects-rail").hidden=false;$("#btn-toggle-projects").setAttribute("aria-expanded","true");}
+      if(current(ctx)&&ctx.config)$("#multi-config").scrollIntoView({block:"nearest"});
     }catch(ex){host.setChatError(ex.message);}finally{creating=false;$("#btn-new-multi-chat").disabled=false;}
   }
   function changed(c,rebuild=false){
@@ -173,8 +172,7 @@
   }
   function openPanel(c){
     if(!current(c)||!c.config)return;
-    $("#chat-advanced-close").click();$("#multi-advanced").hidden=false;$("#btn-multi-advanced").setAttribute("aria-expanded","true");
-    document.querySelector(".chat-layout").classList.add("with-advanced");
+    window.DMNavigation.show("multi-advanced");
     renderSettingsSelect(c);renderSettings(c);
   }
   async function renderSettings(c){
