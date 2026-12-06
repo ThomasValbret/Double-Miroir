@@ -76,7 +76,7 @@ def test_navigation_archive_project_and_draft():
         errors = []
         page.on("pageerror", lambda exc: errors.append(str(exc)))
         page.route("http://dm.test/**", fixture)
-        page.add_init_script("localStorage.setItem('dm_token','fixture');localStorage.setItem('dm_conversation_id','thread-0');")
+        page.add_init_script("if(window===window.top){localStorage.setItem('dm_token','fixture');if(!localStorage.getItem('dm_conversation_id'))localStorage.setItem('dm_conversation_id','thread-0');}")
         page.goto("http://dm.test/")
         pw.expect(page.locator("#threads-list li")).to_have_count(11)
         pw.expect(page.locator("#current-chat-title")).to_have_text("Conversation 0")
