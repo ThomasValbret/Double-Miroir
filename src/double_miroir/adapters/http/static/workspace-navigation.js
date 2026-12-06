@@ -48,8 +48,8 @@
     return [...rows].sort((a,b)=>String(b.updated_at||b.last_message_at||b.created_at||"").localeCompare(String(a.updated_at||a.last_message_at||a.created_at||""))||String(a.id).localeCompare(String(b.id)));
   }
   function filterThreads(rows,scope,projectId,archived){
-    return rows.filter(c=>!c.temporary&&!!c.archived===!!archived&&
-      (scope==="all"||(scope==="personal"&&!c.project_id)||(scope==="project"&&!!projectId&&c.project_id===projectId)));
+    return rows.filter(c=>!!c.temporary===(scope==="temporary")&&!!c.archived===!!archived&&
+      (scope==="all"||scope==="temporary"||(scope==="personal"&&!c.project_id)||(scope==="project"&&!!projectId&&c.project_id===projectId)));
   }
   const api={create,sortThreads,filterThreads};
   if(typeof module!=="undefined"&&module.exports)module.exports=api;
