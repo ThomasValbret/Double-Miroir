@@ -47,13 +47,14 @@ def test_postgres_run_diagnostics_owner_only_and_no_executor(monkeypatch,tmp_pat
     assert client.get(path,headers={"Authorization":f"Bearer {other_token}"}).status_code==403
 
 
-def test_browser_offline_login_render_and_scope(monkeypatch,tmp_path):
+@pytest.mark.parametrize("complete_usage",[True,False],ids=["known-cost","unknown-cost"])
+def test_browser_offline_login_render_and_scope(monkeypatch,tmp_path,complete_usage):
     if os.environ.get("DM_REQUIRE_MISSION_BROWSER")!="1":
         pytest.skip("dedicated Chromium/PostgreSQL job")
     import uvicorn
     from playwright.sync_api import sync_playwright,expect
     from test_mission_supervisor import setup
-    from test_mission_production import stream_text
+    from double_miroir.adapters.providers.base import StreamChunk
     from double_miroir.adapters.providers.mock_beta import MockBetaProvider
     app,owner,token,project,conv,_=setup(monkeypatch,tmp_path)
     # User account comes from real registration, not a localStorage fixture.
@@ -63,7 +64,11 @@ def test_browser_offline_login_render_and_scope(monkeypatch,tmp_path):
     calls=[]
     def stream(self,messages,**kwargs):
         calls.append(messages)
-        yield from stream_text(raw)
+        yield StreamChunk(text=raw,index=0)
+        usage={"output_tokens":2}
+        if complete_usage:
+            usage["input_tokens"]=100
+        yield StreamChunk(text="",index=1,done=True,usage=usage,finish_reason="stop")
     monkeypatch.setattr(MockBetaProvider,"stream",stream)
     # Widen the real state/commit gap: the browser must not lose its terminal SSE.
     finalize=app._finalize_assistant_message
@@ -169,7 +174,13 @@ def test_browser_offline_login_render_and_scope(monkeypatch,tmp_path):
             import re
             if not page.locator(".chat-usage").evaluate("(el) => el.open"):
                 page.locator(".chat-usage summary").click()
-            expect(page.locator("#chat-usage-price")).to_have_text(re.compile(r"\d+,\d{4} €"))
+            # Wait for the real persisted usage, not the initial empty placeholder.
+            expect(page.locator("#chat-usage-out")).to_have_text(re.compile(r"\d+"))
+            if complete_usage:
+                expect(page.locator("#chat-usage-price")).to_have_text(re.compile(r"\d+,\d{4} €"))
+            else:
+                expect(page.locator("#chat-usage-price")).to_have_text("— €")
+                expect(page.locator("#chat-usage-note")).to_contain_text("coût indisponible")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+2")
             selected_provider=page.locator("#chat-provider").input_value()
             selected_model=page.locator("#chat-model").input_value()
