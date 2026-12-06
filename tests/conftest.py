@@ -27,3 +27,11 @@ os.environ.setdefault("DM_TTS_MODE", "preview")
 
 # No unsolicited live search during unit tests. Explicit injected transports still work.
 os.environ.setdefault("DM_RESEARCH_OFFLINE", "1")
+
+
+# A CI PostgreSQL service belongs to the whole test job, while DM_DATA_ROOT
+# intentionally changes per test. Share a generated test-only encryption key
+# across those roots, never replace an operator-supplied key or local DB key.
+if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("DATABASE_URL"):
+    from cryptography.fernet import Fernet
+    os.environ.setdefault("DM_FERNET_KEY", Fernet.generate_key().decode("ascii"))
