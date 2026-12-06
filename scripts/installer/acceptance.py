@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import ssl
+import subprocess
 import sys
 import tempfile
 import time
@@ -12,7 +13,7 @@ import zipfile
 from pathlib import Path
 from uuid import uuid4
 
-from manager_core import Manager, browser_url
+from manager_core import Manager, browser_url, grant_windows_current_user
 from prepare_bundle import prepare
 
 
@@ -59,6 +60,14 @@ def main():
     args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="dm-accept-") as work:
         root=Path(work)
+        if args.mode=="native" and os.name=="nt":
+            # TemporaryDirectory uses a private DACL on recent CPython.
+            # The test owns this parent; production never modifies ancestors.
+            def command(argv, timeout):
+                result=subprocess.run([str(x) for x in argv], check=True,
+                                      capture_output=True, text=True, timeout=timeout)
+                return result.stdout
+            grant_windows_current_user(root, command)
         bundle=prepare(root/"payload")
         uv=bundle/("uv.exe" if os.name=="nt" else "uv")
         pixi=bundle/("pixi.exe" if os.name=="nt" else "pixi")

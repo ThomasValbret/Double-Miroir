@@ -163,6 +163,9 @@ def test_browser_offline_login_render_and_scope(monkeypatch,tmp_path):
             expect(page.locator("#chat-run-inspector-body")).to_contain_text("Contexte initial")
             assert len(calls)==1
             assert "UI_SYSTEM_SENTINEL" in str(calls[0]) and "UI_BIO_SENTINEL" in str(calls[0])
+            # The mobile diagnostic drawer intentionally blocks background clicks.
+            page.locator("#chat-run-inspector-close").click()
+            expect(page.locator("#chat-run-inspector")).to_be_hidden()
             import re
             if not page.locator(".chat-usage").evaluate("(el) => el.open"):
                 page.locator(".chat-usage summary").click()

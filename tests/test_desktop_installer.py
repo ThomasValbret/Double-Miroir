@@ -300,3 +300,22 @@ def test_diagnostic_receipts_never_store_command_secrets(tmp_path):
     assert failed["returncode"]==9 and failed["helper"]["sqlstate"]=="28P01"
     assert failed["stage"]=="db.test" and failed["operation"]
     assert private not in (m.path("logs")/"diagnostics.jsonl").read_text()
+
+
+def test_windows_private_acl_grants_only_current_sid(tmp_path, monkeypatch):
+    import manager_core
+    monkeypatch.setattr(manager_core, "WINDOWS", True)
+    calls=[]
+    def command(args, **kwargs):
+        calls.append([str(x) for x in args])
+        return '"HOST\\user","S-1-5-21-123-456-789-1001"' if len(calls)==1 else ""
+    manager_core.grant_windows_current_user(tmp_path, command)
+    assert Path(calls[0][0]).name=="whoami.exe"
+    assert Path(calls[1][0]).name=="icacls.exe"
+    assert calls[1][1:]==[str(tmp_path),"/grant","*S-1-5-21-123-456-789-1001:(OI)(CI)F","/Q"]
+    calls.clear()
+    with pytest.raises(InstallError, match="SID"):
+        manager_core.grant_windows_current_user(tmp_path, lambda *a, **k:"unknown")
+    with pytest.raises(InstallError, match="absent"):
+        manager_core.grant_windows_current_user(tmp_path/"missing", command)
+    assert not calls

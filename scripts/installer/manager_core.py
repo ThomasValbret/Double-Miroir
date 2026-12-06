@@ -69,6 +69,28 @@ def linked(path):
     return path.is_symlink() or path.is_junction()
 
 
+def grant_windows_current_user(path, command):
+    """Keep private files accessible after PostgreSQL drops admin privileges.
+
+    Add only the current account SID, not Administrators, Users or Everyone.
+    The caller must pass an owned, dedicated directory (never a shared parent).
+    Do not reset the DACL or recursively follow reparse points.
+    """
+    if not WINDOWS:
+        return
+    path = Path(path)
+    if not path.is_dir() or linked(path):
+        raise InstallError("Dossier privé Windows absent ou lié.")
+    system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    identity = command([system32 / "whoami.exe", "/user", "/fo", "csv", "/nh"],
+                       timeout=20)
+    match = re.search(r'\bS-1-\d+(?:-\d+)+\b', identity)
+    if not match:
+        raise InstallError("SID utilisateur Windows non vérifiable.")
+    command([system32 / "icacls.exe", path, "/grant",
+             "*"+match.group(0)+":(OI)(CI)F", "/Q"], timeout=30)
+
+
 def atomic_json(path, value):
     tmp = path.with_name(path.name + "." + uuid4().hex + ".tmp")
     try:

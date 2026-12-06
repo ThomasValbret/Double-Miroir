@@ -15,7 +15,7 @@ from pathlib import Path
 
 import psutil
 
-from manager_core import InstallError, WINDOWS, linked, clean_env
+from manager_core import InstallError, WINDOWS, linked, clean_env, grant_windows_current_user
 
 MAJOR="16"
 TOOLS=("postgres","pg_ctl","initdb","pg_controldata","pg_dump","pg_restore")
@@ -97,6 +97,12 @@ class NativeDatabase:
             self.m.remove_dir("pg-runtime")
             self.m.remove_dir("pg-cache")
             self.m.remove_dir("pg-home")
+        # Python's Windows mode=0700 can grant access through Administrators
+        # only. initdb/postgres run with a restricted token, so add the
+        # current SID explicitly to our installation and runtime directories.
+        grant_windows_current_user(self.m.root, self.m.command)
+        if self.spec.is_dir():
+            grant_windows_current_user(self.spec, self.m.command)
         try:
             return self.runtime_ok()
         except InstallError:
@@ -104,6 +110,7 @@ class NativeDatabase:
         if not self.m.pixi or not Path(self.m.pixi).is_file():
             raise InstallError("Pixi intégré manquant : utiliser un paquet récent, ou une base PostgreSQL externe.")
         self.spec.mkdir(mode=0o700,exist_ok=True)
+        grant_windows_current_user(self.spec, self.m.command)
         path=self.spec/"pixi.toml"
         if linked(path):
             raise InstallError("Manifest PostgreSQL lié : refus.")
@@ -223,6 +230,7 @@ class NativeDatabase:
                 except OSError as exc:
                     raise InstallError("Port PostgreSQL privé occupé ; aucun processus tiers arrêté.") from exc
             logs=self.m.path("logs");logs.mkdir(mode=0o700,exist_ok=True)
+            grant_windows_current_user(logs, self.m.command)
             log=logs/"postgres.log"
             if linked(log):
                 raise InstallError("Journal PostgreSQL lié.")
