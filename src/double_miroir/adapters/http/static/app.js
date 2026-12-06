@@ -159,7 +159,9 @@
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => [...document.querySelectorAll(sel)];
-  const navigation = window.DMWorkspaceNavigation.create(document, () => matchMedia("(max-width: 760px)").matches);
+  const narrowViewport = matchMedia("(max-width: 760px)");
+  const navigation = window.DMWorkspaceNavigation.create(document, () => narrowViewport.matches);
+  narrowViewport.addEventListener("change",()=>{if(narrowViewport.matches&&navigation.current())navigation.history(false);});
   navigation.reset();
   window.DMNavigation = navigation;
   function updateChatIdentity(conv) {
@@ -319,6 +321,7 @@
       state.activeRunId=null;state.lastEventSeq=0;
       if(state.activeEs){state.activeEs.close();state.activeEs=null;}
     }
+    if(state.conversationId!==conv.id)clearPendingAttachments();
     state.conversationId=conv.id; state.projectId=conv.project_id||null;
     updateChatIdentity(conv); navigation.close();
     renderThread(msgs.messages||[]);
@@ -997,9 +1000,11 @@
   });
   async function inspectChatRun(runId) {
     const seq = ++inspectionSeq, token = state.token, conversation = state.conversationId;
+    navigation.show("chat-run-inspector");
+    $("#chat-run-inspector-body").textContent="Chargement…";
     try {
       const row = await api("/runs/"+encodeURIComponent(runId)+"/inspect");
-      if(seq !== inspectionSeq || token !== state.token || conversation !== state.conversationId)return;
+      if(seq !== inspectionSeq || token !== state.token || conversation !== state.conversationId || navigation.current()!=="chat-run-inspector")return;
       const b=row.budget || {};
       const lines=[row.provider+" / "+row.model, "État : "+row.state,
         "Budget engagé (estimations/réservations) : "+Number(b.cost_usd_used||0).toFixed(6)+" $ / "+b.max_cost_usd+" $",
@@ -1026,7 +1031,7 @@
       $("#chat-run-inspector-body").textContent=lines.join("\n");
       navigation.show("chat-run-inspector");
       $("#chat-run-inspector").scrollIntoView({block:"nearest"});
-    } catch(ex){if(seq===inspectionSeq&&token===state.token&&conversation===state.conversationId)setChatError(ex.message);}
+    } catch(ex){if(seq===inspectionSeq&&token===state.token&&conversation===state.conversationId&&navigation.current()==="chat-run-inspector")$("#chat-run-inspector-body").textContent="Diagnostic indisponible : "+ex.message;}
   }
 
   function renderAssistantContent(el, text, refs, citations, message) {
@@ -1536,7 +1541,7 @@
     state.switching=true;
     try{
       await window.DMPersonal?.flush();await window.DMMulti?.flush();
-      saveComposerDraft();clearPendingAttachments();hideRail();clearAgenticStatus();
+      saveComposerDraft();hideRail();clearAgenticStatus();
       await bootstrapWorkspace({forceNew:true,projectId,temporary});
       state.historyProjectId=null;$("#threads-scope").value=temporary?"temporary":"all";$("#threads-archived").checked=false;$("#threads-search").value="";
       await refreshThreads();activateTab("overview");
