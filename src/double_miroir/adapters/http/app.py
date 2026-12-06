@@ -770,12 +770,39 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             rows = svc.workspace.list_conversations(actor=sess.profile_id,include_archived=archived)
             if archived:
                 rows = [c for c in rows if c.archived and c.profile_id==sess.profile_id]
+            # Enrich only the already authorized conversation IDs. Do not fetch
+            # whole transcripts just to draw the sidebar.
+            pg = getattr(svc.workspace.chat_store, "pg", None)
+            activity, first_user = {}, {}
+            if pg is not None and rows:
+                ids = [str(c.id) for c in rows]
+                activity = {str(r[0]): r[1] for r in pg.fetchall(
+                    """SELECT conversation_id, max(created_at) FROM messages
+                       WHERE conversation_id=ANY(%s::uuid[]) AND NOT hidden GROUP BY conversation_id""", (ids,))}
+                first_user = {str(r[0]): r[1] for r in pg.fetchall(
+                    """SELECT DISTINCT ON (conversation_id) conversation_id, left(content, 120)
+                       FROM messages WHERE conversation_id=ANY(%s::uuid[]) AND NOT hidden AND role='user'
+                       ORDER BY conversation_id,created_at,id""", (ids,))}
+            elif pg is None:
+                for conv in rows:
+                    msgs = svc.workspace.list_messages(conv.id, actor=sess.profile_id)
+                    if msgs:
+                        activity[str(conv.id)] = max(m.created_at for m in msgs)
+                        first_user[str(conv.id)] = next((m.content[:120] for m in msgs if m.role.value == "user"), "")
+            payload = []
+            for conv in rows:
+                row = conv.model_dump(mode="json")
+                stamp = activity.get(str(conv.id), conv.created_at)
+                row["last_message_at"] = stamp.isoformat()
+                title = (conv.title or "").strip()
+                if not title or title in {"Nouveau chat", "Overview"}:
+                    title = " ".join((first_user.get(str(conv.id)) or "").split())[:80]
+                row["display_title"] = title or "Nouveau chat"
+                payload.append(row)
         except DomainError as exc:
             status = 403 if isinstance(exc, IsolationError) else 401
             return _json_error(exc, status)
-        return JSONResponse(
-            {"conversations": [c.model_dump(mode="json") for c in rows]}
-        )
+        return JSONResponse({"conversations": payload})
 
     async def conversation_lifecycle(request: Request) -> Response:
         try:
