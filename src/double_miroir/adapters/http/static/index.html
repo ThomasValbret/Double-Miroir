@@ -50,7 +50,7 @@
               <button type="button" id="btn-toggle-projects" class="ghost">Projets</button>
               <button type="button" id="btn-mission-from-chat" class="ghost">Créer une mission</button>
               <button type="button" id="btn-new-chat" class="ghost">Nouveau chat</button>
-              <button type="button" id="btn-temporary-chat" class="ghost" title="Créer un chat temporaire sans historique durable">Chat temporaire</button>
+              <button type="button" id="btn-temporary-chat" class="ghost" title="Créer un fil exclu de la mémoire, conservé côté serveur">Chat temporaire</button>
               <button type="button" id="btn-cancel-run" class="ghost" hidden>Arrêter</button>
             </div>
           </div>
@@ -68,13 +68,13 @@
               <button type="button" id="history-new" class="ghost">＋ Nouveau chat</button>
               <button type="button" id="history-projects" class="ghost">Projets</button>
               <label>Rechercher<input id="threads-search" type="search" placeholder="Titre ou contenu…" /></label>
-              <label>Afficher<select id="threads-scope"><option value="all">Tous les fils</option><option value="project">Projet actif</option><option value="personal">Hors projet</option></select></label>
+              <label>Afficher<select id="threads-scope"><option value="all">Tous les fils</option><option value="project">Projet actif</option><option value="personal">Hors projet</option><option value="temporary">Fils temporaires</option></select></label>
               <label class="row"><input id="threads-archived" type="checkbox" /> Archives</label>
               <p id="threads-status" class="hint" role="status"></p>
               <ul id="threads-list" class="list"></ul>
             </aside>
             <div class="chat-main">
-              <p id="temporary-notice" class="hint" hidden>Chat temporaire : pas d’historique durable ni de mémorisation. Quitter ce fil peut le rendre inaccessible.</p>
+              <p id="temporary-notice" class="hint" hidden>Mode temporaire : mémoire désactivée, mais messages et traces peuvent rester dans la base du serveur. Ce n’est pas un mode sans conservation.</p>
               <section id="multi-config" hidden aria-label="Configuration multi-chat">
                 <div class="row"><strong>Participants</strong><button type="button" id="multi-add" class="ghost" aria-label="Ajouter un participant">+</button></div>
                 <div id="multi-participants"></div>
@@ -212,7 +212,7 @@
           <div class="row"><h1>Projets</h1><button type="button" id="projects-back" class="ghost">Retour au chat</button></div>
           <p class="hint">Les projets regroupent leurs conversations, consignes, mémoires et sources. Changer de projet ne déplace aucun fil.</p>
           <div id="projects-rail" class="projects-page">
-            <label>Projet actif
+            <label>Projet à gérer
               <select id="project-select" title="Projet actif"></select>
             </label>
               <form id="project-create-form" class="stack compact">
@@ -240,7 +240,7 @@
               <h3 class="rail-sub">Sources</h3>
               <ul id="project-sources-list" class="list"></ul>
 
-            <button type="button" id="project-open-chat">Ouvrir les conversations de ce projet</button>
+            <div class="row"><button type="button" id="project-open-chat">Afficher les conversations</button><button type="button" id="project-new-chat" class="ghost">Nouveau chat dans ce projet</button></div>
             <p id="project-page-status" role="status" class="hint"></p>
           </div>
         </section>
