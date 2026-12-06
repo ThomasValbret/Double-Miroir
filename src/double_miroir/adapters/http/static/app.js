@@ -158,7 +158,7 @@
   }
 
   const $ = (sel) => document.querySelector(sel);
-  const $ = (sel) => [...document.querySelectorAll(sel)];
+  const $$ = (sel) => [...document.querySelectorAll(sel)];
   const navigation = window.DMWorkspaceNavigation.create(document, () => matchMedia("(max-width: 760px)").matches);
   navigation.reset();
   window.DMNavigation = navigation;
