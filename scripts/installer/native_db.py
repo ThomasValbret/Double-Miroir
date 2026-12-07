@@ -78,6 +78,11 @@ class NativeDatabase:
         env=self.m.env()
         env["LC_ALL"]="C"
         env["LANG"]="C"
+        # This instance only accepts loopback SCRAM. libpq defaults to
+        # gssencmode=prefer, which can launch MIT Kerberos ccapiserver.exe
+        # on Windows even though the server does not use Kerberos. Its
+        # surviving DLL handles prevent removal of the private Pixi prefix.
+        env["PGGSSENCMODE"]="disable"
         env["PIXI_CACHE_DIR"]=str(self.m.path("pg-cache"))
         env["RATTLER_CACHE_DIR"]=str(self.m.path("pg-cache"))
         env["PIXI_HOME"]=str(self.m.path("pg-home"))
@@ -254,7 +259,9 @@ class NativeDatabase:
             self.run("pg_ctl","start","-D",self.cluster,"-l",log,"-w","-t","60",timeout=80)
             if not self.process():
                 raise InstallError("PostgreSQL privé non identifiable après démarrage.")
-        return f"postgresql://double_miroir:{s['db_secret']}@127.0.0.1:{s['native_port']}/postgres"
+        # Carry the policy to every libpq consumer, including psycopg in
+        # the managed server, independently of inherited environment.
+        return f"postgresql://double_miroir:{s['db_secret']}@127.0.0.1:{s['native_port']}/postgres?gssencmode=disable"
 
     def stop(self):
         if not self.cluster.exists():

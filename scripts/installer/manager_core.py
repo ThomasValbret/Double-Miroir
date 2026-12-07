@@ -640,7 +640,23 @@ class Manager:
         if path.exists():
             if not path.is_dir():
                 raise InstallError("Objet inattendu dans l'installation : "+name)
-            shutil.rmtree(path)
+            # Native Windows DLLs may remain mapped briefly after pg_ctl
+            # confirms shutdown. Retry only managed PG dependency trees;
+            # never kill an unrelated process or ignore a persistent failure.
+            attempts=8 if WINDOWS and name in {"pg-runtime","pg-cache","pg-home"} else 1
+            for attempt in range(attempts):
+                try:
+                    shutil.rmtree(path)
+                    return
+                except FileNotFoundError:
+                    if not path.exists():
+                        return
+                    raise
+                except PermissionError as exc:
+                    if attempt+1==attempts:
+                        raise InstallError("Dossier géré encore verrouillé ou inaccessible : "+name+
+                                           ". Fermer les processus concernés, puis relancer.") from exc
+                    time.sleep(.5)
 
     def provision(self, *, rebuild=False):
         if not self.bundle or not self.bundle.is_file() or not self.uv or not Path(self.uv).is_file():

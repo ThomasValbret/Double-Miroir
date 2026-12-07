@@ -114,3 +114,12 @@ def test_libpq_backup_environment_keeps_credentials_out_of_command():
     assert env["PGUSER"] == "u" and env["PGPASSWORD"] == "p@ss"
     assert env["PGHOST"] == "remote.example" and env["PGPORT"] == "5433"
     assert env["PGSSLMODE"] == "verify-full" and env["PGSSLROOTCERT"] == "/tmp/ca.pem"
+
+
+def test_native_backup_environment_disables_gss_only_for_loopback():
+    env=upgrade.libpq_env("postgresql://u:p@127.0.0.1:54500/postgres?gssencmode=disable",{})
+    assert env["PGGSSENCMODE"]=="disable" and env["PGHOST"]=="127.0.0.1"
+    external=upgrade.libpq_env("postgresql://u:p@remote.example/db?sslmode=verify-full",{})
+    assert "PGGSSENCMODE" not in external and external["PGSSLMODE"]=="verify-full"
+    with pytest.raises(InstallError,match="non autorisé"):
+        upgrade.libpq_env("postgresql://u:p@remote.example/db?gssencmode=disable",{})

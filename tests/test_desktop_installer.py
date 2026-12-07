@@ -381,3 +381,48 @@ def test_pg_ctl_start_uses_daemon_launcher_only(tmp_path,monkeypatch):
     assert calls[0][1]["spawns_daemon"] is True
     assert calls[0][1]["timeout"]==80
     assert all("spawns_daemon" not in kw for _,kw in calls[1:])
+
+
+def test_native_private_dsn_and_tool_environment_disable_gss(tmp_path,monkeypatch):
+    from native_db import NativeDatabase
+    from urllib.parse import urlsplit, parse_qs
+    from upgrade import libpq_env
+    monkeypatch.setenv("PGGSSENCMODE","require")
+    m=make(tmp_path,"native")
+    n=NativeDatabase(m)
+    s=m.state;s.update(native_system_id="123",native_port=54500);m.save(s)
+    monkeypatch.setattr(n,"verify",lambda:m.state)
+    monkeypatch.setattr(n,"process",lambda:object())
+    dsn=n.dsn()
+    assert urlsplit(dsn).hostname=="127.0.0.1"
+    assert parse_qs(urlsplit(dsn).query)=={"gssencmode":["disable"]}
+    assert n.env()["PGGSSENCMODE"]=="disable"
+    assert libpq_env(dsn,n.env())["PGGSSENCMODE"]=="disable"
+    assert m.server_env(dsn)["DATABASE_URL"]==dsn
+    assert "PGGSSENCMODE" not in m.env()
+
+
+def test_windows_private_runtime_removal_retries_and_fails_closed(tmp_path,monkeypatch):
+    import manager_core
+    m=make(tmp_path,"native")
+    target=m.path("pg-runtime");target.mkdir()
+    original=manager_core.shutil.rmtree
+    calls=[]
+    def transient(path):
+        calls.append(path)
+        if len(calls)==1:
+            raise PermissionError("locked fixture")
+        original(path)
+    monkeypatch.setattr(manager_core,"WINDOWS",True)
+    monkeypatch.setattr(manager_core.time,"sleep",lambda _:None)
+    monkeypatch.setattr(manager_core.shutil,"rmtree",transient)
+    m.remove_dir("pg-runtime")
+    assert calls==[target,target] and not target.exists()
+    target.mkdir();calls.clear()
+    def locked(path):
+        calls.append(path)
+        raise PermissionError("locked fixture")
+    monkeypatch.setattr(manager_core.shutil,"rmtree",locked)
+    with pytest.raises(InstallError,match="verrouillé"):
+        m.remove_dir("pg-runtime")
+    assert len(calls)==8 and target.exists() and m.exists

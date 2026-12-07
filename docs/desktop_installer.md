@@ -51,7 +51,10 @@ session. Sur Crostini ou système sans accès au moteur, préférer le mode priv
 Le paquet contient Pixi. Ce mode résout PostgreSQL 16.* depuis conda-forge
 dans pg-runtime et utilise des caches dédiés ; il initialise un cluster
 privé sous pg-data, avec mot de passe SCRAM généré, port local réservé à
-l'instance, écoute 127.0.0.1 seulement. pgvector n'est pas garanti dans
+l'instance, écoute 127.0.0.1 seulement. Les clients de ce cluster privé
+utilisent explicitement gssencmode=disable (SCRAM local, pas de négociation
+Kerberos ni de processus auxiliaire de cache de tickets). Les connexions
+externes conservent leurs paramètres. pgvector n'est pas garanti dans
 ce mode ; les fonctions PostgreSQL sans extension restent disponibles.
 Le gestionnaire vérifie l'identifiant système du cluster, l'identité du
 postmaster et celle du serveur SQL avant de migrer. Il ne réinitialise pas

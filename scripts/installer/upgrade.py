@@ -85,9 +85,11 @@ def libpq_env(dsn, base):
     if parsed.password is not None:
         env["PGPASSWORD"] = unquote(parsed.password)
     allowed = {"sslmode": "PGSSLMODE", "sslrootcert": "PGSSLROOTCERT",
-               "connect_timeout": "PGCONNECT_TIMEOUT", "application_name": "PGAPPNAME"}
+               "connect_timeout": "PGCONNECT_TIMEOUT", "application_name": "PGAPPNAME",
+               "gssencmode": "PGGSSENCMODE"}
     for key, value in parse_qsl(parsed.query, strict_parsing=True):
-        if key not in allowed:
+        if key not in allowed or (key=="gssencmode" and
+                                  (value!="disable" or parsed.hostname!="127.0.0.1")):
             raise InstallError("Paramètre PostgreSQL non autorisé pour la sauvegarde.")
         env[allowed[key]] = value
     return env
