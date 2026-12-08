@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import ssl
+import subprocess
 import sys
 import tempfile
 import time
@@ -12,7 +13,7 @@ import zipfile
 from pathlib import Path
 from uuid import uuid4
 
-from manager_core import Manager, browser_url
+from manager_core import Manager, InstallError, browser_url, grant_windows_current_user
 from prepare_bundle import prepare
 
 
@@ -59,10 +60,36 @@ def main():
     args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="dm-accept-") as work:
         root=Path(work)
+        if args.mode=="native" and os.name=="nt":
+            # TemporaryDirectory uses a private DACL on recent CPython.
+            # The test owns this parent; production never modifies ancestors.
+            def command(argv, timeout):
+                result=subprocess.run([str(x) for x in argv], check=True,
+                                      capture_output=True, text=True, timeout=timeout)
+                return result.stdout
+            grant_windows_current_user(root, command)
         bundle=prepare(root/"payload")
         uv=bundle/("uv.exe" if os.name=="nt" else "uv")
         pixi=bundle/("pixi.exe" if os.name=="nt" else "pixi")
-        home=root/"installation espace ü"
+        if args.mode=="native" and os.name=="nt":
+            # Keep the Unicode-path regression as an explicit refusal witness,
+            # before any runtime or database provisioning. The positive
+            # lifecycle still exercises a directory containing spaces.
+            invalid=Manager(root/"installation espace ü",bundle=bundle/"project.zip",uv=uv,pixi=pixi)
+            with invalid.lock(create=True):
+                invalid.initialize("127.0.0.1",free_port(),"native")
+                try:
+                    invalid.install()
+                except InstallError as exc:
+                    assert "ASCII" in str(exc),str(exc)
+                else:
+                    raise AssertionError("Unsupported Windows PostgreSQL path was accepted")
+                assert not invalid.state.get("native_cluster_expected")
+                assert not invalid.path("pg-data").exists()
+                assert not invalid.path("pg-runtime").exists()
+                assert not invalid.path("venv").exists()
+            print("PASS Windows native Unicode path rejected before provisioning")
+        home=root/("installation espace ASCII" if args.mode=="native" and os.name=="nt" else "installation espace ü")
         m=Manager(home,bundle=bundle/"project.zip",uv=uv,pixi=pixi,log=lambda s:print(s,flush=True))
         email=f"fixture-{uuid4().hex}@localhost"
         password="Install-fixture-"+uuid4().hex

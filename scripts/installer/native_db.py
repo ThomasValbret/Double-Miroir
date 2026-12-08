@@ -15,7 +15,7 @@ from pathlib import Path
 
 import psutil
 
-from manager_core import InstallError, WINDOWS, linked, clean_env
+from manager_core import InstallError, WINDOWS, linked, clean_env, grant_windows_current_user
 
 MAJOR="16"
 TOOLS=("postgres","pg_ctl","initdb","pg_controldata","pg_dump","pg_restore")
@@ -30,6 +30,18 @@ def subdir():
     if not WINDOWS and arch in {"amd64","x86_64"}:
         return "linux-64"
     raise InstallError("Plateforme PostgreSQL privé non prise en charge.")
+
+
+def validate_native_root(root):
+    # PostgreSQL 16 on Windows uses narrow paths during initdb/bootstrap.
+    # An ASCII root also covers its binary, share, password and data paths.
+    # Refuse before provisioning or recording cluster intent; never change
+    # encoding, create an alias/junction, or relocate an existing cluster.
+    if WINDOWS and not str(Path(root).resolve()).isascii():
+        raise InstallError(
+            "PostgreSQL privé Windows : choisir un dossier dont le chemin complet "
+            "est ASCII (espaces autorisés), ou utiliser PostgreSQL externe/Docker. "
+            "Aucune initialisation de cluster effectuée.")
 
 
 def manifest():
@@ -66,6 +78,11 @@ class NativeDatabase:
         env=self.m.env()
         env["LC_ALL"]="C"
         env["LANG"]="C"
+        # This instance only accepts loopback SCRAM. libpq defaults to
+        # gssencmode=prefer, which can launch MIT Kerberos ccapiserver.exe
+        # on Windows even though the server does not use Kerberos. Its
+        # surviving DLL handles prevent removal of the private Pixi prefix.
+        env["PGGSSENCMODE"]="disable"
         env["PIXI_CACHE_DIR"]=str(self.m.path("pg-cache"))
         env["RATTLER_CACHE_DIR"]=str(self.m.path("pg-cache"))
         env["PIXI_HOME"]=str(self.m.path("pg-home"))
@@ -80,8 +97,10 @@ class NativeDatabase:
         return env
 
     def run(self,name,*args,timeout=60,sensitive=False):
-        return self.m.command([self.exe(name),*args],env=self.env(),
-                              timeout=timeout,sensitive=sensitive)
+        kwargs=dict(env=self.env(),timeout=timeout,sensitive=sensitive)
+        if name=="pg_ctl" and args and args[0]=="start":
+            kwargs["spawns_daemon"]=True
+        return self.m.command([self.exe(name),*args],**kwargs)
 
     def runtime_ok(self):
         for name in TOOLS:
@@ -91,12 +110,19 @@ class NativeDatabase:
         return True
 
     def provision(self,rebuild=False):
+        validate_native_root(self.m.root)
         # Never destroy the environment of a running PostgreSQL process.
         if rebuild:
             self.stop()
             self.m.remove_dir("pg-runtime")
             self.m.remove_dir("pg-cache")
             self.m.remove_dir("pg-home")
+        # Python's Windows mode=0700 can grant access through Administrators
+        # only. initdb/postgres run with a restricted token, so add the
+        # current SID explicitly to our installation and runtime directories.
+        grant_windows_current_user(self.m.root, self.m.command)
+        if self.spec.is_dir():
+            grant_windows_current_user(self.spec, self.m.command)
         try:
             return self.runtime_ok()
         except InstallError:
@@ -104,6 +130,7 @@ class NativeDatabase:
         if not self.m.pixi or not Path(self.m.pixi).is_file():
             raise InstallError("Pixi intégré manquant : utiliser un paquet récent, ou une base PostgreSQL externe.")
         self.spec.mkdir(mode=0o700,exist_ok=True)
+        grant_windows_current_user(self.spec, self.m.command)
         path=self.spec/"pixi.toml"
         if linked(path):
             raise InstallError("Manifest PostgreSQL lié : refus.")
@@ -143,6 +170,7 @@ class NativeDatabase:
         return s
 
     def initialize(self):
+        validate_native_root(self.m.root)
         s=self.m.state
         if s.get("native_system_id"):
             self.verify()
@@ -223,6 +251,7 @@ class NativeDatabase:
                 except OSError as exc:
                     raise InstallError("Port PostgreSQL privé occupé ; aucun processus tiers arrêté.") from exc
             logs=self.m.path("logs");logs.mkdir(mode=0o700,exist_ok=True)
+            grant_windows_current_user(logs, self.m.command)
             log=logs/"postgres.log"
             if linked(log):
                 raise InstallError("Journal PostgreSQL lié.")
@@ -230,7 +259,9 @@ class NativeDatabase:
             self.run("pg_ctl","start","-D",self.cluster,"-l",log,"-w","-t","60",timeout=80)
             if not self.process():
                 raise InstallError("PostgreSQL privé non identifiable après démarrage.")
-        return f"postgresql://double_miroir:{s['db_secret']}@127.0.0.1:{s['native_port']}/postgres"
+        # Carry the policy to every libpq consumer, including psycopg in
+        # the managed server, independently of inherited environment.
+        return f"postgresql://double_miroir:{s['db_secret']}@127.0.0.1:{s['native_port']}/postgres?gssencmode=disable"
 
     def stop(self):
         if not self.cluster.exists():

@@ -27,6 +27,7 @@
         <div class="brand-sm">Double-Miroir</div>
         <nav>
           <button data-tab="overview" class="active">Chat</button>
+          <button data-tab="projects">Projets</button>
           <button data-tab="canvas">Canvas</button>
           <button data-tab="missions">Missions</button>
           <button data-tab="capabilities">Capacités</button>
@@ -41,14 +42,15 @@
       <main>
         <section data-panel="overview" class="panel">
           <div class="row" style="justify-content:space-between;align-items:center">
-            <h1>Chat</h1>
+            <div class="row"><button type="button" id="btn-toggle-threads" class="ghost" aria-controls="threads-rail" aria-expanded="true" aria-label="Afficher ou masquer les conversations">☰</button><h1 id="current-chat-title">Chat</h1></div>
             <div class="row">
               <button type="button" id="btn-chat-advanced" class="ghost" aria-expanded="false" aria-controls="chat-advanced">Réglages du modèle</button>
               <button type="button" id="btn-multi-advanced" class="ghost" aria-expanded="false" aria-controls="multi-advanced" hidden>Réglages des participants</button>
               <button type="button" id="btn-new-multi-chat" class="ghost">Chat multi-tour</button>
-              <button type="button" id="btn-toggle-projects" class="ghost" aria-controls="projects-rail" aria-expanded="true">Projets et fils</button>
+              <button type="button" id="btn-toggle-projects" class="ghost">Projets</button>
               <button type="button" id="btn-mission-from-chat" class="ghost">Créer une mission</button>
               <button type="button" id="btn-new-chat" class="ghost">Nouveau chat</button>
+              <button type="button" id="btn-temporary-chat" class="ghost" title="Créer un fil exclu de la mémoire, conservé côté serveur">Chat temporaire</button>
               <button type="button" id="btn-cancel-run" class="ghost" hidden>Arrêter</button>
             </div>
           </div>
@@ -61,33 +63,18 @@
             Les options marquées « démo » restent pour les essais locaux.
           </p>
           <div class="chat-layout">
-            <aside id="projects-rail" class="threads-rail projects-rail">
-              <div class="canvas-rail-head">
-                <strong>Projets</strong>
-                <button type="button" id="btn-toggle-threads" class="ghost">Fils</button>
-              </div>
-              <select id="project-select" title="Projet actif"></select>
-              <form id="project-create-form" class="stack compact">
-                <input name="name" placeholder="Nouveau projet…" required />
-                <button type="submit">Créer</button>
-              </form>
-              <details class="project-options"><summary>Réglages du projet</summary>
-              <label>Instructions
-                <textarea id="project-instructions" rows="3" placeholder="Consignes du projet"></textarea>
-              </label>
-              <label>Mémoire
-                <select id="project-memory-policy">
-                  <option value="inherit">Hériter du profil</option>
-                  <option value="project">Mémoire projet</option>
-                  <option value="off">Désactivée</option>
-                </select>
-              </label>
-              <label>URL source
-                <input id="project-source-url" placeholder="https://… (versionnée)" />
-              </label>
-              <button type="button" id="btn-save-project" class="ghost">Enregistrer projet</button>
-              <p id="project-url-version" class="hint"></p>
-              </details>
+            <aside id="threads-rail" class="threads-rail" aria-label="Historique des conversations">
+              <div class="canvas-rail-head"><strong>Conversations</strong><button type="button" id="threads-rail-close" class="ghost" aria-label="Masquer l'historique">×</button></div>
+              <button type="button" id="history-new" class="ghost">＋ Nouveau chat</button>
+              <button type="button" id="history-projects" class="ghost">Projets</button>
+              <label>Rechercher<input id="threads-search" type="search" placeholder="Titre ou contenu…" /></label>
+              <label>Afficher<select id="threads-scope"><option value="all">Tous les fils</option><option value="project">Projet actif</option><option value="personal">Hors projet</option><option value="temporary">Fils temporaires</option></select></label>
+              <label class="row"><input id="threads-archived" type="checkbox" /> Archives</label>
+              <p id="threads-status" class="hint" role="status"></p>
+              <ul id="threads-list" class="list"></ul>
+            </aside>
+            <div class="chat-main">
+              <p id="temporary-notice" class="hint" hidden>Mode temporaire : mémoire désactivée, mais messages et traces peuvent rester dans la base du serveur. Ce n’est pas un mode sans conservation.</p>
               <section id="multi-config" hidden aria-label="Configuration multi-chat">
                 <div class="row"><strong>Participants</strong><button type="button" id="multi-add" class="ghost" aria-label="Ajouter un participant">+</button></div>
                 <div id="multi-participants"></div>
@@ -98,43 +85,13 @@
                 <p id="multi-config-status" role="status" class="hint"></p>
                 <button type="button" id="multi-config-reload" class="ghost" hidden>Relire la configuration enregistrée</button>
               </section>
-              <h3 class="rail-sub">Sources</h3>
-              <ul id="project-sources-list" class="list"></ul>
-              <div class="canvas-rail-head" style="margin-top:0.75rem">
-                <strong>Fils</strong>
-              </div>
-              <div id="threads-rail-inner">
-                <input id="threads-search" placeholder="Rechercher un fil…" />
-                <label><input id="threads-archived" type="checkbox" /> Fils archivés</label>
-                <ul id="threads-list" class="list"></ul>
-              </div>
-            </aside>
-            <aside id="threads-rail" class="threads-rail" hidden>
-              <div class="canvas-rail-head">
-                <strong>Fils</strong>
-                <button type="button" id="threads-rail-close" class="ghost">Fermer</button>
-              </div>
-              <input id="threads-search-alt" placeholder="Rechercher un fil…" />
-              <ul id="threads-list-alt" class="list"></ul>
-            </aside>
-            <div class="chat-main">
+
               <section id="multi-cycle" hidden aria-label="Cycle multi-chat">
                 <div class="row"><strong id="multi-cycle-status" role="status">Aucun cycle</strong><button type="button" id="multi-pause" class="ghost" hidden>Pause</button><button type="button" id="multi-resume" class="ghost" hidden>Reprendre</button><button type="button" id="multi-stop" class="ghost" hidden>Arrêter le cycle</button></div>
                 <div id="multi-cycle-order" aria-label="Interventions du cycle"></div>
                 <p id="multi-cycle-budget" class="hint"></p><p id="multi-cycle-note" class="hint"></p>
               </section>
               <div id="chat-log" class="chat-log" role="log" aria-label="Conversation"></div>
-              <aside id="citation-panel" class="citation-panel" hidden>
-                <div class="row" style="justify-content:space-between">
-                  <strong>Citation</strong>
-                  <button type="button" id="citation-close" class="ghost">Fermer</button>
-                </div>
-                <div id="citation-body" class="citation-body"></div>
-              </aside>
-              <aside id="chat-run-inspector" class="citation-panel" hidden>
-                <div class="row"><strong>Diagnostic du tour</strong><button type="button" class="ghost" id="chat-run-inspector-close">Fermer</button></div>
-                <pre id="chat-run-inspector-body" class="code-view"></pre>
-              </aside>
               <div class="composer-and-usage">
               <form id="chat-form" class="composer">
                 <p id="composer-project-label" class="hint composer-project"></p>
@@ -194,13 +151,24 @@
                   <button type="submit" id="btn-send-chat">Envoyer</button>
                 </div>
               </form>
-              <aside class="chat-usage" aria-label="Consommation cumulée de la conversation">
-                <strong>Ce fil</strong><dl><dt>Input</dt><dd id="chat-usage-in">—</dd><dt>Output</dt><dd id="chat-usage-out">—</dd><dt>Cache lu</dt><dd id="chat-usage-cache">—</dd><dt>Cache écrit</dt><dd id="chat-usage-write">—</dd></dl>
+              <details class="chat-usage" aria-label="Consommation cumulée de la conversation">
+                <summary>Consommation du fil</summary><dl><dt>Input</dt><dd id="chat-usage-in">—</dd><dt>Output</dt><dd id="chat-usage-out">—</dd><dt>Cache lu</dt><dd id="chat-usage-cache">—</dd><dt>Cache écrit</dt><dd id="chat-usage-write">—</dd></dl>
                 <strong id="chat-usage-price">— €</strong><p id="chat-usage-note" class="hint"></p>
-              </aside>
+              </details>
               </div>
               <p id="chat-error" class="error" role="alert" hidden></p>
             </div>
+              <aside id="citation-panel" class="citation-panel" hidden>
+                <div class="row" style="justify-content:space-between">
+                  <strong>Citation</strong>
+                  <button type="button" id="citation-close" class="ghost">Fermer</button>
+                </div>
+                <div id="citation-body" class="citation-body"></div>
+              </aside>
+              <aside id="chat-run-inspector" class="citation-panel" hidden>
+                <div class="row"><strong>Diagnostic du tour</strong><button type="button" class="ghost" id="chat-run-inspector-close">Fermer</button></div>
+                <pre id="chat-run-inspector-body" class="code-view"></pre>
+              </aside>
             <aside id="chat-advanced" class="canvas-rail advanced-chat" hidden>
               <div class="canvas-rail-head"><strong>Réglages du fil</strong><button type="button" class="ghost" id="chat-advanced-close">Fermer</button></div>
               <p id="advanced-status" role="status" class="hint">Chargement…</p>
@@ -237,6 +205,43 @@
               <pre id="rail-snippet" class="code-view"></pre>
               <button type="button" id="rail-open-full">Ouvrir dans Canvas</button>
             </aside>
+          </div>
+        </section>
+
+        <section data-panel="projects" class="panel" hidden>
+          <div class="row"><h1>Projets</h1><button type="button" id="projects-back" class="ghost">Retour au chat</button></div>
+          <p class="hint">Les projets regroupent leurs conversations, consignes, mémoires et sources. Le projet géré ici ne change pas le périmètre du chat en cours.</p>
+          <div id="projects-rail" class="projects-page">
+            <label>Projet à gérer
+              <select id="project-select" title="Projet à gérer"></select>
+            </label>
+              <form id="project-create-form" class="stack compact">
+                <input name="name" placeholder="Nouveau projet…" required />
+                <button type="submit">Créer</button>
+              </form>
+              <details class="project-options"><summary>Réglages du projet</summary>
+              <label>Instructions
+                <textarea id="project-instructions" rows="3" placeholder="Consignes du projet"></textarea>
+              </label>
+              <label>Mémoire
+                <select id="project-memory-policy">
+                  <option value="inherit">Hériter du profil</option>
+                  <option value="project">Mémoire projet</option>
+                  <option value="off">Désactivée</option>
+                </select>
+              </label>
+              <label>URL source
+                <input id="project-source-url" placeholder="https://… (versionnée)" />
+              </label>
+              <button type="button" id="btn-save-project" class="ghost">Enregistrer projet</button>
+              <p id="project-url-version" class="hint"></p>
+              </details>
+
+              <h3 class="rail-sub">Sources</h3>
+              <ul id="project-sources-list" class="list"></ul>
+
+            <div class="row"><button type="button" id="project-open-chat">Afficher les conversations</button><button type="button" id="project-new-chat" class="ghost">Nouveau chat dans ce projet</button></div>
+            <p id="project-page-status" role="status" class="hint"></p>
           </div>
         </section>
 
@@ -510,6 +515,7 @@
   </div>
   <script src="/assets/markdown.js"></script>
   <script src="/assets/missions.js"></script>
+  <script src="/assets/workspace-navigation.js"></script>
   <script src="/assets/personal-controls.js"></script>
   <script src="/assets/multi-chat.js"></script>
   <script src="/assets/app.js"></script>

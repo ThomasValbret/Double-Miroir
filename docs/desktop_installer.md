@@ -51,12 +51,28 @@ session. Sur Crostini ou système sans accès au moteur, préférer le mode priv
 Le paquet contient Pixi. Ce mode résout PostgreSQL 16.* depuis conda-forge
 dans pg-runtime et utilise des caches dédiés ; il initialise un cluster
 privé sous pg-data, avec mot de passe SCRAM généré, port local réservé à
-l'instance, écoute 127.0.0.1 seulement. pgvector n'est pas garanti dans
+l'instance, écoute 127.0.0.1 seulement. Les clients de ce cluster privé
+utilisent explicitement gssencmode=disable (SCRAM local, pas de négociation
+Kerberos ni de processus auxiliaire de cache de tickets). Les connexions
+externes conservent leurs paramètres. pgvector n'est pas garanti dans
 ce mode ; les fonctions PostgreSQL sans extension restent disponibles.
 Le gestionnaire vérifie l'identifiant système du cluster, l'identité du
 postmaster et celle du serveur SQL avant de migrer. Il ne réinitialise pas
 un cluster incomplet ou perdu. Ni service système PostgreSQL ni instance
 tierce ne sont adoptés.
+
+**Limitation PostgreSQL 16 natif sous Windows :** le chemin complet du
+dossier d'installation doit être ASCII (espaces autorisés). Les chemins
+contenant des caractères accentués ou d'autres caractères non ASCII
+peuvent échouer dans initdb et son bootstrap, y compris via le chemin du
+runtime ou du fichier de mot de passe. Le gestionnaire refuse ce parcours
+avant provisionnement du runtime et toute intention de création du cluster.
+Choisir un dossier privé ASCII accessible au compte courant, ou un mode
+Docker/externe. Ne pas déplacer un cluster existant sans sauvegarde et
+procédure explicite. Voir [rapport PostgreSQL sur les chemins Windows](https://www.postgresql.org/message-id/16926-e4ef345545d185ab%40postgresql.org).
+La recette Windows native vérifie ce refus puis réalise le cycle complet
+dans un chemin ASCII avec espaces ; les autres parcours conservent le
+témoin Unicode.
 
 Le secours automatique Docker → privé requiert un consentement préalable,
 et ne s'exécute qu'avant tout volume/cluster potentiellement créé ou toute

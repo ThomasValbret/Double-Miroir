@@ -17,6 +17,22 @@ env:
   NO_PROXY: "127.0.0.1,localhost,::1"
 
 jobs:
+  browser-navigation:
+    name: SPA navigation / browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test tests/ux1_navigation.test.cjs
+      - run: pip install pytest playwright
+      - run: python -m playwright install --with-deps chromium
+      - run: DM_BROWSER_TESTS=1 pytest -q tests/test_ux1_browser.py
   distribution:
     name: wheel from sdist / isolated install
     runs-on: ubuntu-latest

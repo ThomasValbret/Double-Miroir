@@ -13,6 +13,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -67,6 +68,28 @@ def browser_url(host, port):
 
 def linked(path):
     return path.is_symlink() or path.is_junction()
+
+
+def grant_windows_current_user(path, command):
+    """Keep private files accessible after PostgreSQL drops admin privileges.
+
+    Add only the current account SID, not Administrators, Users or Everyone.
+    The caller must pass an owned, dedicated directory (never a shared parent).
+    Do not reset the DACL or recursively follow reparse points.
+    """
+    if not WINDOWS:
+        return
+    path = Path(path)
+    if not path.is_dir() or linked(path):
+        raise InstallError("Dossier privé Windows absent ou lié.")
+    system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    identity = command([system32 / "whoami.exe", "/user", "/fo", "csv", "/nh"],
+                       timeout=20)
+    match = re.search(r'\bS-1-\d+(?:-\d+)+\b', identity)
+    if not match:
+        raise InstallError("SID utilisateur Windows non vérifiable.")
+    command([system32 / "icacls.exe", path, "/grant",
+             "*"+match.group(0)+":(OI)(CI)F", "/Q"], timeout=30)
 
 
 def atomic_json(path, value):
@@ -390,17 +413,35 @@ class Manager:
             except ValueError:continue
         return rows[-60:]
 
-    def command(self, args, *, env=None, cwd=None, timeout=120, stdin=None, sensitive=False):
+    def command(self, args, *, env=None, cwd=None, timeout=120, stdin=None, sensitive=False,
+                spawns_daemon=False):
         executable=Path(str(args[0])).name
         started=time.monotonic()
         self.checkpoint(self.current_stage,"command_begin",executable=executable,timeout_seconds=timeout)
         try:
             with external_dlls():
-                r = subprocess.run([str(x) for x in args], cwd=cwd or self.root,
-                    env=env if env is not None else self.env(), input=stdin,
-                    stdin=subprocess.DEVNULL if stdin is None else None,
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                kwargs=dict(cwd=cwd or self.root,env=env if env is not None else self.env(),
+                    input=stdin,stdin=subprocess.DEVNULL if stdin is None else None,
+                    text=True,encoding="utf-8",errors="replace",timeout=timeout,
                     creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
+                argv=[str(x) for x in args]
+                if spawns_daemon:
+                    if stdin is not None:
+                        raise InstallError("Un lanceur de démon ne doit pas recevoir de stdin.")
+                    # A Windows daemon can inherit pg_ctl's stdout/stderr handles.
+                    # PIPE capture then waits for EOF from the live server, even
+                    # after pg_ctl exits. On Windows run() can also wait forever
+                    # in communicate() after TimeoutExpired. Real files remove
+                    # the EOF dependency while preserving launcher diagnostics.
+                    with tempfile.TemporaryFile(mode="w+b") as out, tempfile.TemporaryFile(mode="w+b") as err:
+                        r=subprocess.run(argv,stdout=out,stderr=err,**kwargs)
+                        for stream, attr in ((out,"stdout"),(err,"stderr")):
+                            # Bound the snapshot even if a descendant retains a handle.
+                            length=stream.seek(0,os.SEEK_END)
+                            stream.seek(max(0,length-65536))
+                            setattr(r,attr,stream.read(min(length,65536)).decode("utf-8","replace"))
+                else:
+                    r=subprocess.run(argv,capture_output=True,**kwargs)
         except (OSError, subprocess.SubprocessError) as exc:
             self.checkpoint(self.current_stage,"command_failed",executable=executable,
                 error_type=type(exc).__name__,errno=getattr(exc,"errno",None),
@@ -419,6 +460,26 @@ class Manager:
                                    and re.fullmatch(r"[a-zA-Z0-9_.-]+",str(raw[k]))}
                         except (ValueError,TypeError):pass
                         break
+            # initdb takes the password via a file, but raw subprocess
+            # diagnostics can still contain private paths. Only expose fixed
+            # categories derived from the output, never the output itself.
+            if sensitive and executable.lower() in {"initdb", "initdb.exe"} and not typed:
+                # Normal stdout mentions directories even on successful
+                # steps; classify the error stream rather than progress.
+                raw_output=r.stderr.lower()
+                categories=(
+                    ("path_encoding", ("invalid byte sequence", "character with byte sequence", "invalid multibyte", "no equivalent in encoding")),
+                    ("password_file", ("could not open file", "could not read password", "password file")),
+                    ("directory_not_empty", ("exists but is not empty", "directory is not empty")),
+                    ("path_missing", ("no such file or directory", "the system cannot find the path specified", "path not found")),
+                    ("permission", ("permission denied", "access is denied", "access denied", "administrator", "cannot be run as root")),
+                    ("locale", ("invalid locale", "locale name", "could not set locale", "locale provider")),
+                    ("runtime", ("not found", "could not find", "could not load", "dll", "could not execute", "could not start")),
+                    ("directory", ("directory", "file already exists")),
+                    ("bootstrap", ("bootstrap", "child process", "post-bootstrap")),
+                )
+                code=next((name for name, needles in categories if any(n in raw_output for n in needles)), "unclassified")
+                typed={"stage":"database.provision","error_type":"InitdbFailure","code":code}
             if typed:details["helper"]=typed
             self.checkpoint(self.current_stage,"command_failed",**details)
             detail=json.dumps(typed) if typed else "" if sensitive else self.redact((r.stderr or r.stdout)[-1400:])
@@ -579,7 +640,23 @@ class Manager:
         if path.exists():
             if not path.is_dir():
                 raise InstallError("Objet inattendu dans l'installation : "+name)
-            shutil.rmtree(path)
+            # Native Windows DLLs may remain mapped briefly after pg_ctl
+            # confirms shutdown. Retry only managed PG dependency trees;
+            # never kill an unrelated process or ignore a persistent failure.
+            attempts=8 if WINDOWS and name in {"pg-runtime","pg-cache","pg-home"} else 1
+            for attempt in range(attempts):
+                try:
+                    shutil.rmtree(path)
+                    return
+                except FileNotFoundError:
+                    if not path.exists():
+                        return
+                    raise
+                except PermissionError as exc:
+                    if attempt+1==attempts:
+                        raise InstallError("Dossier géré encore verrouillé ou inaccessible : "+name+
+                                           ". Fermer les processus concernés, puis relancer.") from exc
+                    time.sleep(.5)
 
     def provision(self, *, rebuild=False):
         if not self.bundle or not self.bundle.is_file() or not self.uv or not Path(self.uv).is_file():
@@ -643,6 +720,9 @@ class Manager:
             raise InstallError("Mise à niveau interrompue : reprendre avec le même paquet via Mise à niveau.")
         if self.process():
             raise InstallError("Arrêter le serveur avant installation/réparation.")
+        if self.state["db_mode"]=="native":
+            from native_db import validate_native_root
+            validate_native_root(self.root)
         with self.stage("runtime.provision"):
             self.provision(rebuild=rebuild)
         self.path("data").mkdir(mode=0o700,exist_ok=True)

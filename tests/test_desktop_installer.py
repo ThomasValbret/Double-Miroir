@@ -198,7 +198,7 @@ def test_docker_remote_context_not_modified(tmp_path,monkeypatch):
 
 def test_linux_docker_package_plan_uses_no_shell(tmp_path,monkeypatch):
     import prerequisites
-    monkeypatch.setattr(prerequisites.Path,"is_file",lambda self:str(self)=="/usr/bin/apt-get")
+    monkeypatch.setattr(prerequisites.Path,"is_file",lambda self:self.as_posix()=="/usr/bin/apt-get")
     plan=prerequisites.linux_docker_plan()
     assert plan==[["/usr/bin/apt-get","update"],
                   ["/usr/bin/apt-get","install","-y","--no-remove","docker.io"]]
@@ -300,3 +300,129 @@ def test_diagnostic_receipts_never_store_command_secrets(tmp_path):
     assert failed["returncode"]==9 and failed["helper"]["sqlstate"]=="28P01"
     assert failed["stage"]=="db.test" and failed["operation"]
     assert private not in (m.path("logs")/"diagnostics.jsonl").read_text()
+
+
+def test_windows_private_acl_grants_only_current_sid(tmp_path, monkeypatch):
+    import manager_core
+    monkeypatch.setattr(manager_core, "WINDOWS", True)
+    calls=[]
+    def command(args, **kwargs):
+        calls.append([str(x) for x in args])
+        return '"HOST\\user","S-1-5-21-123-456-789-1001"' if len(calls)==1 else ""
+    manager_core.grant_windows_current_user(tmp_path, command)
+    assert Path(calls[0][0]).name=="whoami.exe"
+    assert Path(calls[1][0]).name=="icacls.exe"
+    assert calls[1][1:]==[str(tmp_path),"/grant","*S-1-5-21-123-456-789-1001:(OI)(CI)F","/Q"]
+    calls.clear()
+    with pytest.raises(InstallError, match="SID"):
+        manager_core.grant_windows_current_user(tmp_path, lambda *a, **k:"unknown")
+    with pytest.raises(InstallError, match="absent"):
+        manager_core.grant_windows_current_user(tmp_path/"missing", command)
+    assert not calls
+
+
+def test_windows_native_non_ascii_root_refused_before_provision(tmp_path, monkeypatch):
+    import native_db
+    monkeypatch.setattr(native_db, "WINDOWS", True)
+    m=Manager(tmp_path/"install ü")
+    with m.lock(create=True):
+        m.initialize("127.0.0.1",8443,"native")
+        monkeypatch.setattr(m,"provision",lambda **kw:pytest.fail("runtime provisioned"))
+        with pytest.raises(InstallError,match="ASCII"):
+            m.install()
+        assert not m.state.get("native_cluster_expected")
+        assert not m.path("pg-data").exists()
+        assert not m.path("pg-runtime").exists()
+    monkeypatch.setattr(native_db,"WINDOWS",False)
+    native_db.validate_native_root(m.root)
+
+
+def test_daemon_launcher_does_not_wait_for_inherited_output_eof(tmp_path):
+    """The child keeps inherited stdout/stderr open until the caller returns."""
+    m=make(tmp_path)
+    release=tmp_path/"release"
+    ready=tmp_path/"ready"
+    child=("import pathlib,sys,time; "
+           "ready=pathlib.Path(sys.argv[1]); release=pathlib.Path(sys.argv[2]); "
+           "ready.touch(); "
+           "deadline=time.monotonic()+15; "
+           "exec('while not release.exists() and time.monotonic()<deadline:\\n time.sleep(.05)')")
+    launcher=("import subprocess,sys; "
+              "subprocess.Popen([sys.executable,'-c',sys.argv[1],sys.argv[2],sys.argv[3]],"
+              "stdin=subprocess.DEVNULL); print('launcher exited',flush=True)")
+    try:
+        assert m.command([sys.executable,"-c",launcher,child,ready,release],
+                         timeout=5,spawns_daemon=True)=="launcher exited"
+    finally:
+        release.touch()
+
+
+def test_daemon_launcher_timeout_is_reported(tmp_path):
+    m=make(tmp_path)
+    with pytest.raises(InstallError,match="TimeoutExpired"):
+        m.command([sys.executable,"-c","import time; time.sleep(20)"],
+                  timeout=1,spawns_daemon=True)
+    failed=[r for r in m.diagnostic_tail() if r["status"]=="command_failed"]
+    # Outside an operation the journal may be disabled; exception is mandatory.
+    if failed:
+        assert failed[-1]["error_type"]=="TimeoutExpired"
+
+
+def test_pg_ctl_start_uses_daemon_launcher_only(tmp_path,monkeypatch):
+    from native_db import NativeDatabase
+    m=make(tmp_path,"native")
+    n=NativeDatabase(m)
+    monkeypatch.setattr(n,"exe",lambda name:name)
+    calls=[]
+    monkeypatch.setattr(m,"command",lambda args,**kw:calls.append((args,kw)) or "")
+    n.run("pg_ctl","start","-D",n.cluster,timeout=80)
+    n.run("pg_ctl","stop","-D",n.cluster)
+    n.run("pg_ctl","--version")
+    assert calls[0][1]["spawns_daemon"] is True
+    assert calls[0][1]["timeout"]==80
+    assert all("spawns_daemon" not in kw for _,kw in calls[1:])
+
+
+def test_native_private_dsn_and_tool_environment_disable_gss(tmp_path,monkeypatch):
+    from native_db import NativeDatabase
+    from urllib.parse import urlsplit, parse_qs
+    from upgrade import libpq_env
+    monkeypatch.setenv("PGGSSENCMODE","require")
+    m=make(tmp_path,"native")
+    n=NativeDatabase(m)
+    s=m.state;s.update(native_system_id="123",native_port=54500);m.save(s)
+    monkeypatch.setattr(n,"verify",lambda:m.state)
+    monkeypatch.setattr(n,"process",lambda:object())
+    dsn=n.dsn()
+    assert urlsplit(dsn).hostname=="127.0.0.1"
+    assert parse_qs(urlsplit(dsn).query)=={"gssencmode":["disable"]}
+    assert n.env()["PGGSSENCMODE"]=="disable"
+    assert libpq_env(dsn,n.env())["PGGSSENCMODE"]=="disable"
+    assert m.server_env(dsn)["DATABASE_URL"]==dsn
+    assert "PGGSSENCMODE" not in m.env()
+
+
+def test_windows_private_runtime_removal_retries_and_fails_closed(tmp_path,monkeypatch):
+    import manager_core
+    m=make(tmp_path,"native")
+    target=m.path("pg-runtime");target.mkdir()
+    original=manager_core.shutil.rmtree
+    calls=[]
+    def transient(path):
+        calls.append(path)
+        if len(calls)==1:
+            raise PermissionError("locked fixture")
+        original(path)
+    monkeypatch.setattr(manager_core,"WINDOWS",True)
+    monkeypatch.setattr(manager_core.time,"sleep",lambda _:None)
+    monkeypatch.setattr(manager_core.shutil,"rmtree",transient)
+    m.remove_dir("pg-runtime")
+    assert calls==[target,target] and not target.exists()
+    target.mkdir();calls.clear()
+    def locked(path):
+        calls.append(path)
+        raise PermissionError("locked fixture")
+    monkeypatch.setattr(manager_core.shutil,"rmtree",locked)
+    with pytest.raises(InstallError,match="verrouillé"):
+        m.remove_dir("pg-runtime")
+    assert len(calls)==8 and target.exists() and m.exists

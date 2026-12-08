@@ -149,10 +149,10 @@ class _SlowTwoFragmentProvider:
 def test_app_js_force_new_keeps_active_project():
     """Static guard: forceNew must resolve state.projectId, not jump to Personal."""
     js = Path("src/double_miroir/adapters/http/static/app.js").read_text(encoding="utf-8")
-    assert "resolveProjectForWorkspace" in js
-    assert "Always honor the active project" in js or "forceNew must not fall back" in js
-    # Old buggy pattern: only resolve project when !forceNew.
-    assert "if (!forceNew && state.projectId)" not in js
+    assert '$("#btn-new-chat").addEventListener("click",()=>newChat(state.projectId))' in js
+    assert '$("#project-new-chat").addEventListener("click",()=>newChat(state.managedProjectId))' in js
+    assert "project_id:temporary?null:(projectId||null)" in js
+    assert "resolveProjectForWorkspace" not in js
     html = Path("src/double_miroir/adapters/http/static/index.html").read_text(encoding="utf-8")
     assert 'id="chat-input"' in html
     assert "<textarea" in html

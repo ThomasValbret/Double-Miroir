@@ -143,9 +143,7 @@
     }catch(ex){status(path,"Non enregistré : "+ex.message);}
   }
   function openPanel(open){
-    $("#chat-advanced").hidden=!open;
-    $("#btn-chat-advanced").setAttribute("aria-expanded",String(open));
-    document.querySelector(".chat-layout").classList.toggle("with-advanced",open);
+    if(open)window.DMNavigation.show("chat-advanced");else window.DMNavigation.close("chat-advanced");
     if(open){threadChanged();if(current)load(current,true);}
   }
   function clearUsage(){
