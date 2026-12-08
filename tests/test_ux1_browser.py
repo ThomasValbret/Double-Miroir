@@ -118,6 +118,7 @@ def test_navigation_archive_project_and_draft():
         pw.expect(page.locator("#threads-rail")).to_be_hidden()
         # Remove the persisted selection without substituting a different model.
         catalog["providers"] = [{"available": True, "provider": "mock-beta", "model": "replacement"}]
+        page.set_viewport_size({"width": 1280, "height": 900})
         page.reload()
         pw.expect(page.locator("#chat-model-warning")).to_be_visible()
         pw.expect(page.locator("#chat-provider")).to_have_value("")

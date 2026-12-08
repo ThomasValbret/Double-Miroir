@@ -259,14 +259,16 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 current = svc.connections.require_owner(
                     conn.id, profile_id=sess.profile_id, allow_shared=True
                 )
-                for model in dict.fromkeys(current.models):
+                for i, model in enumerate(dict.fromkeys(current.models)):
                     provider = materialize_provider(svc.connections, current, model=model)
                     pack = provider.pack
-                    catalog_gateway.register(provider)
+                    if i == 0:
+                        catalog_gateway.register(provider)
                     connection_models.append({
                         "connection_id": str(current.id), "revision": current.revision,
                         "provider": current.kind, "model": model,
-                        "available": bool(pack.available and current.authenticated),
+                        "available": bool(pack.available and
+                                          (current.authenticated or current.kind == "openai-compatible")),
                         "context_tokens": pack.capabilities.context_tokens,
                         "capability_source": "declared_pack",
                     })

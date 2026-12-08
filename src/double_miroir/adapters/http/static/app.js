@@ -613,7 +613,9 @@
     const help = $("#configure-model-help");
     const live = Number(data.live_count || 0);
     const connCount = (data.connections || []).filter((c) => c.enabled).length;
-    const noLive = live <= 0 && connCount <= 0;
+    const noLive = Array.isArray(data.connection_models)
+      ? !data.connection_models.some(row => row.available)
+      : live <= 0 && connCount <= 0;
     if (emptyHint) emptyHint.hidden = !noLive;
     if (help) help.hidden = !noLive;
     const cfgBtn = $("#btn-configure-model");
@@ -647,6 +649,7 @@
       for (const p of data.providers || []) {
         if (!p.available) continue;
         const isDemo = String(p.provider || "").startsWith("mock-");
+        if (Array.isArray(data.connection_models) && !isDemo) continue;
         options.push({
           provider: p.provider,
           model: p.model,
@@ -670,15 +673,16 @@
       sel.appendChild(opt);
     }
     // Restore exact connection/model before constructing the dependent selector.
-    const restored = [...sel.options].find(o => o.value === state.lastProvider) ||
-      [...sel.options].find(o => o.dataset.provider === state.lastProvider &&
-        (!state.lastModel || o.dataset.model === state.lastModel));
-    if(restored && (!state.lastModel || options.some(o =>
-        o.provider === restored.dataset.provider &&
-        (o.connection_id || "") === (restored.dataset.connectionId || "") &&
-        o.model === state.lastModel))) {
+    const prior = state.lastProvider;
+    // Older builds stored the first selector's value separately from the
+    // actual model. Resolve legacy selections only within the SAME transport.
+    const wanted = prior.startsWith("conn:")
+      ? prior.split("::")[0] + "::" + (state.lastModel || prior.slice(prior.indexOf("::")+2))
+      : state.lastModel && prior ? prior.split("::")[0] + "::" + state.lastModel : prior;
+    const restored = [...sel.options].find(o => o.value === wanted);
+    if(restored) {
       sel.value=restored.value;
-      rebuildModelSelect(state.lastModel);
+      rebuildModelSelect(restored.dataset.model);
     } else if (state.lastProvider) {
       // Never send a draft to a different account/model after catalog changes.
       const unavailable = new Option("Modèle précédent indisponible — choisir", "");
@@ -708,6 +712,11 @@
       setChatStatus(`Modèle : ${state.lastProvider}`);
     };
     modelSel.onchange=()=>{
+      const active=sel.selectedOptions[0];
+      const next=[...sel.options].find(o=>o.dataset.provider===active?.dataset.provider &&
+        (o.dataset.connectionId||"")===(active?.dataset.connectionId||"") &&
+        o.dataset.model===modelSel.value);
+      if(next)sel.value=next.value;
       state.lastModel=modelSel.value;
       state.lastProvider=sel.value;
       persistWorkspace();
