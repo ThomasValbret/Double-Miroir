@@ -1140,11 +1140,22 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         for event in events:
             data = event.payload
             kind = event.event_type
-            if kind == "run.context_assembled":
-                manifest = data.get("manifest") or {}
+            if kind in {"run.context_assembled", "run.context_rebudget"}:
+                manifest = data.get("manifest") or {} if kind == "run.context_assembled" else data
                 gen = manifest.get("generation") or {}
+                breakdown = manifest.get("breakdown") or {}
+                safe_breakdown = {key: value for key,value in breakdown.items()
+                    if key in {"content_chars","role_chars","tools_chars","image_chars",
+                               "tool_result_chars","envelope_chars","schema_chars","cache_chars",
+                               "effort_chars","message_count","tool_def_count","image_count",
+                               "tool_result_count","total_chars"}
+                    and type(value) is int and value >= 0}
                 contexts.append({
+                    "seq": event.seq,
+                    "kind": "initial" if kind == "run.context_assembled" else "rebudget",
+                    "call_index": manifest.get("call_index"),
                     "request_hash": data.get("provider_request_hash"),
+                    "breakdown": safe_breakdown,
                     "blocks": manifest.get("blocks"),
                     "memory_hits": data.get("memory_hits"),
                     "history_blocks": data.get("history_blocks"),
@@ -1182,11 +1193,13 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         return JSONResponse({"run_id":str(rid),"state":run.state.value,
             "provider":run.provider,"model":run.model,
             "budget":run.budget.model_dump(mode="json"),
-            "contexts":contexts[-16:],"usage":rows[-64:],"usage_count":len(rows),
+            "contexts":contexts[-16:],"context_count":len(contexts),
+            "usage":rows[-64:],"usage_count":len(rows),
             "cost_summary":{"known_subtotal_usd":sum(known) if known else None,"unknown_calls":len(rows)-len(known),
                             "provider_reported_subtotal_usd":sum(reported) if reported else None,"provider_reported_calls":len(reported),
                             "tariff_estimate_subtotal_usd":sum(estimated) if estimated else None,"tariff_estimate_calls":len(estimated)},
-            "trace":trace[-100:],"trace_count":len(trace)})
+            "trace":trace[-100:],"trace_count":len(trace),
+            "truncated":{"contexts":len(contexts)>16,"usage":len(rows)>64,"trace":len(trace)>100}})
 
     async def stream_events(request: Request) -> Response:
         run_id = UUID(request.path_params["run_id"])

@@ -779,8 +779,22 @@
             select.multiple = true;
             select.size = Math.min(8, Math.max(2, result.models.length));
             select.setAttribute("aria-label", "Modèles découverts");
-            for (const model of result.models) select.add(new Option(model, model));
+            const priceText = info => {
+              const price = v => v == null ? "?" : String(v);
+              return info ? " · " + price(info.prompt_usd_per_million) + " / " +
+                price(info.completion_usd_per_million) + " $/M (entrée / sortie)" : "";
+            };
+            for (const model of result.models) select.add(new Option(
+              model + priceText(result.model_details?.[model]), model));
             discovery.appendChild(select);
+            const selectAll = document.createElement("button");
+            selectAll.type = "button";
+            selectAll.textContent = "Sélectionner tous les modèles";
+            selectAll.addEventListener("click", () => {
+              for (const option of select.options) option.selected = true;
+              select.dispatchEvent(new Event("change"));
+            });
+            discovery.appendChild(selectAll);
             if (c.kind === "allmodels") {
               const routeBtn = document.createElement("button");
               routeBtn.type = "button";
@@ -801,8 +815,39 @@
                   routeBox.replaceChildren();
                   const pick = document.createElement("select");
                   pick.setAttribute("aria-label","Fournisseur AllModels");
-                  pick.add(new Option("Automatique (repli autorisé)",""));
-                  for (const id of routes.providers) pick.add(new Option(id,id));
+                  pick.add(new Option("Automatique : priorité au prix, repli sous plafonds",""));
+                  const prices = new Map((routes.routes || []).filter(r=>r.provider_id).map(r=>[r.provider_id,r]));
+                  const ids = [...routes.providers].sort((a,b)=>
+                    (prices.get(a)?.prompt_usd_per_million ?? Infinity) -
+                    (prices.get(b)?.prompt_usd_per_million ?? Infinity) ||
+                    (prices.get(a)?.completion_usd_per_million ?? Infinity) -
+                    (prices.get(b)?.completion_usd_per_million ?? Infinity) || a.localeCompare(b));
+                  for (const id of ids) pick.add(new Option(id+priceText(prices.get(id)),id));
+                  const priceRows = document.createElement("ul");
+                  for (const info of routes.routes || []) {
+                    const li = document.createElement("li");
+                    li.textContent=(info.provider_id || info.provider_name || "Route non identifiée")+
+                      priceText(info)+" · fenêtre "+(info.context_length ?? "?")+
+                      (info.provider_id ? "" : " · ID non attesté");
+                    priceRows.appendChild(li);
+                  }
+                  const caps = document.createElement("div");
+                  caps.className="stack";
+                  const inputs = {};
+                  for (const [key,label] of [["prompt","Prix maximal entrée ($/M)"],["completion","Prix maximal sortie ($/M)"]]) {
+                    const wrap=document.createElement("label");
+                    wrap.textContent=label;
+                    const input=document.createElement("input");
+                    input.type="number";input.min="0";input.max="10000";input.step="any";input.value="10";
+                    input.setAttribute("aria-label",label);wrap.append(input);caps.append(wrap);inputs[key]=input;
+                  }
+                  pick.addEventListener("change",()=>{
+                    const info=prices.get(pick.value);
+                    for (const [key,input] of Object.entries(inputs)) {
+                      const rate=info?.[key+"_usd_per_million"];
+                      if (typeof rate==="number") input.value=rate.toFixed(9).replace(/\.?0+$/,"")||"0";
+                    }
+                  });
                   const manual = document.createElement("input");
                   manual.placeholder = "Ou ID exact du fournisseur (documentation)";
                   manual.setAttribute("aria-label","ID fournisseur AllModels");
@@ -811,18 +856,25 @@
                   save.textContent = "Ajouter cette route";
                   const note = document.createElement("p");
                   note.className = "hint";
-                  note.textContent = "Un fournisseur explicite interdit le repli. Plafond de route : 10 $/million de tokens en entrée et en sortie. Aucun test d’inférence effectué.";
+                  note.textContent = "Prix annoncés, non facturés. Les deux plafonds sont transmis à AllModels ; un fournisseur explicite interdit le repli.";
                   save.addEventListener("click",async()=>{
                     save.disabled = true;
                     const id = manual.value.trim() || pick.value;
                     try {
+                      const limits=Object.values(inputs).map(input=>{
+                        if (!input.value || !input.checkValidity() || !Number.isFinite(Number(input.value)))
+                          throw new Error("Plafond de prix invalide.");
+                        return Number(input.value).toFixed(9).replace(/\.?0+$/,"") || "0";
+                      });
+                      if (limits.every(v=>Number(v)===0)) throw new Error("Au moins un plafond doit être positif.");
+                      const identity=model+(id?"@"+id:"")+"~"+limits.join("~");
                       await api(`/connections/${c.id}`,{method:"PATCH",json:{
-                        models:[...new Set([...(c.models||[]),model+(id?"@"+id:"")])],
+                        models:[...new Set([...(c.models||[]),identity])],
                         expected_revision:routes.revision}});
                       await refreshProviders();
                     } catch(ex) { note.textContent=String(ex.message||ex);save.disabled=false; }
                   });
-                  routeBox.append(pick,manual,save,note);
+                  routeBox.append(priceRows,pick,manual,caps,save,note);
                 } catch(ex) {
                   routeBox.textContent=String(ex.message||ex)+" — utilisez Modifier et auteur/modèle@fournisseur pour une route manuelle.";
                 } finally {routeBtn.disabled=false;}
@@ -1132,13 +1184,26 @@
     navigation.close("chat-canvas-rail");
   }
 
-  let inspectionSeq = 0;
+  let inspectionSeq = 0, inspectionSections = null;
+  function paintInspection() {
+    if (!inspectionSections) return;
+    const mode=$("#chat-run-inspector-filter").value;
+    const {summary,context,calls,trace}=inspectionSections;
+    $("#chat-run-inspector-body").textContent=[
+      ...summary,...(mode==="all"||mode==="context"?context:[]),
+      ...(mode==="all"||mode==="calls"?calls:[]),
+      ...(mode==="all"||mode==="trace"?trace:[])
+    ].join("\n");
+  }
+  $("#chat-run-inspector-filter").addEventListener("change",paintInspection);
   $("#chat-run-inspector-close")?.addEventListener("click", () => {
     inspectionSeq++; navigation.close("chat-run-inspector");
   });
   async function inspectChatRun(runId) {
     const seq = ++inspectionSeq, token = state.token, conversation = state.conversationId;
     navigation.show("chat-run-inspector");
+    inspectionSections=null;
+    $("#chat-run-inspector-filter").value="all";
     $("#chat-run-inspector-body").textContent="Chargement…";
     try {
       const row = await api("/runs/"+encodeURIComponent(runId)+"/inspect");
@@ -1150,23 +1215,31 @@
           " · appels sans coût : "+(row.cost_summary?.unknown_calls??"?"),
         "Coût déclaré fournisseur : "+(row.cost_summary?.provider_reported_subtotal_usd==null?"non disponible":Number(row.cost_summary.provider_reported_subtotal_usd).toFixed(6)+" $"),
         "Coût selon tarif indicatif : "+(row.cost_summary?.tariff_estimate_subtotal_usd==null?"non disponible":Number(row.cost_summary.tariff_estimate_subtotal_usd).toFixed(6)+" $"),
-        "Étapes : "+b.steps_used+" / "+b.max_steps,"","Contexte initial (métadonnées enregistrées)"];
+        "Étapes : "+b.steps_used+" / "+b.max_steps];
+      const contextLines=["","Contexte initial et réassemblages (métadonnées enregistrées) : "+(row.context_count??row.contexts?.length??0)];
       for(const x of row.contexts||[]){
-        const g=x.generation||{};
-        lines.push("Entrée estimée : "+(g.input_tokens??"non mesurée")+" tokens",
+        const g=x.generation||{}, parts=x.breakdown||{};
+        contextLines.push("",x.kind==="rebudget"?"Réassemblage avant appel "+(x.call_index??"?"):"Contexte initial",
+          "Entrée estimée : "+(g.input_tokens??"non mesurée")+" tokens",
           "Plafond de sortie autorisé : "+(g.effective_ceiling??g.output_tokens??"inconnu")+" tokens",
           "Fenêtre : "+(g.window??"inconnue")+" · "+(g.measure_quality||""),
-          "Blocs : "+x.blocks+" · mémoires : "+x.memory_hits+" · historique : "+x.history_blocks,
+          "Blocs : "+(x.blocks??"non enregistré")+" · mémoires : "+(x.memory_hits??"non enregistré")+" · historique : "+(x.history_blocks??"non enregistré"),
+          "Caractères mesurés : "+(x.body_chars??"?")+" · contenu : "+(parts.content_chars??"?")+" · outils : "+(parts.tools_chars??"?")+" · images : "+(parts.image_chars??"?")+" · enveloppe : "+(parts.envelope_chars??"?"),
           "Empreinte : "+(x.request_hash||"indisponible"));
-        if(g.adjustment_reason)lines.push("Ajustement : "+g.adjustment_reason);
+        if(g.adjustment_reason)contextLines.push("Ajustement : "+g.adjustment_reason);
+        if(g.fits===false)contextLines.push("Ne tient pas dans la fenêtre.");
       }
-      lines.push("","Appels enregistrés ("+row.usage_count+")");
-      for(const u of row.usage||[])lines.push([u.phase||u.purpose||u.kind,u.model,"in="+(u.input_tokens??"?"),
+      if(row.truncated?.contexts)contextLines.push("Affichage limité aux 16 derniers assemblages.");
+      const callLines=["","Appels enregistrés ("+row.usage_count+")"];
+      for(const u of row.usage||[])callLines.push([u.phase||u.purpose||u.kind,u.model,"in="+(u.input_tokens??"?"),
         "out="+(u.output_tokens??"?"),"cache="+(u.cache_read_tokens??"?"),
         u.cost_usd==null?"coût inconnu":u.cost_usd+" $ ("+(u.cost_source||"source non attestée")+")",u.reserved_cost_usd==null?"":"réservé="+Number(u.reserved_cost_usd).toFixed(6)+" $",u.budget_charge_usd==null?"":"engagé="+Number(u.budget_charge_usd).toFixed(6)+" $",u.latency_ms==null?"":u.latency_ms+" ms",u.quality].filter(Boolean).join(" · "));
-      lines.push("","Décisions et outils ("+row.trace_count+")");
-      for(const e of row.trace||[])lines.push([e.seq,e.type,e.strategy,e.method,e.phase,e.role,e.tool,e.status,e.outcome,e.finish_reason,e.refused?"refusé":e.ok===false?"échec":e.ok===true?"ok":""].filter(Boolean).join(" · "));
-      $("#chat-run-inspector-body").textContent=lines.join("\n");
+      if(row.truncated?.usage)callLines.push("Affichage limité aux 64 derniers appels.");
+      const traceLines=["","Décisions et outils ("+row.trace_count+")"];
+      for(const e of row.trace||[])traceLines.push([e.seq,e.type,e.state,e.strategy,e.method,e.phase,e.role,e.tool,e.status,e.outcome,e.finish_reason,e.reason,e.error_type,e.refused?"refusé":e.ok===false?"échec":e.ok===true?"ok":""].filter(Boolean).join(" · "));
+      if(row.truncated?.trace)traceLines.push("Affichage limité aux 100 derniers événements.");
+      inspectionSections={summary:lines,context:contextLines,calls:callLines,trace:traceLines};
+      paintInspection();
       navigation.show("chat-run-inspector");
       $("#chat-run-inspector").scrollIntoView({block:"nearest"});
     } catch(ex){if(seq===inspectionSeq&&token===state.token&&conversation===state.conversationId&&navigation.current()==="chat-run-inspector")$("#chat-run-inspector-body").textContent="Diagnostic indisponible : "+ex.message;}

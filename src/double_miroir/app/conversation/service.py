@@ -972,8 +972,8 @@ class ConversationService:
                 bind_key = kind
         except (DomainError, NotFoundError) as exc:
             raise DomainError(f"unknown provider: {kind}") from exc
-        if not self.gateway.is_available(bind_key):
-            raise DomainError(f"Provider {kind} is unavailable")
+        if not self.gateway.is_available(bind_key) or (kind == "ollama-cloud" and not prov.pack.available):
+            raise DomainError(f"Provider {kind} is unavailable or has no qualified tariff")
         return {
             "conn": conn,
             "kind": kind,

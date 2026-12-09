@@ -197,6 +197,11 @@ def effective_capabilities(
 def validate_endpoint_policy(*, kind: str, base_url: str) -> None:
     """Explicit custom-endpoint policy (Lot 2)."""
     url = (base_url or "").strip()
+    if kind == "ollama-cloud":
+        from double_miroir.adapters.providers.ollama_cloud import BASE_URL
+        if url and url.rstrip("/") != BASE_URL:
+            raise PolicyDeniedError("Ollama Cloud : endpoint officiel uniquement.")
+        return
     if kind == "allmodels":
         from double_miroir.adapters.providers.allmodels import BASE_URL
         if url and url.rstrip("/") != BASE_URL:
@@ -234,6 +239,7 @@ KNOWN_KINDS = (
     "ollama",
     "gemini",
     "allmodels",
+    "ollama-cloud",
 )
 
 
@@ -645,6 +651,7 @@ def _default_model(kind: str) -> str:
         "ollama": "llama3.2",
         "gemini": "gemini-3.5-flash-lite",
         "allmodels": "deepseek/deepseek-v4.1-flash-abliterated",
+        "ollama-cloud": "gemma4:31b",
     }.get(kind, "default")
 
 
