@@ -386,7 +386,7 @@
     }
   }
 
-  async function bootstrapWorkspace({ forceNew = false, projectId = state.projectId, temporary = false } = {}) {
+  async function bootstrapWorkspace({ forceNew = false, projectId = null, temporary = false } = {}) {
     const token=state.token;
     // Explicit creation is the only path that creates a new chat when a
     // usable saved conversation already exists. Never auto-create a project.
@@ -402,7 +402,10 @@
       }
     }
     if(!conv){
-      conv=await api("/conversations",{method:"POST",json:{title:temporary?"Chat temporaire":"",project_id:temporary||!forceNew?null:(projectId||null),temporary}});
+      // Automatic startup/recovery must not inherit stale local project IDs.
+      // Explicit new-chat actions supply their chosen project independently.
+      if(!forceNew)projectId=null;
+      conv=await api("/conversations",{method:"POST",json:{title:temporary?"Chat temporaire":"",project_id:temporary?null:(projectId||null),temporary}});
     }
     if(token!==state.token)return;
     const msgs=await api("/conversations/"+conv.id+"/messages");

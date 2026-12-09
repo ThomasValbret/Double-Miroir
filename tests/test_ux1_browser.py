@@ -231,5 +231,17 @@ def test_navigation_archive_project_and_draft():
         pw.expect(page.locator("#chat-input")).to_have_value("")
         assert page.evaluate("localStorage.getItem('dm_workspace_owner')")=="second-owner"
         assert rows and rows[0]["project_id"] is None
+        # The startup guard must not strip an explicitly requested project.
+        page.locator("#btn-toggle-projects").click()
+        page.locator("#project-select").select_option("project-a")
+        pw.expect(page.locator("#project-new-chat")).to_be_enabled()
+        page.locator("#project-new-chat").click()
+        pw.expect(page.locator("#composer-project-label")).to_have_text("Projet actif : Projet A")
+        assert rows[-1]["project_id"]=="project-a"
+        page.locator("#btn-new-chat").click()
+        pw.expect(page.locator("#composer-project-label")).to_have_text("Projet actif : Projet A")
+        pw.expect(page.locator("#btn-new-chat")).to_be_enabled()
+        page.wait_for_function("localStorage.getItem('dm_conversation_id') === 'new-2'")
+        assert len(rows)==3 and rows[-1]["project_id"]=="project-a"
         assert not errors, errors
         browser.close()
