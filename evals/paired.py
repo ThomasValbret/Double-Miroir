@@ -308,7 +308,9 @@ def run_fixture(cases, *, missing_usage=False):
 def summarize(pairs):
     counts={"pairs":len(pairs),"eligible_pairs":0,"ineligible_pairs":0,
             "raw_wins":0,"harness_wins":0,"ties":0,"raw_passes":0,"harness_passes":0}
-    deltas=[]
+    metrics = {key: [] for key in ("wall_ms","visible_ttft_ms","input_tokens","output_tokens",
+                                   "cost_usd","body_bytes","calls")}
+    categories={}
     for p in pairs:
         a,b=p["raw"],p["harness"]
         if not p["comparable_settings"] or a["score"] is None or b["score"] is None:
@@ -320,10 +322,31 @@ def summarize(pairs):
         counts["raw_wins"]+=a["score"]>b["score"]
         counts["harness_wins"]+=b["score"]>a["score"]
         counts["ties"]+=a["score"]==b["score"]
-        deltas.append(b["wall_ms"]-a["wall_ms"])
+        category=categories.setdefault(p.get("category","unspecified"),{"pairs":0,"raw_passes":0,"harness_passes":0})
+        category["pairs"]+=1
+        category["raw_passes"]+=a["score"]
+        category["harness_passes"]+=b["score"]
+        def add(key,x,y):
+            if all(isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v) for v in (x,y)):
+                metrics[key].append((x,y))
+        for key in ("wall_ms","visible_ttft_ms"):
+            add(key,a.get(key),b.get(key))
+        for key in ("input_tokens","output_tokens","cost_usd"):
+            add(key,a.get("totals",{}).get(key,{}).get("total"),
+                b.get("totals",{}).get(key,{}).get("total"))
+        if "wire" in a and "wire" in b:
+            add("body_bytes",sum(x["bytes"] for x in a["wire"]),sum(x["bytes"] for x in b["wire"]))
+        if "calls" in a and "calls" in b:
+            add("calls",len(a["calls"]),len(b["calls"]))
     n=counts["eligible_pairs"]
     counts["paired_score_delta"]=(counts["harness_passes"]-counts["raw_passes"])/n if n else None
-    counts["mean_wall_delta_ms"]=round(sum(deltas)/n,3) if n else None
+    counts["paired_metrics"]={key:{"pairs":len(rows),"unknown_pairs":n-len(rows),
+        "raw_mean":sum(a for a,b in rows)/len(rows) if rows else None,
+        "harness_mean":sum(b for a,b in rows)/len(rows) if rows else None,
+        "mean_delta":sum(b-a for a,b in rows)/len(rows) if rows else None}
+        for key,rows in metrics.items()}
+    counts["mean_wall_delta_ms"]=counts["paired_metrics"]["wall_ms"]["mean_delta"]
+    counts["categories"]=categories
     counts["arm_failures"]={arm:sum(p[arm]["status"]!="complete" for p in pairs)
                             for arm in ("raw","harness")}
     return counts

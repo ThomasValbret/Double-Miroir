@@ -33,6 +33,9 @@ def test_summary_does_not_count_failed_or_unmatched_as_quality():
     assert s["eligible_pairs"]==1 and s["ineligible_pairs"]==2
     assert s["harness_wins"]==1 and s["paired_score_delta"]==1
     assert s["arm_failures"]=={"raw":0,"harness":1}
+    assert s["paired_metrics"]["wall_ms"]["mean_delta"]==1
+    assert s["paired_metrics"]["cost_usd"]["pairs"]==0
+    assert s["paired_metrics"]["cost_usd"]["mean_delta"] is None
 
 
 @pytest.mark.parametrize("missing_usage",[False,True])
@@ -44,6 +47,8 @@ def test_real_harness_and_raw_share_streaming_fixture_and_settings(monkeypatch,t
     summary=summarize(pairs)
     assert summary["eligible_pairs"]==2, pairs
     assert summary["ties"]==2 and summary["paired_score_delta"]==0
+    assert summary["paired_metrics"]["body_bytes"]["mean_delta"]>0
+    assert summary["paired_metrics"]["input_tokens"]["pairs"]==(0 if missing_usage else 2)
     assert pairs[0]["order"]==["raw","harness"] and pairs[1]["order"]==["harness","raw"]
     for p in pairs:
         assert p["raw"]["score"]==p["harness"]["score"]==1

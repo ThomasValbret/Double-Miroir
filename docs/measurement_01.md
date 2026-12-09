@@ -41,8 +41,12 @@ texte visible, appels et leurs sources de coût, compteurs inconnus, empreintes
 et taille des corps réellement reçus, estimations d'assemblage du harnais.
 Aucun corps de requête brut, aucun secret. Les coûts partiels ne sont pas
 transformés en zéros ; les appels échoués restent comptés. Agrégation appariée
-sur seules paires éligibles, dénominateurs et échecs séparés, sans inférence
-statistique sur huit exemples. Les mesures de wall/TTFT sont des mesures locales
+sur seules paires éligibles, résultats par catégorie, dénominateurs et échecs
+séparés. Pour chaque métrique (temps, premier texte, tokens, coût, taille du
+corps, appels), moyennes A/B et delta uniquement sur les paires renseignées,
+avec couverture et inconnus. Pas d'inférence statistique sur huit exemples.
+Le job unit de la CI exécute les deux suites intégrales et publie les reçus
+JSON dans l'artefact paired-measurement-fixture. Une panne reste un échec CI. Les mesures de wall/TTFT sont des mesures locales
 du parcours, non des performances comparées de modèles réels.
 
 ## Suite
