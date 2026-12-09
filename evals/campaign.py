@@ -597,6 +597,11 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit):
             break
         base,pack=target_base(target,keys[target.id])
         limit=min(output_limit,pack.capabilities.max_output_tokens or output_limit)
+        emit({"event":"target_materialized","target":target.id,"provider":pack.provider,
+              "model":pack.model,"endpoint_sha256":hashlib.sha256(base.encode()).hexdigest(),
+              "context_window_declared":pack.capabilities.context_tokens,
+              "output_limit":limit,"pack_adaptation":pack.adaptation_fingerprint(),
+              "route_attestation":"strict_requested" if target.provider=="allmodels" else "provider_model_requested"})
         inner=httpx.HTTPTransport(retries=0,trust_env=False) if live else httpx.MockTransport(fixture_reply)
         transport=GuardedTransport(ledger,target,base,inner)
         with httpx.Client(transport=transport,timeout=httpx.Timeout(TIMEOUT),follow_redirects=False,trust_env=False) as client:
@@ -648,7 +653,23 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit):
         for p in pairs if p["case_id"] in {"memory.project","memory.document","research.tools"})
     structural_ok=structural_ok and memory_leaks==0 and excluded_wire_leaks==0
     completed=not ledger.stop_reason and len(pairs)==planned
+    # In a live campaign a bad answer is a measurement, not a harness error.
+    # In a scripted witness campaign, missing core execution is a failed instrument.
+    fixture_errors=[]
+    if not live:
+        for p in pairs:
+            a,b=p["raw"],p["harness"]
+            if a["status"]!="complete" or b["status"]!="complete" or not p["comparable_settings"]:
+                fixture_errors.append(p["case_id"]+":execution_or_settings")
+            if p["stage"]=="paired" and (a["score"]!=1 or b["score"]!=1):
+                fixture_errors.append(p["case_id"]+":oracle")
+            if p["case_id"]=="cognition.plan_critic" and not b.get("mechanism_observed",{}).get("cognitive"):
+                fixture_errors.append(p["case_id"]+":no_advisory_pass")
+            if p["case_id"]=="research.tools" and not b.get("mechanism_observed",{}).get("research"):
+                fixture_errors.append(p["case_id"]+":no_research_receipt")
+    structural_ok=structural_ok and not fixture_errors
     return {"event":"summary","complete":completed,"structural_ok":structural_ok,
+            "fixture_errors":fixture_errors,
             "planned_pairs":planned,"finished_pairs":len(pairs),"stop_reason":ledger.stop_reason,
             "wire_calls":ledger.calls,"reserved_estimated_usd":ledger.reserved,
             "budget_usd":ledger.budget,"memory_forbidden_hits":memory_leaks,
@@ -669,6 +690,10 @@ def run_cli(args):
     except (ValueError,TypeError,OSError) as exc:
         # Never echo config contents or secrets on failure.
         raise SystemExit(f"invalid campaign configuration ({type(exc).__name__})") from None
+    if ((args.max_calls is not None and not 1<=args.max_calls<=100000)
+            or (args.budget_usd is not None and
+                (not math.isfinite(args.budget_usd) or not 0<=args.budget_usd<=10000))):
+        raise SystemExit("invalid campaign caps")
     plan={"targets":[t.public() for t in targets],"stages":args.stages,"repeats":args.repeats,
           "planned_pairs":len(targets)*args.repeats*sum(1 for _ in tasks(args.stages)),
           "output_limit":args.output_limit,"max_calls":args.max_calls,"budget_usd":args.budget_usd,
@@ -693,7 +718,19 @@ def run_cli(args):
     fd=os.open(report,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
     with os.fdopen(fd,"w",encoding="utf-8") as file:
         def emit(row):
-            file.write(canonical({"time_utc":datetime.now(timezone.utc).isoformat(),**row})+"\n")
+            # A supplier must not be able to echo an API key into a durable receipt.
+            def redact(value):
+                if isinstance(value,str):
+                    for key in keys.values():
+                        if key and len(key)>=8:
+                            value=value.replace(key,"[REDACTED]")
+                    return value
+                if isinstance(value,list):
+                    return [redact(x) for x in value]
+                if isinstance(value,dict):
+                    return {k:redact(v) for k,v in value.items()}
+                return value
+            file.write(canonical(redact({"time_utc":datetime.now(timezone.utc).isoformat(),**row}))+"\n")
             file.flush()
             os.fsync(file.fileno())
         from double_miroir import __version__
@@ -722,19 +759,33 @@ def run_cli(args):
 def report_cli(args):
     last=None
     start=None
+    counts={"wire_reserved":0,"pair_finished":0,"arm_finished":0}
+    malformed=False
     try:
         with Path(args.report).open(encoding="utf-8") as f:
             for line in f:
                 row=json.loads(line)
+                if not isinstance(row,dict) or (last and last.get("event")=="summary"):
+                    raise ValueError("invalid event sequence")
                 if start is None:
                     start=row
+                event=row.get("event")
+                if event in counts:
+                    counts[event]+=1
+                if event=="wire_reserved" and row.get("request_index")!=counts[event]:
+                    raise ValueError("missing or duplicate reservation")
                 last=row
     except (OSError,ValueError):
-        print("Invalid or interrupted campaign receipt.",file=sys.stderr)
+        malformed=True
+    if malformed or not start or start.get("event")!="start" or not last or last.get("event")!="summary":
+        print(json.dumps({"complete":False,"reason":"invalid_or_interrupted_receipt","observed":counts},
+                         ensure_ascii=False,indent=2))
         return 2
-    if not start or start.get("event")!="start" or not last or last.get("event")!="summary":
-        print("Incomplete campaign receipt: no final summary.",file=sys.stderr)
-        return 2
-    print(json.dumps({"mode":start.get("mode"),"plan":start.get("plan"),"summary":last},
+    consistent=(last.get("wire_calls")==counts["wire_reserved"] and
+                (not last.get("complete") or
+                 (last.get("finished_pairs")==last.get("planned_pairs")==counts["pair_finished"]
+                  and counts["arm_finished"]==2*counts["pair_finished"])))
+    print(json.dumps({"mode":start.get("mode"),"plan":start.get("plan"),"summary":last,
+                      "receipt_counts":counts,"receipt_consistent":consistent},
                      ensure_ascii=False,indent=2))
-    return 0 if last.get("complete") and last.get("structural_ok") else 2
+    return 0 if consistent and last.get("complete") and last.get("structural_ok") else 2

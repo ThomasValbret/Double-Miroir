@@ -18,6 +18,10 @@ def test_cli_plan_and_report_commands(tmp_path,capsys):
     path.write_text('{"event":"start"}\n')
     args=parser.parse_args(["evals","report",str(path)])
     assert args.func(args)==2
+    assert json.loads(capsys.readouterr().out)["complete"] is False
+    path.write_text('{"event":"start"}\n{"event":"summary","complete":true,"structural_ok":true,"wire_calls":1,"planned_pairs":1,"finished_pairs":1}\n')
+    assert args.func(args)==2
+    assert json.loads(capsys.readouterr().out)["receipt_consistent"] is False
 
 
 def test_config_refuses_unpinned_allmodels_and_missing_price(tmp_path):

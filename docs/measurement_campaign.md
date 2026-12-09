@@ -4,7 +4,9 @@ Base PR #72 fusionnée (743898e). Ne pas lancer le benchmark depuis une session
 du serveur HTTP : utiliser le CLI dans un processus dédié. La campagne utilise
 les adaptateurs natifs et ConversationService, mais un compte et un répertoire
 temporaires, sans accès à la DB, aux projets, mémoires, clés ou dossiers
-de l'installation de production. Elle est utilisable avec la wheel.
+de l'installation de production. Elle est utilisable avec la wheel. La CI d'installation non éditable exécute
+la campagne hors du dépôt et vérifie les reçus de la mesure de base, des
+passes cognitives et de la recherche.
 
 ## Qualification sans dépense
 
@@ -86,7 +88,8 @@ interventions distinctes.
   sources de coûts, appels, contexte, temps, premier texte, scores stricts,
   dénominateurs et échecs. Aucun corps de requête brut, clé, URL secrète ou
   prompt de compte personnel. Aucun écrasement de rapport. Si interruption ou
-  budget épuisé, résultat incomplet et code non nul; aucun rejeu automatique.
+  budget épuisé, résultat incomplet et code non nul; aucun rejeu automatique. La commande report compte les reçus effectivement
+présents et signale les incohérences, y compris les rapports incomplets.
 
 ## Limites de l'autorisation budgétaire
 
