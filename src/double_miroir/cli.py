@@ -831,6 +831,30 @@ def build_parser() -> argparse.ArgumentParser:
     eval_sub = p_evals.add_subparsers(dest="evals_command", required=True)
     p_list = eval_sub.add_parser("list", help="List reference and adversarial cases")
     p_list.set_defaults(func=cmd_evals_list)
+    def campaign_module():
+        from double_miroir.resources import resource_path, PACKAGE
+        directory = resource_path("evals")
+        if directory == PACKAGE / "_resources" / "evals":
+            from double_miroir._resources.evals import campaign
+        else:
+            sys.path.insert(0, str(directory.parent))
+            from evals import campaign
+        return campaign
+    p_campaign = eval_sub.add_parser("campaign", help="Run all measurement stages in an isolated CLI process")
+    p_campaign.add_argument("--config", type=str, help="JSON configuration of exact provider/model targets")
+    p_campaign.add_argument("--live", action="store_true", help="Explicitly authorize real inference")
+    p_campaign.add_argument("--plan", action="store_true", help="Validate and print the plan without inference")
+    p_campaign.add_argument("--report", type=str, help="New append-only JSONL receipt")
+    p_campaign.add_argument("--repeats", type=int, default=3)
+    p_campaign.add_argument("--max-calls", type=int, help="Global hard cap on outgoing inference requests")
+    p_campaign.add_argument("--budget-usd", type=float, help="Global estimated reservation ceiling in USD")
+    p_campaign.add_argument("--deadline-seconds", type=int, default=3600)
+    p_campaign.add_argument("--output-limit", type=int, default=4096)
+    p_campaign.add_argument("--stages", nargs="+", choices=["paired","memory","cognition","research"], default=["paired","memory","cognition","research"])
+    p_campaign.set_defaults(func=lambda args: campaign_module().run_cli(args))
+    p_report = eval_sub.add_parser("report", help="Inspect a campaign receipt and detect incomplete runs")
+    p_report.add_argument("report", type=str)
+    p_report.set_defaults(func=lambda args: campaign_module().report_cli(args))
 
     p_worker = sub.add_parser("mission-worker", help="Run the opt-in durable DAG scheduler")
     p_worker.add_argument("--database-url", default=None)

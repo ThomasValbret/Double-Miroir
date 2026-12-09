@@ -79,12 +79,16 @@ jobs:
         run: |
           python -m evals.paired --report "$RUNNER_TEMP/paired-fixture.json"
           python -m evals.paired --missing-usage --report "$RUNNER_TEMP/paired-unknown.json"
+          dm evals campaign --repeats 1 --output-limit 1024 --report "$RUNNER_TEMP/paired-campaign.jsonl"
+          dm evals report "$RUNNER_TEMP/paired-campaign.jsonl"
       - name: Upload paired fixture measurement receipts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: paired-measurement-fixture
-          path: ${{ runner.temp }}/paired-*.json
+          path: |
+            ${{ runner.temp }}/paired-*.json
+            ${{ runner.temp }}/paired-*.jsonl
           if-no-files-found: warn
       - name: Demo CLI
         run: |

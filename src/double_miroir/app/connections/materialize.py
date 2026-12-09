@@ -24,7 +24,8 @@ def connection_alias(connection_id: UUID) -> str:
 
 
 def materialize_provider(
-    connections: ConnectionService, conn: ProviderConnection, *, model: str = ""
+    connections: ConnectionService, conn: ProviderConnection, *, model: str = "",
+    client: Any | None = None,
 ) -> Any:
     """Instantiate an HTTP provider for an enabled connection."""
     if not conn.enabled:
@@ -42,23 +43,25 @@ def materialize_provider(
             raise DomainError("Ollama Cloud : endpoint officiel uniquement.")
         if not secret:
             raise DomainError("Clé API Ollama Cloud requise.")
-        return OpenAICompatibleProvider(pack=cloud_pack(wire), base_url=BASE_URL, api_key=secret)
+        return OpenAICompatibleProvider(pack=cloud_pack(wire), base_url=BASE_URL, api_key=secret, client=client)
     if kind == "allmodels":
         from double_miroir.adapters.providers.allmodels import BASE_URL, allmodels_pack
         if base and base.rstrip("/") != BASE_URL:
             raise DomainError("AllModels : endpoint officiel uniquement.")
-        return OpenAICompatibleProvider(pack=allmodels_pack(wire), base_url=BASE_URL, api_key=secret)
+        return OpenAICompatibleProvider(pack=allmodels_pack(wire), base_url=BASE_URL, api_key=secret, client=client)
     if kind == "openai":
         return OpenAICompatibleProvider(
             pack=openai_pack(model=wire),
             base_url=base or "https://api.openai.com/v1",
             api_key=secret,
+            client=client,
         )
     if kind == "mistral":
         return OpenAICompatibleProvider(
             pack=mistral_pack(model=wire),
             base_url=base or "https://api.mistral.ai/v1",
             api_key=secret,
+            client=client,
         )
     if kind == "openai-compatible":
         if not base:
@@ -67,12 +70,14 @@ def materialize_provider(
             pack=openai_compatible_pack(model=wire),
             base_url=base,
             api_key=secret,
+            client=client,
         )
     if kind == "ollama":
         return OpenAICompatibleProvider(
             pack=ollama_pack(model=wire),
             base_url=base or "http://127.0.0.1:11434/v1",
             api_key=secret or "ollama",
+            client=client,
         )
     if kind == "anthropic":
         from double_miroir.adapters.providers.anthropic import AnthropicProvider
@@ -80,13 +85,14 @@ def materialize_provider(
         return AnthropicProvider(
             pack=anthropic_pack(model=wire),
             api_key=secret,
+            client=client,
             base_url=base or "https://api.anthropic.com",
         )
     if kind == "gemini":
         from double_miroir.adapters.providers.gemini import GeminiProvider
 
         pack = gemini_pack(model=wire)
-        return GeminiProvider(pack=pack, api_key=secret,
+        return GeminiProvider(pack=pack, api_key=secret, client=client,
                               base_url=base or "https://generativelanguage.googleapis.com/v1beta")
     raise DomainError(f"kind non matérialisable: {kind}")
 

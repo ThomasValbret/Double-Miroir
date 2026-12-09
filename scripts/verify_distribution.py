@@ -72,6 +72,18 @@ with TestClient(create_app()) as client:
 print('PASS installed resources and HTTP UI outside checkout')
 """)
         run("-m", "double_miroir.cli", "evals", "list")
+        # Exercise installed campaign resources in isolated mode outside the repo.
+        report = root / "campaign-fixture.jsonl"
+        run("-m", "double_miroir.cli", "evals", "campaign", "--plan", "--repeats", "1")
+        run("-m", "double_miroir.cli", "evals", "campaign", "--repeats", "1",
+            "--output-limit", "1024", "--report", report)
+        run("-m", "double_miroir.cli", "evals", "report", report)
+        rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+        summary = rows[-1]
+        assert summary["event"] == "summary" and summary["complete"] and summary["structural_ok"]
+        assert summary["groups"]["fixture/paired/raw__plain"]["eligible_pairs"] == 8
+        assert summary["groups"]["fixture/cognition/plain__cognitive"]["mechanism_activation"]["cognitive"] == 1
+        assert summary["groups"]["fixture/research/plain__research"]["mechanism_activation"]["research"] == 1
 
 
 def main():
