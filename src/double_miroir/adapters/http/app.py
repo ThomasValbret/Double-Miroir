@@ -241,6 +241,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         from double_miroir.adapters.providers.registry import required_provider_report
         from double_miroir.adapters.providers.gateway import ProviderGateway
         from double_miroir.app.connections.materialize import materialize_provider
+        from double_miroir.app.connections.service import KNOWN_KINDS
 
         try:
             sess = _require_session(request, svc)
@@ -250,6 +251,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         # Build a request-local catalog. Never expose models/labels/endpoints
         # materialized for another profile in the global runtime gateway.
         catalog_gateway = ProviderGateway(register_http=False)
+        connection_models = []
         for conn in visible:
             if not conn.enabled:
                 continue
@@ -257,10 +259,20 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                 current = svc.connections.require_owner(
                     conn.id, profile_id=sess.profile_id, allow_shared=True
                 )
-                catalog_gateway.register(materialize_provider(svc.connections, current))
+                for i, model in enumerate(dict.fromkeys(current.models)):
+                    provider = materialize_provider(svc.connections, current, model=model)
+                    pack = provider.pack
+                    if i == 0:
+                        catalog_gateway.register(provider)
+                    connection_models.append({
+                        "connection_id": str(current.id), "revision": current.revision,
+                        "provider": current.kind, "model": model,
+                        "available": bool(pack.available and
+                                          (current.authenticated or current.kind == "openai-compatible")),
+                        "context_tokens": pack.capabilities.context_tokens,
+                        "capability_source": "declared_pack",
+                    })
             except DomainError:
-                # The connection row remains visible with its configuration
-                # status, but it does not become an available catalog pack.
                 continue
 
         packs = [
@@ -293,6 +305,8 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             {
                 "providers": packs,
                 "connections": connections,
+                "connection_models": connection_models,
+                "connection_kinds": list(KNOWN_KINDS),
                 "optional_live": catalog,
                 # Backward-compatible alias (Lot 2: nothing required).
                 "required_live": catalog,
@@ -484,20 +498,28 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             sess = _require_session(request, svc)
         except DomainError as exc:
             return _json_error(exc, 401)
+        from double_miroir.app.connections.service import KNOWN_KINDS
         rows = svc.connections.list(profile_id=sess.profile_id)
-        return JSONResponse(
-            {
-                "connections": [c.public_dict() for c in rows],
-                "kinds": [
-                    "openai",
-                    "anthropic",
-                    "mistral",
-                    "openai-compatible",
-                    "ollama",
-                    "gemini",
-                ],
-            }
-        )
+        return JSONResponse({"connections": [c.public_dict() for c in rows],
+                             "kinds": list(KNOWN_KINDS)})
+
+    async def discover_connection_models(request: Request) -> Response:
+        from starlette.concurrency import run_in_threadpool
+        from double_miroir.app.connections.discovery import discover_models
+        try:
+            sess = _require_session(request, svc)
+        except DomainError:
+            return _json_error(IsolationError("authentication required"), 401)
+        try:
+            result = await run_in_threadpool(discover_models, svc.connections,
+                UUID(request.path_params["connection_id"]), sess.profile_id)
+        except IsolationError:
+            return _json_error(IsolationError("connection access denied"), 403)
+        except NotFoundError as exc:
+            return _json_error(exc, 404)
+        except (ValueError, DomainError) as exc:
+            return _json_error(exc, 400)
+        return JSONResponse(result)
 
     async def create_connection(request: Request) -> Response:
         try:
@@ -532,6 +554,11 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             if isinstance(models, str):
                 models = [m.strip() for m in models.split(",") if m.strip()]
             kwargs: dict[str, Any] = {"actor": sess.profile_id}
+            if "expected_revision" in body:
+                revision = body["expected_revision"]
+                if not isinstance(revision, int) or isinstance(revision, bool):
+                    raise DomainError("Révision de connexion invalide.")
+                kwargs["expected_revision"] = revision
             if "label" in body:
                 kwargs["label"] = str(body.get("label") or "")
             if "base_url" in body:
@@ -2866,6 +2893,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/connections", list_connections, methods=["GET"]),
         Route("/connections", create_connection, methods=["POST"]),
         Route("/connections/{connection_id}", update_connection, methods=["PATCH"]),
+        Route("/connections/{connection_id}/discover-models", discover_connection_models, methods=["POST"]),
         Route(
             "/connections/{connection_id}/renew-key",
             renew_connection_key,

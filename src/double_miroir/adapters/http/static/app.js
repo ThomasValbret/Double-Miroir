@@ -592,8 +592,16 @@
   }
 
   async function refreshProviders() {
+    const token = state.token;
     const data = await api("/providers");
+    if (token !== state.token) return;
     state.providerCatalog = data;
+    const kinds = $("#connection-form select[name=kind]");
+    if (kinds && Array.isArray(data.connection_kinds)) {
+      const previous = kinds.value;
+      kinds.replaceChildren(...data.connection_kinds.map(kind => new Option(kind, kind)));
+      if (data.connection_kinds.includes(previous)) kinds.value = previous;
+    }
     window.DMMulti?.catalogChanged();
     const sel = $("#chat-provider");
     const modelSel = $("#chat-model");
@@ -605,7 +613,9 @@
     const help = $("#configure-model-help");
     const live = Number(data.live_count || 0);
     const connCount = (data.connections || []).filter((c) => c.enabled).length;
-    const noLive = live <= 0 && connCount <= 0;
+    const noLive = Array.isArray(data.connection_models)
+      ? !data.connection_models.some(row => row.available)
+      : live <= 0 && connCount <= 0;
     if (emptyHint) emptyHint.hidden = !noLive;
     if (help) help.hidden = !noLive;
     const cfgBtn = $("#btn-configure-model");
@@ -621,7 +631,9 @@
     const options = [];
     for (const c of data.connections || []) {
       if (!c.enabled) continue;
-      for (const m of c.models || []) {
+      for (const m of [...new Set(c.models || [])]) {
+        if (Array.isArray(data.connection_models) && !data.connection_models.some(
+          row => row.connection_id === c.id && row.model === m && row.available)) continue;
         options.push({
           provider: c.kind,
           model: m,
@@ -637,6 +649,7 @@
       for (const p of data.providers || []) {
         if (!p.available) continue;
         const isDemo = String(p.provider || "").startsWith("mock-");
+        if (Array.isArray(data.connection_models) && !isDemo) continue;
         options.push({
           provider: p.provider,
           model: p.model,
@@ -660,17 +673,37 @@
       sel.appendChild(opt);
     }
     // Restore exact connection/model before constructing the dependent selector.
-    const restored = [...sel.options].find(o => o.value === state.lastProvider) ||
-      [...sel.options].find(o => o.dataset.provider === state.lastProvider &&
-        (!state.lastModel || o.dataset.model === state.lastModel));
-    if(restored)sel.value=restored.value;
-    rebuildModelSelect(restored ? state.lastModel : "");
+    const prior = state.lastProvider;
+    // Older builds stored the first selector's value separately from the
+    // actual model. Resolve legacy selections only within the SAME transport.
+    const wanted = prior.startsWith("conn:")
+      ? prior.split("::")[0] + "::" + (state.lastModel || prior.slice(prior.indexOf("::")+2))
+      : state.lastModel && prior ? prior.split("::")[0] + "::" + state.lastModel : prior;
+    const restored = [...sel.options].find(o => o.value === wanted);
+    if(restored) {
+      sel.value=restored.value;
+      rebuildModelSelect(restored.dataset.model);
+    } else if (state.lastProvider) {
+      // Never send a draft to a different account/model after catalog changes.
+      const unavailable = new Option("Modèle précédent indisponible — choisir", "");
+      unavailable.disabled = true;
+      sel.prepend(unavailable);
+      sel.value = "";
+      modelSel.replaceChildren();
+    } else {
+      rebuildModelSelect();
+    }
+    const warning = $("#chat-model-warning");
+    warning.hidden = !!sel.value;
     const effortSelect=$("#chat-effort");
     if([...effortSelect.options].some(o=>o.value===state.lastEffort))effortSelect.value=state.lastEffort;
-    state.lastProvider=sel.value||"";
-    state.lastModel=modelSel.value||"";
+    if (sel.value) {
+      state.lastProvider=sel.value;
+      state.lastModel=modelSel.value||"";
+    }
     state.lastEffort=effortSelect.value||"auto";
     sel.onchange = () => {
+      warning.hidden = !!sel.value;
       rebuildModelSelect();
       state.lastProvider=sel.value;
       state.lastModel=modelSel.value;
@@ -679,6 +712,11 @@
       setChatStatus(`Modèle : ${state.lastProvider}`);
     };
     modelSel.onchange=()=>{
+      const active=sel.selectedOptions[0];
+      const next=[...sel.options].find(o=>o.dataset.provider===active?.dataset.provider &&
+        (o.dataset.connectionId||"")===(active?.dataset.connectionId||"") &&
+        o.dataset.model===modelSel.value);
+      if(next)sel.value=next.value;
       state.lastModel=modelSel.value;
       state.lastProvider=sel.value;
       persistWorkspace();
@@ -710,13 +748,59 @@
           <span class="hint">${escapeHtml(status)}</span>
           ${c.source === "env" ? '<br/><span class="hint">bootstrap env</span>' : ""}</p>
           <div class="row">
-            <button type="button" data-test-conn="${escapeHtml(c.id)}">Tester l’inférence</button>
+            <button type="button" data-test-conn="${escapeHtml(c.id)}" ${c.enabled?"":"disabled"}>Tester l’inférence</button>
+            <button type="button" class="ghost" data-discover-conn="${escapeHtml(c.id)}" ${c.enabled?"":"disabled"}>Découvrir les modèles</button>
             <button type="button" class="ghost" data-edit-conn="${escapeHtml(c.id)}">Modifier</button>
             <button type="button" class="ghost" data-renew-conn="${escapeHtml(c.id)}">Renouveler clé</button>
             <button type="button" class="ghost" data-disable-conn="${escapeHtml(c.id)}">${
               c.enabled ? "Désactiver" : "Réactiver"
             }</button>
           </div>`;
+        const discovery = document.createElement("div");
+        discovery.className = "stack";
+        discovery.hidden = true;
+        card.appendChild(discovery);
+        card.querySelector("[data-discover-conn]").addEventListener("click", async event => {
+          const btn = event.currentTarget;
+          btn.disabled = true;
+          discovery.hidden = false;
+          discovery.textContent = "Consultation du catalogue (sans inférence)…";
+          try {
+            const result = await api(`/connections/${c.id}/discover-models`, {method:"POST"});
+            if (state.token !== token || !card.isConnected) return;
+            discovery.replaceChildren();
+            const status = document.createElement("p");
+            status.className = "hint";
+            status.textContent = result.models.length + " modèle(s) déclaré(s) par le fournisseur. " +
+              "Inférence non vérifiée." + (result.truncated ? " Liste partielle." : "");
+            discovery.appendChild(status);
+            const select = document.createElement("select");
+            select.multiple = true;
+            select.size = Math.min(8, Math.max(2, result.models.length));
+            select.setAttribute("aria-label", "Modèles découverts");
+            for (const model of result.models) select.add(new Option(model, model));
+            discovery.appendChild(select);
+            const add = document.createElement("button");
+            add.type = "button";
+            add.textContent = "Ajouter les modèles sélectionnés";
+            add.disabled = true;
+            select.addEventListener("change", () => { add.disabled = !select.selectedOptions.length; });
+            add.addEventListener("click", async () => {
+              add.disabled = true;
+              try {
+                const models = [...new Set([...(c.models || []), ...[...select.selectedOptions].map(o=>o.value)])];
+                await api(`/connections/${c.id}`, {method:"PATCH", json:{models,expected_revision:result.revision}});
+                await refreshProviders();
+              } catch(ex) {
+                status.textContent = String(ex.message || ex);
+                add.disabled = false;
+              }
+            });
+            discovery.appendChild(add);
+          } catch(ex) {
+            discovery.textContent = String(ex.message || ex);
+          } finally { btn.disabled = false; }
+        });
         box.appendChild(card);
       }
       box.querySelectorAll("[data-test-conn]").forEach((btn) => {
@@ -754,6 +838,7 @@
               label,
               models: models.split(",").map((s) => s.trim()).filter(Boolean),
               base_url,
+              expected_revision: c.revision,
             },
           });
           await refreshProviders();
@@ -782,20 +867,24 @@
     if (!sel || !modelSel) return;
     const opt = sel.selectedOptions[0];
     modelSel.innerHTML = "";
-    if (!opt) return;
+    if (!opt || !opt.dataset.provider) return;
     const provider = opt.dataset.provider || "";
     const connectionId = opt.dataset.connectionId || null;
     const models = new Set();
     if (opt.dataset.model) models.add(opt.dataset.model);
     const catalog = state.providerCatalog || {};
-    for (const c of catalog.connections || []) {
-      if (!c.enabled) continue;
-      if (connectionId) {
-        if (c.id !== connectionId) continue;
-      } else if (c.kind !== provider) {
-        continue;
+    if (connectionId) {
+      for (const c of catalog.connections || []) {
+        if (!c.enabled || c.id !== connectionId) continue;
+        (c.models || []).forEach(m => {
+          if (!Array.isArray(catalog.connection_models) || catalog.connection_models.some(
+            row => row.connection_id === c.id && row.model === m && row.available)) models.add(m);
+        });
       }
-      (c.models || []).forEach((m) => models.add(m));
+    } else {
+      for (const p of catalog.providers || []) {
+        if (p.available && p.provider === provider) models.add(p.model);
+      }
     }
     if (!models.size) {
       for (const p of catalog.providers || []) {
@@ -1572,7 +1661,9 @@
   function composerSelection() {
     const sel = $("#chat-provider");
     const opt = sel?.selectedOptions?.[0];
-    const provider = opt?.dataset?.provider || sel?.value || "mock-alpha";
+    if (!opt?.dataset?.provider || !sel.value || !$("#chat-model")?.value)
+      throw new Error("Choisir explicitement un modèle disponible.");
+    const provider = opt.dataset.provider;
     const model = $("#chat-model")?.value || opt?.dataset?.model || "";
     const effort = $("#chat-effort")?.value || "auto";
     const connection_id = opt?.dataset?.connectionId || null;
@@ -1662,7 +1753,9 @@
       setChatError(ex.message); state.sending=false; $("#btn-send-chat").disabled=false; return;
     }
     if(conversation!==state.conversationId||token!==state.token){state.sending=false;$("#btn-send-chat").disabled=false;return;}
-    const sel = composerSelection();
+    let sel;
+    try { sel = composerSelection(); }
+    catch(ex) { setChatError(ex.message); state.sending=false; $("#btn-send-chat").disabled=false; return; }
     state.lastProvider = $("#chat-provider").value;
     state.lastModel = sel.model;
     state.lastEffort = sel.effort;

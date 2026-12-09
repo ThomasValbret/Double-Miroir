@@ -15,8 +15,11 @@
   function report(c,error){if(current(c)){host.setChatError(error.message||String(error));status(c,"Non enregistré / action refusée : "+error.message);}}
   function catalog(){
     const data=host.state.providerCatalog||{},list=[];
-    for(const c of data.connections||[])if(c.enabled)for(const m of c.models||[])list.push({provider:c.kind,model:m,connection_id:c.id,label:(c.label||c.kind)+" / "+m});
-    if(!list.length)for(const p of data.providers||[])if(p.available)list.push({provider:p.provider,model:p.model,connection_id:null,label:p.provider+" / "+p.model});
+    for(const c of data.connections||[])if(c.enabled)for(const m of new Set(c.models||[])){
+      if(Array.isArray(data.connection_models)&&!data.connection_models.some(r=>r.connection_id===c.id&&r.model===m&&r.available))continue;
+      list.push({provider:c.kind,model:m,connection_id:c.id,label:(c.label||c.kind)+" / "+m});
+    }
+    if(!list.length)for(const p of data.providers||[])if(p.available&&(!Array.isArray(data.connection_models)||p.provider.startsWith("mock-")))list.push({provider:p.provider,model:p.model,connection_id:null,label:p.provider+" / "+p.model});
     return list;
   }
   function modelKey(p){return JSON.stringify([p.connection_id||null,p.provider,p.model]);}

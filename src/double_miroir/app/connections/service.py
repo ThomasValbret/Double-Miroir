@@ -437,12 +437,15 @@ class ConnectionService:
         models: list[str] | None = None,
         enabled: bool | None = None,
         actor: UUID | None = None,
+        expected_revision: int | None = None,
     ) -> ProviderConnection:
         if actor is not None:
             conn = self.require_owner(connection_id, profile_id=actor, allow_shared=True)
         else:
             conn = self.get(connection_id)
         previous_revision = conn.revision
+        if expected_revision is not None and expected_revision != previous_revision:
+            raise DomainError("Connection changed concurrently; reload settings")
         conn = copy_dataclass(conn, models=list(conn.models), verified_capabilities=dict(conn.verified_capabilities))
         if base_url is not None:
             validate_endpoint_policy(kind=conn.kind, base_url=base_url)

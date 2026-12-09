@@ -73,8 +73,8 @@
     const e=entry(path), serial=(e.serial||0)+1;e.serial=serial;
     if(e.busy||Object.keys(e.pending).length)return;
     status(path,"Chargement…");
-    const query=withDefaults?defaultsQuery():"";
     try{
+      const query=withDefaults?defaultsQuery():"";
       const data=await host.api(path+query);
       if(!active(path,e)||e.serial!==serial||e.busy||Object.keys(e.pending).length)return;
       if(withDefaults&&(path!==current||query!==defaultsQuery()))return;

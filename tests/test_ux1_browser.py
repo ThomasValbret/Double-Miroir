@@ -22,6 +22,7 @@ def test_navigation_archive_project_and_draft():
              "created_at": f"2026-01-{i+1:02d}", "last_message_at": f"2026-01-{i+1:02d}"}
             for i in range(12)]
     requests = []
+    catalog = {"providers": [{"available": True, "provider": "mock-alpha", "model": "fixture"}]}
     def fixture(route):
         req = route.request
         url = urlparse(req.url)
@@ -63,7 +64,7 @@ def test_navigation_archive_project_and_draft():
         elif path.endswith("/multi-chat"):
             data = {"config": None, "revision": 0}
         elif path == "/providers":
-            data = {"providers": [{"available": True, "provider": "mock-alpha", "model": "fixture"}]}
+            data = catalog
         elif path.endswith("/usage"):
             data = {"usage": {}}
         elif path.endswith("/preferences"):
@@ -115,5 +116,20 @@ def test_navigation_archive_project_and_draft():
         pw.expect(page.locator("#threads-rail")).to_be_visible()
         page.keyboard.press("Escape")
         pw.expect(page.locator("#threads-rail")).to_be_hidden()
+        # Remove the persisted selection without substituting a different model.
+        catalog["providers"] = [{"available": True, "provider": "mock-beta", "model": "replacement"}]
+        page.set_viewport_size({"width": 1280, "height": 900})
+        page.reload()
+        pw.expect(page.locator("#chat-model-warning")).to_be_visible()
+        pw.expect(page.locator("#chat-provider")).to_have_value("")
+        before = list(requests)
+        page.locator("#chat-input").fill("Ne pas transférer ce brouillon")
+        page.locator("#btn-send-chat").click()
+        pw.expect(page.locator("#chat-error")).to_contain_text("Choisir explicitement")
+        pw.expect(page.locator("#chat-input")).to_have_value("Ne pas transférer ce brouillon")
+        assert not any(method=="POST" and path.endswith("/messages") for method,path in requests[len(before):])
+        page.locator("#chat-provider").select_option("mock-beta::replacement")
+        pw.expect(page.locator("#chat-model-warning")).to_be_hidden()
+        pw.expect(page.locator("#chat-model")).to_have_value("replacement")
         assert not errors, errors
         browser.close()
