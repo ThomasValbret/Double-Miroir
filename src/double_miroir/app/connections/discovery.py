@@ -39,7 +39,7 @@ def discover_models(connections: ConnectionService, connection_id: UUID, actor: 
         headers.update({"x-api-key": provider.api_key, "anthropic-version": provider.api_version})
     elif conn.kind == "gemini":
         headers["x-goog-api-key"] = provider.api_key
-    elif provider.api_key:
+    elif provider.api_key and conn.kind != "allmodels":
         headers["Authorization"] = "Bearer " + provider.api_key
     endpoint = base.rstrip("/") + ("/v1/models" if conn.kind == "anthropic" and
                                     not url.path.rstrip("/").endswith("/v1") else "/models")

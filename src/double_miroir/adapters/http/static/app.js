@@ -811,7 +811,7 @@
                   save.textContent = "Ajouter cette route";
                   const note = document.createElement("p");
                   note.className = "hint";
-                  note.textContent = "Un fournisseur explicite interdit le repli. Aucun test d’inférence effectué.";
+                  note.textContent = "Un fournisseur explicite interdit le repli. Plafond de route : 10 $/million de tokens en entrée et en sortie. Aucun test d’inférence effectué.";
                   save.addEventListener("click",async()=>{
                     save.disabled = true;
                     const id = manual.value.trim() || pick.value;
@@ -1763,12 +1763,13 @@
 
   function updateComposerMode() {
     const input = $("#chat-input");
-    for (const b of $("[data-research-prefix]"))
+    if (!input) return;
+    for (const b of $$("[data-research-prefix]"))
       b.setAttribute("aria-pressed", String(input.value.startsWith(b.dataset.researchPrefix)));
   }
-  $("[data-research-prefix]").forEach(b => b.addEventListener("click", () => {
+  $$("[data-research-prefix]").forEach(b => b.addEventListener("click", () => {
     const input = $("#chat-input");
-    const previous = Array.from($("[data-research-prefix]"), x=>x.dataset.researchPrefix)
+    const previous = Array.from($$("[data-research-prefix]"), x=>x.dataset.researchPrefix)
       .find(prefix=>input.value.startsWith(prefix));
     const text = previous ? input.value.slice(previous.length) : input.value;
     input.value = previous === b.dataset.researchPrefix ? text : b.dataset.researchPrefix + text;

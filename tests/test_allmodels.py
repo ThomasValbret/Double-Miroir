@@ -20,7 +20,8 @@ def test_allmodels_exact_route_in_both_transports_and_measurement():
         body=json.loads(req.content);seen.append(body)
         assert str(req.url)==BASE_URL+"/chat/completions"
         assert body["model"]=="author/model"
-        assert body["provider"]=={"only":["host-a"],"allow_fallbacks":False}
+        assert body["provider"]=={"only":["host-a"],"allow_fallbacks":False,
+                                  "max_price":{"prompt":10.0,"completion":10.0}}
         if body["stream"]:
             return httpx.Response(200,content='data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
         return httpx.Response(200,json={"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]})
@@ -32,7 +33,13 @@ def test_allmodels_exact_route_in_both_transports_and_measurement():
     measured=prepare_request_body(dialect="openai-tools",provider="allmodels",model=model,messages=[])
     assert measured.envelope["provider"]==seen[0]["provider"]
     assert measured.envelope["model"]=="author/model"
-    assert routing_body("author/model")=={"model":"author/model"}
+    assert routing_body("author/model")=={"model":"author/model",
+        "provider":{"max_price":{"prompt":10.0,"completion":10.0}}}
+    from double_miroir.app.usage.normalize import normalize_usage
+    rate=allmodels_pack(model).cost_per_1k_tokens_usd
+    assert rate==0.01
+    usage=normalize_usage({"input_tokens":100,"output_tokens":10},provider="allmodels",cost_per_1k=rate)
+    assert usage.cost_usd is None and usage.cost_source=="unknown"
 
 
 def test_allmodels_materialization_preserves_identity_and_refuses_endpoint_override():
