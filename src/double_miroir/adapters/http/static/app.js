@@ -4,6 +4,7 @@
     token: localStorage.getItem("dm_token") || "",
     pubkey: "",
     profile: null,
+    workspaceReady: false,
     conversationId: localStorage.getItem("dm_conversation_id") || null,
     projectId: localStorage.getItem("dm_project_id") || null,
     projects: [],
@@ -174,8 +175,9 @@
   function projectStatus(message) { $("#project-page-status").textContent=message||""; }
 
   async function api(path, opts = {}) {
+    const token = state.token;
     const headers = Object.assign({ Accept: "application/json" }, opts.headers || {});
-    if (state.token) headers.Authorization = `Bearer ${state.token}`;
+    if (token) headers.Authorization = `Bearer ${token}`;
     if (opts.json) {
       headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(opts.json);
@@ -183,6 +185,8 @@
     }
     const res = await fetch(path, { ...opts, headers, credentials: "same-origin" });
     const text = await res.text();
+    // Never hand data from an old authenticated session to a new one.
+    if (token !== state.token) throw new Error("Session modifiée pendant la requête.");
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
     if (!res.ok) { const error=new Error((data && data.error) || res.statusText);error.status=res.status;throw error; }
@@ -209,6 +213,17 @@
     navigation.reset();
   }
   function showLogin() {
+    state.workspaceReady=false;
+    state.providerCatalog=null;
+    providerRefreshSeq++;
+    startupSeq++;
+    startupFailures.clear();
+    paintStartupStatus();
+    clearPendingAttachments();
+    $("#chat-provider").replaceChildren();
+    $("#chat-model").replaceChildren();
+    $("#connections-list").replaceChildren();
+    for(const id of ["library-list","library-artifacts","artifact-list","project-sources-list","composer-sources"])$("#"+id)?.replaceChildren();
     clearAgenticStatus(); inspectionSeq++; navigation.reset();
     $("#chat-run-inspector").hidden=true; $("#chat-run-inspector-body").textContent="";
     $("#citation-panel").hidden=true; $("#citation-body").textContent="";
@@ -222,20 +237,90 @@
     $("#view-app").hidden = true;
   }
 
+  // Bind resume pointers to the authenticated profile. Legacy pointers are
+  // accepted only on an already authenticated reload, and the server's
+  // conversation list remains the authority before any draft is restored.
+  function bindProfile(profile, {reload=false}={}) {
+    const owner=localStorage.getItem("dm_workspace_owner");
+    const id=String(profile?.id||"");
+    if (!id) throw new Error("Profil de session absent.");
+    if (owner!==id && (owner || !reload)) {
+      for(const key of ["dm_conversation_id","dm_project_id","dm_active_run_id","dm_last_event_seq","dm_provider","dm_model","dm_effort"])
+        localStorage.removeItem(key);
+      state.conversationId=null;state.projectId=null;state.activeRunId=null;
+      state.lastEventSeq=0;state.lastProvider="";state.lastModel="";state.lastEffort="auto";
+      state.projects=[];state.artifacts=[];state.activeArtifactId=null;
+      state.activeArtifactVersion=null;state.activeArtifactHash=null;
+      state.temporary=false;clearPendingAttachments();
+      $("#chat-input").value="";
+    }
+    state.profile=profile;
+    localStorage.setItem("dm_workspace_owner",id);
+    state.managedProjectId=null;state.historyProjectId=null;
+  }
+
+  let startupSeq=0, startupBusy=false;
+  const startupFailures=new Map();
+  function paintStartupStatus() {
+    const box=$("#workspace-health");
+    if(!box)return;
+    box.hidden=!startupFailures.size;
+    $("#workspace-health-text").textContent=startupFailures.size
+      ? "Chargement incomplet : "+[...startupFailures.keys()].join(", ")+". Votre session et vos brouillons sont conservés."
+      : "";
+    $("#workspace-retry").disabled=startupBusy;
+  }
+  async function loadWorkspace() {
+    if(startupBusy || !state.token)return;
+    const token=state.token, seq=++startupSeq;
+    const current=()=>token===state.token&&seq===startupSeq;
+    startupBusy=true;paintStartupStatus();
+    try {
+      if(!state.workspaceReady) {
+        try {
+          await bootstrapWorkspace();
+          if(!current())return;
+          state.workspaceReady=true;
+          startupFailures.delete("conversation");
+        } catch(ex) {
+          if(current()){startupFailures.set("conversation",true);paintStartupStatus();}
+          return;
+        }
+      }
+      const tasks=[
+        ["catalogue",refreshProviders],
+        ["bibliothèque",refreshLibrary],
+        ["canvas",refreshArtifacts],
+        ["capacités",refreshCapabilities],
+        ["prompts",loadPrompts],
+        ["dossiers locaux",refreshLocalFolders],
+        ["connecteurs",refreshRemoteStatus],
+      ];
+      // Independent optional panels may fail without invalidating login.
+      // Keep ordered startup to avoid racing preference and canvas hydration.
+      for(const [name,fn] of tasks){
+        if(!current())return;
+        try { await fn(); if(current())startupFailures.delete(name); }
+        catch(ex){if(current())startupFailures.set(name,true);}
+        paintStartupStatus();
+      }
+      if(current()){
+        window.DMPersonal?.threadChanged(true);
+        try{await window.DMMulti?.threadChanged(true);startupFailures.delete("multi-chat");}
+        catch(ex){if(current())startupFailures.set("multi-chat",true);}
+      }
+    } finally {startupBusy=false;if(current())paintStartupStatus();}
+  }
+  $("#workspace-retry").addEventListener("click",loadWorkspace);
+
   async function afterAuth(data) {
     state.token = data.token;
-    state.profile = data.profile;
-    state.managedProjectId=null;state.historyProjectId=null;
+    bindProfile(data.profile);
+    state.workspaceReady=false;
+    startupFailures.clear();
     localStorage.setItem("dm_token", state.token);
     showApp();
-    await bootstrapWorkspace();
-    await refreshProviders();
-    window.DMPersonal?.threadChanged(true);
-    await window.DMMulti?.threadChanged(true);
-    await refreshLibrary();
-    await refreshArtifacts();
-    await refreshCapabilities();
-    await loadPrompts();
+    await loadWorkspace();
   }
 
   async function reattachActiveRun() {
@@ -313,7 +398,7 @@
       }
     }
     if(!conv){
-      conv=await api("/conversations",{method:"POST",json:{title:temporary?"Chat temporaire":"",project_id:temporary?null:(projectId||null),temporary}});
+      conv=await api("/conversations",{method:"POST",json:{title:temporary?"Chat temporaire":"",project_id:temporary||!forceNew?null:(projectId||null),temporary}});
     }
     if(token!==state.token)return;
     const msgs=await api("/conversations/"+conv.id+"/messages");
@@ -592,11 +677,28 @@
     el.appendChild(row);
   }
 
+  let providerRefreshSeq=0;
   async function refreshProviders() {
-    const token = state.token;
-    const data = await api("/providers");
-    if (token !== state.token) return;
+    const token = state.token, seq=++providerRefreshSeq;
+    let data;
+    try {
+      data = await api("/providers");
+    } catch(ex) {
+      if(token!==state.token||seq!==providerRefreshSeq)return;
+      // Preserve the saved identity, not stale selectable transport rows.
+      state.providerCatalog=null;
+      $("#chat-provider").replaceChildren();
+      $("#chat-model").replaceChildren();
+      $("#connections-list").replaceChildren();
+      $("#chat-model-warning").hidden=false;
+      window.DMMulti?.catalogChanged();
+      startupFailures.set("catalogue",true);paintStartupStatus();
+      throw ex;
+    }
+    if (token !== state.token || seq!==providerRefreshSeq) return;
+    if(!data || !Array.isArray(data.providers))throw new Error("Catalogue invalide.");
     state.providerCatalog = data;
+    startupFailures.delete("catalogue");paintStartupStatus();
     const kinds = $("#connection-form select[name=kind]");
     if (kinds && Array.isArray(data.connection_kinds)) {
       const previous = kinds.value;
@@ -1672,9 +1774,11 @@
 
   // Tabs (+ gear → Réglages)
   function activateTab(name) {
-    $$("nav [data-tab], #btn-settings").forEach((b) => b.classList.remove("active"));
-    const btn = document.querySelector(`[data-tab="${name}"]`);
-    if (btn) btn.classList.add("active");
+    $$("nav [data-tab], #btn-settings").forEach((b) => {
+      b.classList.toggle("active",b.dataset.tab===name);
+      if(b.dataset.tab===name)b.setAttribute("aria-current","page");
+      else b.removeAttribute("aria-current");
+    });
     $$("[data-panel]").forEach((p) => {
       p.hidden = p.getAttribute("data-panel") !== name;
     });
@@ -1683,9 +1787,11 @@
     if (name === "missions") window.DMMissions?.open();
     else window.DMMissions?.close();
     if (name === "capabilities") refreshCapabilities();
+    if (name === "library") refreshLibrary().catch(()=>{startupFailures.set("bibliothèque",true);paintStartupStatus();});
+    if (name === "canvas") refreshArtifacts().catch(()=>{startupFailures.set("canvas",true);paintStartupStatus();});
     if (name === "settings") {
       window.DMPersonal?.loadProfile();
-      refreshProviders();
+      refreshProviders().catch(()=>{});
       refreshMemories();
       refreshLocalFolders();
       refreshRemoteStatus();
@@ -1740,6 +1846,7 @@
 
   $("#btn-logout").addEventListener("click", async () => {
     try { await window.DMPersonal?.flush(); await window.DMMulti?.flush(); } catch(ex) { setChatError(ex.message); return; }
+    saveComposerDraft();
     try { await api("/auth/logout", { method: "POST" }); } catch {}
     state.token = "";
     localStorage.removeItem("dm_token");
@@ -1749,6 +1856,7 @@
 
   async function newChat(projectId=null,temporary=false) {
     if(state.sending||state.activeRunId||state.switching){setChatError("Terminez le run avant de changer de fil.");return;}
+    if(!state.workspaceReady){setChatError("Réessayez d’abord le chargement de la conversation.");return;}
     state.switching=true;
     try{
       await window.DMPersonal?.flush();await window.DMMulti?.flush();
@@ -1873,6 +1981,7 @@
     const input = $("#chat-input");
     const content = input.value.trim();
     if (!content || !state.conversationId || state.sending || state.switching || state.activeRunId) return;
+    if (!state.workspaceReady) {setChatError("Conversation non chargée : réessayez le chargement.");return;}
     if (state.uploadInFlight) { setChatError("Import en cours : attendez sa confirmation avant d’envoyer."); return; }
     try { if(await window.DMMulti?.handleSend(content))return; } catch(ex){setChatError(ex.message);return;}
     if(state.sending||state.switching||state.activeRunId)return;
@@ -2573,30 +2682,22 @@
 
   // Boot
   (async () => {
+    if (!state.token) {showLogin();return;}
     try {
-      await loadPubkey();
-      if (state.token) {
-        const me = await api("/auth/me");
-        state.profile = me.profile;
-        showApp();
-        await bootstrapWorkspace();
-        await refreshProjectsRail();
-        await refreshProviders();
-        window.DMPersonal?.threadChanged(true);
-        await window.DMMulti?.threadChanged(true);
-        await refreshLibrary();
-        await refreshArtifacts();
-        await refreshCapabilities();
-        await loadPrompts();
-        await refreshLocalFolders();
-        await refreshRemoteStatus();
-      } else {
-        showLogin();
+      const me = await api("/auth/me");
+      bindProfile(me.profile,{reload:true});
+      showApp();
+      await loadWorkspace();
+    } catch(ex) {
+      // Only an explicit authentication refusal invalidates a saved session.
+      if(ex.status===401||ex.status===403){
+        state.token="";localStorage.removeItem("dm_token");
       }
-    } catch {
-      state.token = "";
-      localStorage.removeItem("dm_token");
       showLogin();
+      $("#login-error").textContent=ex.status===401||ex.status===403
+        ?"Session expirée : reconnectez-vous."
+        :"Session non vérifiée : rechargez la page pour réessayer.";
+      $("#login-error").hidden=false;
     }
   })();
 })();

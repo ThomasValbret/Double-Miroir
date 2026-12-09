@@ -22,6 +22,7 @@ def test_navigation_archive_project_and_draft():
              "created_at": f"2026-01-{i+1:02d}", "last_message_at": f"2026-01-{i+1:02d}"}
             for i in range(12)]
     requests = []
+    failures = set()
     catalog = {"providers": [{"available": True, "provider": "mock-alpha", "model": "fixture"}]}
     def fixture(route):
         req = route.request
@@ -33,6 +34,8 @@ def test_navigation_archive_project_and_draft():
             target = STATIC / path.rsplit("/", 1)[-1]
             return route.fulfill(path=target)
         requests.append((req.method, path))
+        if path in failures:
+            return route.fulfill(status=503,json={"error":"fixture unavailable"})
         data = {}
         if path == "/auth/me":
             data = {"profile": {"id": "owner"}}
@@ -138,5 +141,27 @@ def test_navigation_archive_project_and_draft():
         pw.expect(page.locator("#chat-input")).to_have_value("Fais une recherche approfondie sur : Sujet")
         page.get_by_role("button",name="Recherche approfondie",exact=True).click()
         pw.expect(page.locator("#chat-input")).to_have_value("Sujet")
+        # A failed optional panel must not revoke a valid session or a draft.
+        page.locator("#chat-input").fill("Brouillon à préserver")
+        failures.update({"/attachments","/providers"})
+        page.reload()
+        pw.expect(page.locator("#workspace-health")).to_be_visible()
+        pw.expect(page.locator("#workspace-health-text")).to_contain_text("bibliothèque")
+        pw.expect(page.locator("#view-app")).to_be_visible()
+        pw.expect(page.locator("#view-login")).to_be_hidden()
+        pw.expect(page.locator("#chat-input")).to_have_value("Brouillon à préserver")
+        pw.expect(page.locator("#chat-provider")).to_have_value("")
+        assert page.evaluate("localStorage.getItem('dm_token')")=="fixture"
+        before=list(requests)
+        page.locator("#btn-send-chat").click()
+        pw.expect(page.locator("#chat-error")).to_contain_text("Choisir explicitement")
+        assert not any(method=="POST" and path.endswith("/messages") for method,path in requests[len(before):])
+        failures.clear()
+        pw.expect(page.locator("#workspace-retry")).to_be_enabled()
+        page.locator("#workspace-retry").click()
+        pw.expect(page.locator("#workspace-health")).to_be_hidden()
+        pw.expect(page.locator("#chat-provider")).to_have_value("mock-beta::replacement")
+        pw.expect(page.locator("#chat-input")).to_have_value("Brouillon à préserver")
+        assert ("POST", "/conversations") not in requests
         assert not errors, errors
         browser.close()

@@ -572,3 +572,9 @@ button:disabled { opacity:.5; cursor:not-allowed; }
   .composer-controls #btn-send-chat { flex:1 1 100%; margin:0; }
   .composer-attach input[type="file"] { flex:1 1 55%; max-width:100%; min-width:0; }
 }
+
+/* UX-5: explicit partial-startup status and focus for native controls. */
+.workspace-health { display:flex; flex-wrap:wrap; align-items:center; gap:.6rem; padding:.6rem .8rem; border:1px solid var(--line); border-radius:10px; margin:.6rem 0; }
+.workspace-health[hidden] {display:none;}
+.workspace-health p { flex:1 1 16rem; margin:0; overflow-wrap:anywhere; }
+button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible, a:focus-visible { outline:2px solid currentColor; outline-offset:2px; }
