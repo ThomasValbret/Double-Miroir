@@ -170,6 +170,14 @@ def normalize_usage(
 
 
 def estimate_cost_usd(usage: NormalizedUsage, *, cost_per_1k: float = 0.0) -> float | None:
+    if usage.provider == "ollama-cloud":
+        from double_miroir.adapters.providers.ollama_cloud import rates
+        price = rates(usage.model)
+        out = usage.billable_output_tokens()
+        if price is None or usage.input_tokens is None or out is None:
+            return None
+        # Peak-rate estimate, no assumed cache/off-peak discount.
+        return (usage.input_tokens * price[0] + out * price[1]) / 1000000
     if usage.provider == "allmodels":
         # The rate used for admission is an enforced ceiling, not a tariff.
         # Until the provider returns a verified cost, keep actual cost unknown.
