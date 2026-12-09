@@ -43,7 +43,11 @@ def discover_models(connections: ConnectionService, connection_id: UUID, actor: 
         headers["Authorization"] = "Bearer " + provider.api_key
     endpoint = base.rstrip("/") + ("/v1/models" if conn.kind == "anthropic" and
                                     not url.path.rstrip("/").endswith("/v1") else "/models")
+    if conn.kind == "allmodels":
+        from double_miroir.adapters.providers.allmodels import CATALOG_URL
+        endpoint = CATALOG_URL + "/models"
     models: set[str] = set()
+    model_details = {}
     params: dict[str, str] = {}
     seen: set[str] = set()
     truncated = False
@@ -84,6 +88,8 @@ def discover_models(connections: ConnectionService, connection_id: UUID, actor: 
                         if not MODEL_RE.fullmatch(ident):
                             continue
                     models.add(ident)
+                    if conn.kind == "allmodels":
+                        model_details[ident] = allmodels_price_details(row)
                 if len(models) >= MAX_MODELS:
                     truncated = True
                     break
@@ -115,8 +121,33 @@ def discover_models(connections: ConnectionService, connection_id: UUID, actor: 
     if not current.enabled or current.revision != conn.revision:
         raise DomainError("Connexion modifiée pendant la découverte ; recommencer.")
     return {"connection_id": str(conn.id), "revision": conn.revision,
-            "models": sorted(models), "truncated": truncated,
+            "models": sorted(models), "model_details": model_details, "truncated": truncated,
             "inference_verified": False}
+
+
+def allmodels_price_details(row: dict) -> dict:
+    """OpenRouter-format pricing is USD per token; expose USD per million.
+    Absent/non-numeric prices stay unknown, never zero by default.
+    """
+    from decimal import Decimal, InvalidOperation
+    pricing = row.get("pricing")
+    pricing = pricing if isinstance(pricing, dict) else {}
+    def million(key):
+        raw = pricing.get(key)
+        if isinstance(raw, bool) or raw is None:
+            return None
+        try:
+            number = Decimal(str(raw)) * 1000000
+            return float(number) if number.is_finite() and 0 <= number <= 1000000 else None
+        except (InvalidOperation, ValueError, OverflowError):
+            return None
+    def positive_int(key):
+        val = row.get(key)
+        return val if type(val) is int and val > 0 else None
+    return {"prompt_usd_per_million": million("prompt"),
+            "completion_usd_per_million": million("completion"),
+            "context_length": positive_int("context_length"),
+            "max_completion_tokens": positive_int("max_completion_tokens")}
 
 
 def discover_allmodels_routes(connections: ConnectionService, connection_id: UUID,
@@ -152,16 +183,25 @@ def discover_allmodels_routes(connections: ConnectionService, connection_id: UUI
         if not isinstance(rows, list):
             raise ValueError("invalid endpoint list")
         routes = set()
+        details = []
         for row in rows[:MAX_MODELS]:
             if not isinstance(row, dict):
                 continue
             # IDs only: a display name is not necessarily a route ID.
-            ident = row.get("provider_id") or row.get("provider")
+            ident = row.get("provider_id") or row.get("provider_slug") or row.get("provider")
             if isinstance(ident, dict):
                 ident = ident.get("id")
             if (isinstance(ident, str) and len(ident) <= 160 and
                     ROUTE_RE.fullmatch(ident) and "::" not in ident):
                 routes.add(ident)
+                details.append({"provider_id": ident, **allmodels_price_details(row)})
+            else:
+                # Still expose the announced price; do not turn a display
+                # name into an unverified routing identifier.
+                name = row.get("provider_name") or row.get("name")
+                if isinstance(name, str) and len(name) <= 160:
+                    details.append({"provider_id": None, "provider_name": name,
+                                    **allmodels_price_details(row)})
     except (httpx.HTTPError, ValueError, TypeError):
         raise DomainError("Catalogue de routes AllModels inaccessible ou invalide.") from None
     finally:
@@ -170,5 +210,6 @@ def discover_allmodels_routes(connections: ConnectionService, connection_id: UUI
     current = connections.require_owner(connection_id, profile_id=actor, allow_shared=True)
     if not current.enabled or current.revision != conn.revision:
         raise DomainError("Connexion modifiée pendant la découverte ; recommencer.")
-    return {"model": model, "providers": sorted(routes), "revision": conn.revision,
-            "truncated": len(rows) > MAX_MODELS, "inference_verified": False}
+    return {"model": model, "providers": sorted(routes), "routes": details,
+            "revision": conn.revision, "truncated": len(rows) > MAX_MODELS,
+            "inference_verified": False}

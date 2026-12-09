@@ -74,3 +74,38 @@ def test_allmodels_public_routes_no_secret_no_write():
     assert result["providers"]==["host-a","host-b"]
     assert service.get(conn.id).revision==conn.revision
     assert service.get(conn.id).models==["author/model"]
+
+
+def test_price_policy_survives_identity_and_bounds_both_wires():
+    from double_miroir.adapters.providers.allmodels import price_limits
+    identity="author/model@host-a~0.125~2.5"
+    assert price_limits(identity)==(0.125,2.5)
+    assert routing_body(identity)=={"model":"author/model","provider":{
+        "only":["host-a"],"allow_fallbacks":False,
+        "max_price":{"prompt":0.125,"completion":2.5}}}
+    assert allmodels_pack(identity).cost_per_1k_tokens_usd==0.0025
+    assert routing_body("author/model~1~3")["provider"]["sort"]=="price"
+    for invalid in ["author/model~1", "author/model~-1~2", "author/model~NaN~2","author/model~0~0"]:
+        with pytest.raises(DomainError):
+            routing_body(invalid)
+
+
+def test_allmodels_rich_catalog_lists_all_models_with_prices_without_key():
+    from double_miroir.app.connections.discovery import discover_models
+    service=ConnectionService()
+    owner=uuid4()
+    conn=service.add(kind="allmodels",api_key="fixture-secret",profile_id=owner)
+    def handler(req):
+        assert str(req.url)=="https://api.allmodels.io/or/models"
+        assert "authorization" not in req.headers
+        return httpx.Response(200,json={"data":[
+            {"id":"a/first","pricing":{"prompt":"0.00000012","completion":"0.00000045"},"context_length":1000000},
+            {"id":"b/second","pricing":{"prompt":"invalid"}},
+        ]})
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result=discover_models(service,conn.id,owner,client=client)
+    assert result["models"]==["a/first","b/second"]
+    assert result["model_details"]["a/first"]["prompt_usd_per_million"]==0.12
+    assert result["model_details"]["a/first"]["completion_usd_per_million"]==0.45
+    assert result["model_details"]["b/second"]["prompt_usd_per_million"] is None
+    assert service.get(conn.id).revision==conn.revision
