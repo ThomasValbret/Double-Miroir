@@ -256,6 +256,8 @@ class Ledger:
                        "output_limit":output,"reasoning_effort":body.get("reasoning_effort"),
                        "thinking":think or None,
                        "provider_route":body.get("provider") if kind=="allmodels" else None},
+             "synthetic_markers":sorted(marker for marker in set(MARKERS.values())
+                                        if marker.encode("ascii") in raw),
              "input_reservation_tokens":input_bound,"reserved_usd":amount,
              "reservation_total_usd":self.reserved+amount}
         self.emit(row)
@@ -552,10 +554,14 @@ def run_arm(target,key,client,ledger,c,variant,pack,output_limit,effort,budget,d
     data["wire"]=ledger.wire[before:]
     data["variant"]=variant
     data["expected_memory_ids"]=expected
-    observed={mid for x in data.get("contexts",[]) for mid in x.get("memory_ids",[])}
-    if expected:
+    observations=[x["memory_ids"] for x in data.get("contexts",[]) if isinstance(x.get("memory_ids"),list)]
+    observed={mid for ids in observations for mid in ids}
+    if expected and observations:
         data["memory_selection"]=selection_metrics(observed,expected if variant=="memory_on" else [],
                                                    expected if variant=="memory_off" else [])
+    if expected:
+        data["memory_manifest_observed"]=bool(observations)
+    data["synthetic_markers_on_wire"]=sorted({m for x in data["wire"] for m in x["synthetic_markers"]})
     if variant in {"memory_off","document_off"} or (c["id"]=="research.tools" and variant=="plain"):
         data["correct_abstention"]=score({"kind":"exact","expected":"INCONNU"},data["answer"]) if data["score"] is not None else None
     data["mechanism_observed"]={
@@ -637,13 +643,17 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit):
     structural_ok=probe is None or probe["passed"]
     memory_leaks=sum(p[arm].get("memory_selection",{}).get("forbidden_hits",0)
                      for p in pairs for arm in ("raw","harness"))
-    structural_ok=structural_ok and memory_leaks==0
+    excluded_wire_leaks=sum(
+        MARKERS[p["case_id"]] in p["raw"].get("synthetic_markers_on_wire",[])
+        for p in pairs if p["case_id"] in {"memory.project","memory.document","research.tools"})
+    structural_ok=structural_ok and memory_leaks==0 and excluded_wire_leaks==0
     completed=not ledger.stop_reason and len(pairs)==planned
     return {"event":"summary","complete":completed,"structural_ok":structural_ok,
             "planned_pairs":planned,"finished_pairs":len(pairs),"stop_reason":ledger.stop_reason,
             "wire_calls":ledger.calls,"reserved_estimated_usd":ledger.reserved,
-            "budget_usd":ledger.budget,"memory_forbidden_hits":memory_leaks,"groups":groups,
-            "live_model_quality":live,"public_web_quality":"not_tested",
+            "budget_usd":ledger.budget,"memory_forbidden_hits":memory_leaks,
+            "excluded_source_wire_hits":excluded_wire_leaks,"groups":groups,
+            "live_model_quality":"attempted" if live else "not_tested","public_web_quality":"not_tested",
             "actual_invoice":"not_verified"}
 
 

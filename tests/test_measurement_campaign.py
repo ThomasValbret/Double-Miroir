@@ -77,8 +77,12 @@ def test_campaign_fixture_all_stages(tmp_path):
     assert result["complete"] and result["structural_ok"],result
     assert result["finished_pairs"]==14
     groups=result["groups"]
-    assert groups["fixture/paired/raw__plain"]["eligible_pairs"]==8
+    assert groups["fixture/paired/raw__plain"]["eligible_pairs"]==8, [
+        (r["case_id"],r["variant"],r["result"]) for r in records
+        if r["event"]=="arm_finished" and r["stage"]=="paired"]
     assert groups["fixture/paired/raw__plain"]["harness_passes"]==8
     assert groups["fixture/cognition/plain__cognitive"]["mechanism_activation"]["cognitive"]==1
-    assert groups["fixture/research/plain__research"]["mechanism_activation"]["research"]==1
+    assert groups["fixture/research/plain__research"]["mechanism_activation"]["research"]==1, [
+        r for r in records if r["event"]=="pair_finished" and r["stage"]=="research"]
+    assert result["excluded_source_wire_hits"]==0
     assert result["wire_calls"]==sum(r["event"]=="wire_reserved" for r in records)

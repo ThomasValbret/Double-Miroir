@@ -204,9 +204,11 @@ def harness_arm(svc, profile, connection, case, *, model=MODEL, effort="auto",
             "body_chars":manifest.get("body_chars"),"input_estimate":gen.get("input_tokens"),
             "output_limit":gen.get("effective_ceiling",gen.get("output_tokens")),
             "window":gen.get("window"),"measure_quality":gen.get("measure_quality"),
-            "memory_ids":[str(b["memory_id"]) for b in manifest.get("blocks",[])
-                          if isinstance(b,dict) and b.get("memory_id")],
-            "memory_blocks":sum(1 for b in manifest.get("blocks",[]) if isinstance(b,dict) and b.get("bucket")=="memory")})
+            # The journal's initial manifest contains a count, not the
+            # full private block list. Rebudget receipts omit memory IDs.
+            "memory_ids":[str(mid) for mid in manifest["memory_ids"]]
+                          if isinstance(manifest.get("memory_ids"),list) else None,
+            "memory_blocks":e.payload.get("memory_hits")})
     terminal=run.state.value if run is not None else None
     status=("failed" if error or terminal=="FAILED" else "complete"
             if run is not None and run.state is RunState.COMPLETE and run.assistant_message_id
