@@ -54,7 +54,8 @@ include = ["src", "db/migrations", "sandbox/images", "evals", "README.md", "pypr
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+# Repository-local evaluation modules are not installed as top-level packages.
+pythonpath = ["src", "."]
 
 [tool.ruff]
 line-length = 100

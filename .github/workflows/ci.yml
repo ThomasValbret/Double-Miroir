@@ -75,6 +75,17 @@ jobs:
         run: pytest -q
       - name: Sentinelles acquis 129fac8
         run: pytest -q tests/test_post_129fac8_sentinels.py
+      - name: Paired measurement fixture (no live model)
+        run: |
+          python -m evals.paired --report "$RUNNER_TEMP/paired-fixture.json"
+          python -m evals.paired --missing-usage --report "$RUNNER_TEMP/paired-unknown.json"
+      - name: Upload paired fixture measurement receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paired-measurement-fixture
+          path: ${{ runner.temp }}/paired-*.json
+          if-no-files-found: warn
       - name: Demo CLI
         run: |
           dm demo-run
