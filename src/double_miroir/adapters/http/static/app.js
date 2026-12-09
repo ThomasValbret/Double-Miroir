@@ -12,6 +12,7 @@
     historyProjectId: null,
     currentTitle: "",
     pendingAttachmentIds: [],
+    uploadInFlight: false,
     pendingAttachments: {}, // id → {filename, parse_status, origin}
     artifacts: [],
     activeArtifactId: null,
@@ -780,6 +781,54 @@
             select.setAttribute("aria-label", "Modèles découverts");
             for (const model of result.models) select.add(new Option(model, model));
             discovery.appendChild(select);
+            if (c.kind === "allmodels") {
+              const routeBtn = document.createElement("button");
+              routeBtn.type = "button";
+              routeBtn.textContent = "Choisir le fournisseur du modèle";
+              const routeBox = document.createElement("div");
+              routeBox.className = "stack";
+              routeBtn.addEventListener("click", async () => {
+                if (select.selectedOptions.length !== 1) {
+                  routeBox.textContent = "Sélectionnez un seul modèle.";
+                  return;
+                }
+                const model = select.value;
+                routeBtn.disabled = true;
+                routeBox.textContent = "Lecture des routes…";
+                try {
+                  const routes = await api(`/connections/${c.id}/discover-routes`, {method:"POST",json:{model}});
+                  if (!card.isConnected || state.token !== token) return;
+                  routeBox.replaceChildren();
+                  const pick = document.createElement("select");
+                  pick.setAttribute("aria-label","Fournisseur AllModels");
+                  pick.add(new Option("Automatique (repli autorisé)",""));
+                  for (const id of routes.providers) pick.add(new Option(id,id));
+                  const manual = document.createElement("input");
+                  manual.placeholder = "Ou ID exact du fournisseur (documentation)";
+                  manual.setAttribute("aria-label","ID fournisseur AllModels");
+                  const save = document.createElement("button");
+                  save.type = "button";
+                  save.textContent = "Ajouter cette route";
+                  const note = document.createElement("p");
+                  note.className = "hint";
+                  note.textContent = "Un fournisseur explicite interdit le repli. Plafond de route : 10 $/million de tokens en entrée et en sortie. Aucun test d’inférence effectué.";
+                  save.addEventListener("click",async()=>{
+                    save.disabled = true;
+                    const id = manual.value.trim() || pick.value;
+                    try {
+                      await api(`/connections/${c.id}`,{method:"PATCH",json:{
+                        models:[...new Set([...(c.models||[]),model+(id?"@"+id:"")])],
+                        expected_revision:routes.revision}});
+                      await refreshProviders();
+                    } catch(ex) { note.textContent=String(ex.message||ex);save.disabled=false; }
+                  });
+                  routeBox.append(pick,manual,save,note);
+                } catch(ex) {
+                  routeBox.textContent=String(ex.message||ex)+" — utilisez Modifier et auteur/modèle@fournisseur pour une route manuelle.";
+                } finally {routeBtn.disabled=false;}
+              });
+              discovery.append(routeBtn,routeBox);
+            }
             const add = document.createElement("button");
             add.type = "button";
             add.textContent = "Ajouter les modèles sélectionnés";
@@ -1705,16 +1754,26 @@
   $("#thread-ceiling")?.addEventListener("change", syncCeilingCustomVisibility);
 
   function autosizeChatInput() {
+    updateComposerMode();
     const input = $("#chat-input");
     if (!input || input.tagName !== "TEXTAREA") return;
     input.style.height = "auto";
     input.style.height = `${Math.min(input.scrollHeight, 192)}px`;
   }
 
+  function updateComposerMode() {
+    const input = $("#chat-input");
+    if (!input) return;
+    for (const b of $$("[data-research-prefix]"))
+      b.setAttribute("aria-pressed", String(input.value.startsWith(b.dataset.researchPrefix)));
+  }
   $$("[data-research-prefix]").forEach(b => b.addEventListener("click", () => {
     const input = $("#chat-input");
-    if (!input.value.startsWith(b.dataset.researchPrefix)) input.value = b.dataset.researchPrefix + input.value;
-    autosizeChatInput(); saveComposerDraft(); input.focus();
+    const previous = Array.from($$("[data-research-prefix]"), x=>x.dataset.researchPrefix)
+      .find(prefix=>input.value.startsWith(prefix));
+    const text = previous ? input.value.slice(previous.length) : input.value;
+    input.value = previous === b.dataset.researchPrefix ? text : b.dataset.researchPrefix + text;
+    autosizeChatInput(); updateComposerMode(); saveComposerDraft(); input.focus();
   }));
   for(const id of ["btn-toggle-projects","history-projects"])$("#"+id).addEventListener("click",()=>activateTab("projects"));
   $("#projects-back").addEventListener("click",()=>activateTab("overview"));
@@ -1726,6 +1785,7 @@
   });
   $("#chat-input")?.addEventListener("input", () => {
     autosizeChatInput();
+    updateComposerMode();
     saveComposerDraft();
   });
   $("#chat-input")?.addEventListener("keydown", (ev) => {
@@ -1740,6 +1800,7 @@
     const input = $("#chat-input");
     const content = input.value.trim();
     if (!content || !state.conversationId || state.sending || state.switching || state.activeRunId) return;
+    if (state.uploadInFlight) { setChatError("Import en cours : attendez sa confirmation avant d’envoyer."); return; }
     try { if(await window.DMMulti?.handleSend(content))return; } catch(ex){setChatError(ex.message);return;}
     if(state.sending||state.switching||state.activeRunId)return;
     let max_output_tokens;
@@ -1816,40 +1877,35 @@
   });
 
   $("#btn-composer-upload")?.addEventListener("click", async () => {
-    const input = $("#composer-files");
-    if (!input?.files?.length) return;
-    const fd = new FormData();
-    for (const file of input.files) fd.append("file", file);
-    if (state.projectId) fd.set("project_id", state.projectId);
-    const res = await fetch("/attachments", {
-      method: "POST",
-      headers: state.token ? { Authorization: `Bearer ${state.token}` } : {},
-      body: fd,
-      credentials: "same-origin",
-    });
-    if (!res.ok) {
-      setChatError(await res.text());
-      return;
-    }
-    const data = await res.json();
-    const rows = data.attachments || (data.id ? [data] : []);
-    for (const a of rows) {
-      if (a.id && !state.pendingAttachmentIds.includes(a.id)) {
-        state.pendingAttachmentIds.push(a.id);
+    const input = $("#composer-files"), button = $("#btn-composer-upload");
+    if (!input?.files?.length || state.uploadInFlight || state.sending || state.switching || state.activeRunId) return;
+    const token=state.token, conversation=state.conversationId, project=state.projectId;
+    const sameScope=()=>token===state.token && conversation===state.conversationId && project===state.projectId;
+    const fd=new FormData();
+    for(const file of input.files)fd.append("file",file);
+    if(project)fd.set("project_id",project);
+    state.uploadInFlight=true;button.disabled=true;input.disabled=true;
+    $("#composer-attach-status").textContent="Import en cours…";
+    try {
+      const res=await fetch("/attachments",{method:"POST",headers:token?{Authorization:`Bearer ${token}`}:{},body:fd,credentials:"same-origin"});
+      if(!res.ok)throw new Error(await res.text());
+      const data=await res.json();
+      // The upload is durable, but a late receipt must never attach to a
+      // different conversation/project or a newly authenticated account.
+      if(!sameScope())return;
+      for(const a of data.attachments||(data.id?[data]:[])){
+        if(a.id&&!state.pendingAttachmentIds.includes(a.id))state.pendingAttachmentIds.push(a.id);
+        if(a.id)state.pendingAttachments[a.id]={filename:a.filename||a.id.slice(0,8),
+          parse_status:a.parse_status||"ok",origin:attachmentOriginLabel(a)};
       }
-      if (a.id) {
-        state.pendingAttachments[a.id] = {
-          filename: a.filename || a.id.slice(0, 8),
-          parse_status: a.parse_status || "ok",
-          origin: attachmentOriginLabel(a),
-        };
-      }
+      input.value="";
+      await refreshProjectSources();await refreshComposerSources();await refreshLibrary();
+    }catch(ex){if(sameScope())setChatError(String(ex.message||ex));}
+    finally{
+      state.uploadInFlight=false;button.disabled=false;input.disabled=false;
+      if(!sameScope())input.value="";
+      renderPendingAttachments();
     }
-    renderPendingAttachments();
-    input.value = "";
-    await refreshProjectSources();
-    await refreshComposerSources();
-    await refreshLibrary();
   });
 
   $("#rail-close")?.addEventListener("click", hideRail);

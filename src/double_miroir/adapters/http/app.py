@@ -521,6 +521,25 @@ def create_app(service: ConversationService | None = None) -> Starlette:
             return _json_error(exc, 400)
         return JSONResponse(result)
 
+    async def discover_connection_routes(request: Request) -> Response:
+        from starlette.concurrency import run_in_threadpool
+        from double_miroir.app.connections.discovery import discover_allmodels_routes
+        try:
+            sess = _require_session(request, svc)
+        except DomainError:
+            return _json_error(IsolationError("authentication required"), 401)
+        try:
+            body = await request.json()
+            result = await run_in_threadpool(discover_allmodels_routes, svc.connections,
+                UUID(request.path_params["connection_id"]), sess.profile_id, str(body.get("model") or ""))
+        except IsolationError:
+            return _json_error(IsolationError("connection access denied"), 403)
+        except NotFoundError as exc:
+            return _json_error(exc, 404)
+        except (ValueError, AttributeError, DomainError) as exc:
+            return _json_error(exc, 400)
+        return JSONResponse(result)
+
     async def create_connection(request: Request) -> Response:
         try:
             sess = _require_session(request, svc)
@@ -2894,6 +2913,7 @@ def create_app(service: ConversationService | None = None) -> Starlette:
         Route("/connections", create_connection, methods=["POST"]),
         Route("/connections/{connection_id}", update_connection, methods=["PATCH"]),
         Route("/connections/{connection_id}/discover-models", discover_connection_models, methods=["POST"]),
+        Route("/connections/{connection_id}/discover-routes", discover_connection_routes, methods=["POST"]),
         Route(
             "/connections/{connection_id}/renew-key",
             renew_connection_key,

@@ -170,6 +170,10 @@ def normalize_usage(
 
 
 def estimate_cost_usd(usage: NormalizedUsage, *, cost_per_1k: float = 0.0) -> float | None:
+    if usage.provider == "allmodels":
+        # The rate used for admission is an enforced ceiling, not a tariff.
+        # Until the provider returns a verified cost, keep actual cost unknown.
+        return None
     if not isfinite(cost_per_1k) or cost_per_1k < 0:
         return None
     if cost_per_1k == 0:

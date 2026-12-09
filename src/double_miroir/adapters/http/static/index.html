@@ -117,9 +117,9 @@
                   <p class="hint">Le transcript peut contenir des informations rappelées ou tirées de documents lors de cycles précédents. Les outils, fichiers nouveaux et actions externes ne sont pas autorisés.</p>
                 </div>
                 <div class="row composer-modes" aria-label="Type de demande">
-                  <button type="button" class="ghost" data-research-prefix="Recherche sur le web : ">Recherche web</button>
-                  <button type="button" class="ghost" data-research-prefix="Fais une recherche approfondie sur : ">Recherche approfondie</button>
-                  <button type="button" class="ghost" data-research-prefix="Analyse tout le corpus sélectionné : ">Corpus exhaustif</button>
+                  <button type="button" class="ghost" aria-pressed="false" data-research-prefix="Recherche sur le web : ">Recherche web</button>
+                  <button type="button" class="ghost" aria-pressed="false" data-research-prefix="Fais une recherche approfondie sur : ">Recherche approfondie</button>
+                  <button type="button" class="ghost" aria-pressed="false" data-research-prefix="Analyse tout le corpus sélectionné : ">Corpus exhaustif</button>
                 </div>
                 <p id="chat-model-warning" class="error" role="status" hidden>Modèle indisponible : choisissez explicitement une connexion et un modèle avant d’envoyer.</p>
                 <div class="composer-controls row">
@@ -379,12 +379,14 @@
                 <option value="openai-compatible">OpenAI-compatible</option>
                 <option value="ollama">Ollama (local)</option>
                 <option value="gemini">Gemini</option>
+                <option value="allmodels">AllModels</option>
               </select>
             </label>
             <label>Libellé <input name="label" placeholder="Mon OpenAI" /></label>
             <label>Clé API <input name="api_key" type="password" autocomplete="off" /></label>
             <label>Base URL <input name="base_url" placeholder="https://… ou http://localhost" /></label>
             <label>Modèles (virgules) <input name="models" placeholder="gpt-4o, gpt-4o-mini" /></label>
+            <p class="hint">AllModels : URL officielle automatique, modèle auteur/modèle ou auteur/modèle@fournisseur pour une route stricte. Découverte disponible après enregistrement.</p>
             <button type="submit">Enregistrer</button>
           </form>
           <p id="provider-test-result" class="hint" hidden></p>
