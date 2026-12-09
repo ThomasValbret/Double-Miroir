@@ -41,6 +41,10 @@ def test_postgres_run_diagnostics_owner_only_and_no_executor(monkeypatch,tmp_pat
     assert row["run_id"]==str(run.id) and row["state"]=="COMPLETE"
     assert row["contexts"] and row["usage"]
     assert row["contexts"][0]["generation"]["output_tokens"]<=256
+    assert row["contexts"][0]["kind"]=="initial"
+    assert row["contexts"][0]["breakdown"]["content_chars"]>=0
+    assert row["context_count"]>=len(row["contexts"])
+    assert row["truncated"]["contexts"] is False
     assert any(e.get("strategy")=="direct" for e in row["trace"])
     assert "PRIVATE_DIAGNOSTIC_SENTINEL" not in response.text
     _,other_token=account()
@@ -166,6 +170,11 @@ def test_browser_offline_login_render_and_scope(monkeypatch,tmp_path,complete_us
             assert not page.evaluate("window.injected")
             page.get_by_role("button",name="Diagnostic du tour",exact=True).click()
             expect(page.locator("#chat-run-inspector-body")).to_contain_text("Contexte initial")
+            page.locator("#chat-run-inspector-filter").select_option("calls")
+            expect(page.locator("#chat-run-inspector-body")).to_contain_text("Appels enregistrés")
+            expect(page.locator("#chat-run-inspector-body")).not_to_contain_text("Contexte initial")
+            page.locator("#chat-run-inspector-filter").select_option("trace")
+            expect(page.locator("#chat-run-inspector-body")).to_contain_text("Décisions et outils")
             assert len(calls)==1
             assert "UI_SYSTEM_SENTINEL" in str(calls[0]) and "UI_BIO_SENTINEL" in str(calls[0])
             # The mobile diagnostic drawer intentionally blocks background clicks.

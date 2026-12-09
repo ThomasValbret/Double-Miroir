@@ -168,6 +168,15 @@
               </aside>
               <aside id="chat-run-inspector" class="citation-panel" hidden>
                 <div class="row"><strong>Diagnostic du tour</strong><button type="button" class="ghost" id="chat-run-inspector-close">Fermer</button></div>
+                <label>Afficher
+                  <select id="chat-run-inspector-filter">
+                    <option value="all">Tout</option>
+                    <option value="context">Construction du contexte</option>
+                    <option value="calls">Appels et consommation</option>
+                    <option value="trace">Décisions et outils</option>
+                  </select>
+                </label>
+                <p class="hint" id="chat-run-inspector-scope">Reçus enregistrés, sans contenu des prompts ni des outils.</p>
                 <pre id="chat-run-inspector-body" class="code-view"></pre>
               </aside>
             <aside id="chat-advanced" class="canvas-rail advanced-chat" hidden>
@@ -380,6 +389,7 @@
                 <option value="ollama">Ollama (local)</option>
                 <option value="gemini">Gemini</option>
                 <option value="allmodels">AllModels</option>
+                <option value="ollama-cloud">Ollama Cloud (API distante)</option>
               </select>
             </label>
             <label>Libellé <input name="label" placeholder="Mon OpenAI" /></label>
