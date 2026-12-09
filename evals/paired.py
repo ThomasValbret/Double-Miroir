@@ -166,7 +166,7 @@ def raw_arm(provider, case, *, output_limit=OUTPUT_LIMIT, temperature=TEMPERATUR
 
 def harness_arm(svc, profile, connection, case, *, model=MODEL, effort="auto",
                 output_limit=OUTPUT_LIMIT, max_cost=MAX_COST, max_steps=MAX_STEPS,
-                duration=60, conversation=None):
+                duration=60, conversation=None, attachment_ids=None):
     # Fresh conversation, real admission, executor, context and durable-event
     # shape. No direct calls to private synthesis functions.
     conv=conversation or svc.create_conversation(profile_id=profile.id, title="Paired measurement")
@@ -174,13 +174,14 @@ def harness_arm(svc, profile, connection, case, *, model=MODEL, effort="auto",
     ttft=None
     run=None
     answer=""
+    msg=None
     error=None
     try:
         run,_=svc.send_message(actor=profile.id,conversation_id=conv.id,
             content=case["prompt"],provider=connection.kind,model=model,
             connection_id=connection.id,effort=effort,max_output_tokens=output_limit,
             budget=Budget(max_steps=max_steps,max_cost_usd=max_cost,max_duration_seconds=duration),
-            start_executor=False)
+            start_executor=False,attachment_ids=attachment_ids)
         for event in svc.stream_run(run.id):
             if ttft is None and event.event_type=="message.token" and event.payload.get("text"):
                 ttft=elapsed(start)
@@ -219,9 +220,16 @@ def harness_arm(svc, profile, connection, case, *, model=MODEL, effort="auto",
                             for e in events if e.event_type=="cognition.pass_finished"],
          "research_calls":sum(1 for e in events if e.event_type=="run.call_record"
                               and str(e.payload.get("phase","")).startswith("research")),
+         "citation_count":len(msg.citation_refs or []) if msg is not None else 0,
          "tool_receipts":[{"tool":e.payload.get("tool"),"ok":e.payload.get("ok"),
                            "refused":e.payload.get("refused")} for e in events
-                           if e.event_type=="tool.observation"]})
+                           if e.event_type=="tool.observation"],
+         "research_receipts":[{"ok":e.payload.get("ok"),
+                 "stop_reason":(e.payload.get("output") or {}).get("stop_reason"),
+                 "coverage":(e.payload.get("output") or {}).get("coverage"),
+                 "queries":(e.payload.get("output") or {}).get("query_summary")}
+             for e in events if e.event_type=="tool.observation"
+             and e.payload.get("tool")=="research.deep" and isinstance(e.payload.get("output"),dict)]})
 
 
 @contextmanager

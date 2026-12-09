@@ -1,0 +1,84 @@
+"""Campaign protocol witnesses; no actual supplier or production DB."""
+import json
+from types import SimpleNamespace
+import httpx
+import pytest
+from evals.campaign import (FIXTURE, GuardedTransport, Ledger, LimitReached, load_targets,
+    memory_probe, run_campaign, isolated_environment, settings_match, fixture_reply)
+from double_miroir.cli import build_parser
+
+
+def test_cli_plan_and_report_commands(tmp_path,capsys):
+    parser=build_parser()
+    args=parser.parse_args(["evals","campaign","--plan","--repeats","1"])
+    assert args.func(args)==0
+    plan=json.loads(capsys.readouterr().out)
+    assert plan["planned_pairs"]==14 and len(plan["stages"])==4
+    path=tmp_path/"interrupted.jsonl"
+    path.write_text('{"event":"start"}\n')
+    args=parser.parse_args(["evals","report",str(path)])
+    assert args.func(args)==2
+
+
+def test_config_refuses_unpinned_allmodels_and_missing_price(tmp_path):
+    p=tmp_path/"config.json"
+    target={"id":"route","provider":"allmodels","model":"author/model","key_env":"TEST_KEY",
+            "input_usd_per_million":1,"output_usd_per_million":2}
+    p.write_text(json.dumps({"targets":[target]}))
+    with pytest.raises(ValueError):
+        load_targets(p)
+    target["model"]="author/model@host~1~2"
+    p.write_text(json.dumps({"targets":[target]}))
+    assert load_targets(p)[0].model==target["model"]
+
+
+def test_global_guard_reserves_before_request_and_never_redirects():
+    emitted=[]
+    hits=[]
+    ledger=Ledger(emitted.append,max_calls=1,budget=1,deadline=60,output_limit=512)
+    def handler(req):
+        assert emitted[-1]["event"]=="wire_reserved"
+        hits.append(req.url.path)
+        return httpx.Response(200,json={"ok":True})
+    base=FIXTURE.base_url
+    with httpx.Client(transport=GuardedTransport(ledger,FIXTURE,base,httpx.MockTransport(handler))) as c:
+        payload={"model":FIXTURE.model,"stream":True,"max_tokens":256,"messages":[]}
+        assert c.post(base+"/chat/completions",json=payload).status_code==200
+        with pytest.raises(LimitReached):
+            c.post(base+"/chat/completions",json=payload)
+    assert hits==["/v1/chat/completions"] and ledger.calls==1
+    assert ledger.stop_reason=="request_limit"
+
+
+def test_guard_refuses_model_and_budget_before_network():
+    for model,budget,reason in [("other",1,"model_changed"),(FIXTURE.model,0,"estimated_budget_limit")]:
+        ledger=Ledger(lambda r:None,max_calls=10,budget=budget,deadline=60,output_limit=512)
+        with httpx.Client(transport=GuardedTransport(ledger,FIXTURE,FIXTURE.base_url,
+                httpx.MockTransport(lambda req:pytest.fail("request escaped guard")))) as c:
+            with pytest.raises(LimitReached):
+                c.post(FIXTURE.base_url+"/chat/completions",json={"model":model,"max_tokens":256})
+        assert ledger.calls==0 and ledger.stop_reason==reason
+
+
+def test_memory_probe():
+    with isolated_environment():
+        row=memory_probe()
+    assert row["passed"],row
+    assert row["context"]["recall"]==1 and row["context"]["forbidden_hits"]==0
+
+
+def test_campaign_fixture_all_stages(tmp_path):
+    records=[]
+    ledger=Ledger(records.append,max_calls=100,budget=100,deadline=120,output_limit=1024)
+    with isolated_environment():
+        result=run_campaign([FIXTURE],{"fixture":"fixture-only"},ledger,
+            stages=["paired","memory","cognition","research"],repeats=1,output_limit=1024,
+            live=False,emit=records.append)
+    assert result["complete"] and result["structural_ok"],result
+    assert result["finished_pairs"]==14
+    groups=result["groups"]
+    assert groups["fixture/paired/raw__plain"]["eligible_pairs"]==8
+    assert groups["fixture/paired/raw__plain"]["harness_passes"]==8
+    assert groups["fixture/cognition/plain__cognitive"]["mechanism_activation"]["cognitive"]==1
+    assert groups["fixture/research/plain__research"]["mechanism_activation"]["research"]==1
+    assert result["wire_calls"]==sum(r["event"]=="wire_reserved" for r in records)
