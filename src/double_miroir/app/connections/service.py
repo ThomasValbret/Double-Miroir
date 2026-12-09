@@ -197,6 +197,11 @@ def effective_capabilities(
 def validate_endpoint_policy(*, kind: str, base_url: str) -> None:
     """Explicit custom-endpoint policy (Lot 2)."""
     url = (base_url or "").strip()
+    if kind == "allmodels":
+        from double_miroir.adapters.providers.allmodels import BASE_URL
+        if url and url.rstrip("/") != BASE_URL:
+            raise PolicyDeniedError("AllModels : endpoint officiel uniquement.")
+        return
     if kind == "ollama":
         if not url:
             return
@@ -228,6 +233,7 @@ KNOWN_KINDS = (
     "openai-compatible",
     "ollama",
     "gemini",
+    "allmodels",
 )
 
 
@@ -411,6 +417,10 @@ class ConnectionService:
         models = [m.strip() for m in (models or []) if m and m.strip()]
         if not models:
             models = [_default_model(kind)]
+        if kind == "allmodels":
+            from double_miroir.adapters.providers.allmodels import split_model
+            for model in models:
+                split_model(model)
         conn = ProviderConnection(
             id=uuid4(),
             kind=kind,
@@ -456,6 +466,10 @@ class ConnectionService:
             cleaned = [m.strip() for m in models if m and m.strip()]
             if not cleaned:
                 raise DomainError("au moins un modèle requis")
+            if conn.kind == "allmodels":
+                from double_miroir.adapters.providers.allmodels import split_model
+                for model in cleaned:
+                    split_model(model)
             conn.models = cleaned
         if enabled is not None:
             conn.enabled = bool(enabled)
@@ -630,6 +644,7 @@ def _default_model(kind: str) -> str:
         "openai-compatible": "gpt-4o-mini",
         "ollama": "llama3.2",
         "gemini": "gemini-3.5-flash-lite",
+        "allmodels": "deepseek/deepseek-v4.1-flash-abliterated",
     }.get(kind, "default")
 
 

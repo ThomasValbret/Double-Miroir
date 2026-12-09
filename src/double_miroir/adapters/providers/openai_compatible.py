@@ -200,6 +200,9 @@ class OpenAICompatibleProvider:
             "messages": prepared.messages_wire,
             "stream": stream,
         }
+        if self._pack.provider == "allmodels":
+            from double_miroir.adapters.providers.allmodels import routing_body
+            body.update(routing_body(self._pack.model))
         if send_temp and temp is not None:
             body["temperature"] = temp
         if max_tokens is not None:

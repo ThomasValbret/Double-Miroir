@@ -36,6 +36,11 @@ def materialize_provider(
     kind = conn.kind
     base = (conn.base_url or "").strip()
 
+    if kind == "allmodels":
+        from double_miroir.adapters.providers.allmodels import BASE_URL, allmodels_pack
+        if base and base.rstrip("/") != BASE_URL:
+            raise DomainError("AllModels : endpoint officiel uniquement.")
+        return OpenAICompatibleProvider(pack=allmodels_pack(wire), base_url=BASE_URL, api_key=secret)
     if kind == "openai":
         return OpenAICompatibleProvider(
             pack=openai_pack(model=wire),

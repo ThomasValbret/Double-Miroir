@@ -1,0 +1,47 @@
+"""AllModels exact routing identity: fixture transport, no inference charges."""
+import json
+from uuid import uuid4
+
+import httpx
+import pytest
+from double_miroir.adapters.providers.allmodels import allmodels_pack, routing_body, BASE_URL
+from double_miroir.adapters.providers.openai_compatible import OpenAICompatibleProvider
+from double_miroir.adapters.providers.base import CompletionRequest
+from double_miroir.adapters.providers.request_body import prepare_request_body
+from double_miroir.app.connections.service import ConnectionService
+from double_miroir.app.connections.materialize import materialize_provider
+from double_miroir.domain.errors import DomainError, PolicyDeniedError
+
+
+def test_allmodels_exact_route_in_both_transports_and_measurement():
+    model="author/model@host-a"
+    seen=[]
+    def handler(req):
+        body=json.loads(req.content);seen.append(body)
+        assert str(req.url)==BASE_URL+"/chat/completions"
+        assert body["model"]=="author/model"
+        assert body["provider"]=={"only":["host-a"],"allow_fallbacks":False}
+        if body["stream"]:
+            return httpx.Response(200,content='data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        return httpx.Response(200,json={"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]})
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        p=OpenAICompatibleProvider(pack=allmodels_pack(model),base_url=BASE_URL,api_key="fixture",client=client)
+        assert p.complete(CompletionRequest(messages=[{"role":"user","content":"x"}])).text=="hi"
+        assert list(p.stream([{"role":"user","content":"x"}]))[-1].done
+    assert len(seen)==2
+    measured=prepare_request_body(dialect="openai-tools",provider="allmodels",model=model,messages=[])
+    assert measured.envelope["provider"]==seen[0]["provider"]
+    assert measured.envelope["model"]=="author/model"
+    assert routing_body("author/model")=={"model":"author/model"}
+
+
+def test_allmodels_materialization_preserves_identity_and_refuses_endpoint_override():
+    service=ConnectionService()
+    owner=uuid4()
+    conn=service.add(kind="allmodels",api_key="fixture",models=["author/model@host-a","author/model@host-b"],profile_id=owner)
+    p=materialize_provider(service,conn,model=conn.models[1])
+    assert p.base_url==BASE_URL and p.pack.provider=="allmodels" and p.pack.model==conn.models[1]
+    with pytest.raises(PolicyDeniedError):
+        service.replace(conn.id,base_url="https://other.example",actor=owner)
+    with pytest.raises(DomainError):
+        service.replace(conn.id,models=["author/model@"],actor=owner)

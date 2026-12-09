@@ -350,6 +350,9 @@ def prepare_request_body(
         "stream": bool(stream),
         "kind": native.get("kind") or "openai",
     }
+    if provider == "allmodels":
+        from double_miroir.adapters.providers.allmodels import routing_body
+        envelope.update(routing_body(model))
     if max_tokens is not None:
         # Native field names kept beside generic max_tokens for measurement.
         envelope["max_tokens"] = int(max_tokens)
