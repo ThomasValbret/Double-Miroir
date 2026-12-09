@@ -131,5 +131,12 @@ def test_navigation_archive_project_and_draft():
         page.locator("#chat-provider").select_option("mock-beta::replacement")
         pw.expect(page.locator("#chat-model-warning")).to_be_hidden()
         pw.expect(page.locator("#chat-model")).to_have_value("replacement")
+        page.locator("#chat-input").fill("Sujet")
+        page.get_by_role("button",name="Recherche web",exact=True).click()
+        pw.expect(page.locator("#chat-input")).to_have_value("Recherche sur le web : Sujet")
+        page.get_by_role("button",name="Recherche approfondie",exact=True).click()
+        pw.expect(page.locator("#chat-input")).to_have_value("Fais une recherche approfondie sur : Sujet")
+        page.get_by_role("button",name="Recherche approfondie",exact=True).click()
+        pw.expect(page.locator("#chat-input")).to_have_value("Sujet")
         assert not errors, errors
         browser.close()

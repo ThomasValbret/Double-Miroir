@@ -559,3 +559,16 @@ button:disabled { opacity:.5; cursor:not-allowed; }
   }
   .chat-usage dl { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
 }
+
+/* UX-3: compact explicit intent controls, same accessible native composer. */
+.composer-modes button[aria-pressed="true"] { border-color:currentColor; font-weight:700; }
+.composer-modes { gap:.35rem; flex-wrap:wrap; }
+.composer-controls { gap:.4rem; align-items:center; flex-wrap:wrap; }
+.composer-controls #btn-send-chat { margin-left:auto; }
+.composer-attach { flex-wrap:wrap; }
+@media(max-width:550px){
+  .composer { padding:.55rem; gap:.4rem; }
+  .composer-controls select { flex:1 1 43%; max-width:100%; min-width:0; }
+  .composer-controls #btn-send-chat { flex:1 1 100%; margin:0; }
+  .composer-attach input[type="file"] { flex:1 1 55%; max-width:100%; min-width:0; }
+}

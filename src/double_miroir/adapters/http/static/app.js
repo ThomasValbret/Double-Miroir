@@ -12,6 +12,7 @@
     historyProjectId: null,
     currentTitle: "",
     pendingAttachmentIds: [],
+    uploadInFlight: false,
     pendingAttachments: {}, // id → {filename, parse_status, origin}
     artifacts: [],
     activeArtifactId: null,
@@ -1753,16 +1754,25 @@
   $("#thread-ceiling")?.addEventListener("change", syncCeilingCustomVisibility);
 
   function autosizeChatInput() {
+    updateComposerMode();
     const input = $("#chat-input");
     if (!input || input.tagName !== "TEXTAREA") return;
     input.style.height = "auto";
     input.style.height = `${Math.min(input.scrollHeight, 192)}px`;
   }
 
-  $$("[data-research-prefix]").forEach(b => b.addEventListener("click", () => {
+  function updateComposerMode() {
     const input = $("#chat-input");
-    if (!input.value.startsWith(b.dataset.researchPrefix)) input.value = b.dataset.researchPrefix + input.value;
-    autosizeChatInput(); saveComposerDraft(); input.focus();
+    for (const b of $("[data-research-prefix]"))
+      b.setAttribute("aria-pressed", String(input.value.startsWith(b.dataset.researchPrefix)));
+  }
+  $("[data-research-prefix]").forEach(b => b.addEventListener("click", () => {
+    const input = $("#chat-input");
+    const previous = Array.from($("[data-research-prefix]"), x=>x.dataset.researchPrefix)
+      .find(prefix=>input.value.startsWith(prefix));
+    const text = previous ? input.value.slice(previous.length) : input.value;
+    input.value = previous === b.dataset.researchPrefix ? text : b.dataset.researchPrefix + text;
+    autosizeChatInput(); updateComposerMode(); saveComposerDraft(); input.focus();
   }));
   for(const id of ["btn-toggle-projects","history-projects"])$("#"+id).addEventListener("click",()=>activateTab("projects"));
   $("#projects-back").addEventListener("click",()=>activateTab("overview"));
@@ -1774,6 +1784,7 @@
   });
   $("#chat-input")?.addEventListener("input", () => {
     autosizeChatInput();
+    updateComposerMode();
     saveComposerDraft();
   });
   $("#chat-input")?.addEventListener("keydown", (ev) => {
@@ -1788,6 +1799,7 @@
     const input = $("#chat-input");
     const content = input.value.trim();
     if (!content || !state.conversationId || state.sending || state.switching || state.activeRunId) return;
+    if (state.uploadInFlight) { setChatError("Import en cours : attendez sa confirmation avant d’envoyer."); return; }
     try { if(await window.DMMulti?.handleSend(content))return; } catch(ex){setChatError(ex.message);return;}
     if(state.sending||state.switching||state.activeRunId)return;
     let max_output_tokens;
@@ -1864,40 +1876,35 @@
   });
 
   $("#btn-composer-upload")?.addEventListener("click", async () => {
-    const input = $("#composer-files");
-    if (!input?.files?.length) return;
-    const fd = new FormData();
-    for (const file of input.files) fd.append("file", file);
-    if (state.projectId) fd.set("project_id", state.projectId);
-    const res = await fetch("/attachments", {
-      method: "POST",
-      headers: state.token ? { Authorization: `Bearer ${state.token}` } : {},
-      body: fd,
-      credentials: "same-origin",
-    });
-    if (!res.ok) {
-      setChatError(await res.text());
-      return;
-    }
-    const data = await res.json();
-    const rows = data.attachments || (data.id ? [data] : []);
-    for (const a of rows) {
-      if (a.id && !state.pendingAttachmentIds.includes(a.id)) {
-        state.pendingAttachmentIds.push(a.id);
+    const input = $("#composer-files"), button = $("#btn-composer-upload");
+    if (!input?.files?.length || state.uploadInFlight || state.sending || state.switching || state.activeRunId) return;
+    const token=state.token, conversation=state.conversationId, project=state.projectId;
+    const sameScope=()=>token===state.token && conversation===state.conversationId && project===state.projectId;
+    const fd=new FormData();
+    for(const file of input.files)fd.append("file",file);
+    if(project)fd.set("project_id",project);
+    state.uploadInFlight=true;button.disabled=true;input.disabled=true;
+    $("#composer-attach-status").textContent="Import en cours…";
+    try {
+      const res=await fetch("/attachments",{method:"POST",headers:token?{Authorization:`Bearer ${token}`}:{},body:fd,credentials:"same-origin"});
+      if(!res.ok)throw new Error(await res.text());
+      const data=await res.json();
+      // The upload is durable, but a late receipt must never attach to a
+      // different conversation/project or a newly authenticated account.
+      if(!sameScope())return;
+      for(const a of data.attachments||(data.id?[data]:[])){
+        if(a.id&&!state.pendingAttachmentIds.includes(a.id))state.pendingAttachmentIds.push(a.id);
+        if(a.id)state.pendingAttachments[a.id]={filename:a.filename||a.id.slice(0,8),
+          parse_status:a.parse_status||"ok",origin:attachmentOriginLabel(a)};
       }
-      if (a.id) {
-        state.pendingAttachments[a.id] = {
-          filename: a.filename || a.id.slice(0, 8),
-          parse_status: a.parse_status || "ok",
-          origin: attachmentOriginLabel(a),
-        };
-      }
+      input.value="";
+      await refreshProjectSources();await refreshComposerSources();await refreshLibrary();
+    }catch(ex){if(sameScope())setChatError(String(ex.message||ex));}
+    finally{
+      state.uploadInFlight=false;button.disabled=false;input.disabled=false;
+      if(!sameScope())input.value="";
+      renderPendingAttachments();
     }
-    renderPendingAttachments();
-    input.value = "";
-    await refreshProjectSources();
-    await refreshComposerSources();
-    await refreshLibrary();
   });
 
   $("#rail-close")?.addEventListener("click", hideRail);
