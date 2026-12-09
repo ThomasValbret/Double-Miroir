@@ -23,6 +23,7 @@ def test_navigation_archive_project_and_draft():
             for i in range(12)]
     requests = []
     failures = set()
+    owner = ["owner"]
     catalog = {"providers": [{"available": True, "provider": "mock-alpha", "model": "fixture"}]}
     def fixture(route):
         req = route.request
@@ -38,7 +39,7 @@ def test_navigation_archive_project_and_draft():
             return route.fulfill(status=503,json={"error":"fixture unavailable"})
         data = {}
         if path == "/auth/me":
-            data = {"profile": {"id": "owner"}}
+            data = {"profile": {"id": owner[0]}}
         elif path == "/auth/pubkey":
             data = {"public_key_pem": "fixture"}
         elif path == "/projects":
@@ -68,6 +69,24 @@ def test_navigation_archive_project_and_draft():
             data = {"config": None, "revision": 0}
         elif path == "/providers":
             data = catalog
+        elif path == "/connections/aggregator/discover-models":
+            data = {"models":["author/cheap","author/other"],"revision":1,
+                    "model_details":{"author/cheap":{"prompt_usd_per_million":0.12,"completion_usd_per_million":0.45}}}
+        elif path == "/connections/aggregator/discover-routes":
+            assert req.post_data_json=={"model":"author/cheap"}
+            data={"revision":1,"providers":["host-a","host-b"],"routes":[
+                {"provider_id":"host-a","prompt_usd_per_million":0.12,"completion_usd_per_million":0.45},
+                {"provider_id":"host-b","prompt_usd_per_million":0.2,"completion_usd_per_million":0.8}]}
+        elif path == "/connections/aggregator" and req.method == "PATCH":
+            body=req.post_data_json
+            assert body["expected_revision"]==1
+            assert "author/cheap@host-a~0.125~0.5" in body["models"]
+            c=catalog["connections"][0]
+            c["models"]=body["models"]
+            c["revision"]=2
+            catalog["connection_models"]=[{"connection_id":c["id"],"model":m,"available":True} for m in c["models"]]+[
+                {"connection_id":"cloud","model":"gemma4:31b","available":True}]
+            data={"connection":c}
         elif path.endswith("/usage"):
             data = {"usage": {}}
         elif path.endswith("/preferences"):
@@ -163,5 +182,54 @@ def test_navigation_archive_project_and_draft():
         pw.expect(page.locator("#chat-provider")).to_have_value("mock-beta::replacement")
         pw.expect(page.locator("#chat-input")).to_have_value("Brouillon à préserver")
         assert ("POST", "/conversations") not in requests
+        # UX-4 -> UX-5: exercise the shipped route-price controls, not just
+        # their DOM markers, and retain the exact stored identity on reload.
+        catalog.update(connection_kinds=["allmodels","ollama","ollama-cloud"],
+            connections=[
+                {"id":"aggregator","kind":"allmodels","label":"Agrégateur","enabled":True,"configured":True,
+                 "authenticated":True,"revision":1,"models":["author/cheap"]},
+                {"id":"cloud","kind":"ollama-cloud","label":"Cloud","enabled":True,"configured":True,
+                 "authenticated":True,"revision":1,"models":["gemma4:31b"]}],
+            connection_models=[
+                {"connection_id":"aggregator","model":"author/cheap","available":True},
+                {"connection_id":"cloud","model":"gemma4:31b","available":True}])
+        page.locator("#btn-settings").click()
+        pw.expect(page.locator("#connection-form select[name=kind] option[value=ollama-cloud]")).to_have_text("Ollama Cloud (API distante)")
+        page.locator('[data-discover-conn="aggregator"]').click()
+        models=page.get_by_role("listbox",name="Modèles découverts")
+        pw.expect(models.locator("option")).to_have_count(2)
+        pw.expect(models.locator('option[value="author/cheap"]')).to_contain_text("0.12 / 0.45")
+        page.get_by_role("button",name="Sélectionner tous les modèles").click()
+        assert models.evaluate("el=>el.selectedOptions.length")==2
+        models.select_option("author/cheap")
+        page.get_by_role("button",name="Choisir le fournisseur du modèle").click()
+        page.get_by_label("Fournisseur AllModels",exact=True).select_option("host-a")
+        pw.expect(page.get_by_label("Prix maximal entrée ($/M)")).to_have_value("0.12")
+        page.get_by_label("Prix maximal entrée ($/M)").fill("0.125")
+        page.get_by_label("Prix maximal sortie ($/M)").fill("0.5")
+        page.get_by_role("button",name="Ajouter cette route").click()
+        pw.expect(page.locator("#connections-list")).to_contain_text("author/cheap@host-a~0.125~0.5")
+        page.locator('nav [data-tab="overview"]').click()
+        identity="conn:aggregator::author/cheap@host-a~0.125~0.5"
+        page.locator("#chat-provider").select_option(identity)
+        pw.expect(page.locator("#chat-model")).to_have_value("author/cheap@host-a~0.125~0.5")
+        page.reload()
+        pw.expect(page.locator("#chat-provider")).to_have_value(identity)
+        page.locator("#chat-provider").select_option("conn:cloud::gemma4:31b")
+        pw.expect(page.locator("#chat-model")).to_have_value("gemma4:31b")
+        assert ("POST","/providers/test") not in requests
+        # A new owner cannot reuse the previous profile's selected transport,
+        # project or draft, even if a stale browser pointer survived.
+        page.locator("#chat-input").fill("Brouillon privé premier profil")
+        page.evaluate("localStorage.setItem('dm_project_id','project-a')")
+        owner[0]="second-owner"
+        rows.clear()
+        catalog.update(connections=[],connection_models=[],providers=[
+            {"available":True,"provider":"mock-alpha","model":"fixture"}])
+        page.reload()
+        pw.expect(page.locator("#chat-provider")).to_have_value("mock-alpha::fixture")
+        pw.expect(page.locator("#chat-input")).to_have_value("")
+        assert page.evaluate("localStorage.getItem('dm_workspace_owner')")=="second-owner"
+        assert rows and rows[0]["project_id"] is None
         assert not errors, errors
         browser.close()

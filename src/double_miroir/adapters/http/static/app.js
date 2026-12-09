@@ -217,6 +217,7 @@
     state.providerCatalog=null;
     providerRefreshSeq++;
     startupSeq++;
+    startupBusy=false;
     startupFailures.clear();
     paintStartupStatus();
     clearPendingAttachments();
@@ -300,7 +301,7 @@
       // Keep ordered startup to avoid racing preference and canvas hydration.
       for(const [name,fn] of tasks){
         if(!current())return;
-        try { await fn(); if(current())startupFailures.delete(name); }
+        try { await fn(); if(current()&&name!=="catalogue")startupFailures.delete(name); }
         catch(ex){if(current())startupFailures.set(name,true);}
         paintStartupStatus();
       }
@@ -309,7 +310,7 @@
         try{await window.DMMulti?.threadChanged(true);startupFailures.delete("multi-chat");}
         catch(ex){if(current())startupFailures.set("multi-chat",true);}
       }
-    } finally {startupBusy=false;if(current())paintStartupStatus();}
+    } finally {if(current()){startupBusy=false;paintStartupStatus();}}
   }
   $("#workspace-retry").addEventListener("click",loadWorkspace);
 
@@ -325,9 +326,11 @@
 
   async function reattachActiveRun() {
     const runId = state.activeRunId || localStorage.getItem("dm_active_run_id");
-    if (!runId || !state.conversationId) return;
+    const token=state.token, conversation=state.conversationId;
+    if (!runId || !conversation) return;
     try {
       const run = await api(`/runs/${runId}`);
+      if(token!==state.token||conversation!==state.conversationId)return;
       // Wrong conversation: do not paint late events onto the current thread.
       if (run?.conversation_id && run.conversation_id !== state.conversationId) {
         state.activeRunId=null; state.lastEventSeq=0; persistWorkspace(); return;
@@ -340,7 +343,8 @@
         state.lastEventSeq = 0;
         persistWorkspace();
         try {
-          const msgs = await api(`/conversations/${state.conversationId}/messages`);
+          const msgs = await api(`/conversations/${conversation}/messages`);
+          if(token!==state.token||conversation!==state.conversationId)return;
           renderThread(msgs.messages || []);
           setChatStatus(
             st === "COMPLETE"
@@ -683,6 +687,7 @@
     let data;
     try {
       data = await api("/providers");
+      if(!data || !Array.isArray(data.providers))throw new Error("Catalogue invalide.");
     } catch(ex) {
       if(token!==state.token||seq!==providerRefreshSeq)return;
       // Preserve the saved identity, not stale selectable transport rows.
@@ -696,13 +701,13 @@
       throw ex;
     }
     if (token !== state.token || seq!==providerRefreshSeq) return;
-    if(!data || !Array.isArray(data.providers))throw new Error("Catalogue invalide.");
     state.providerCatalog = data;
     startupFailures.delete("catalogue");paintStartupStatus();
     const kinds = $("#connection-form select[name=kind]");
     if (kinds && Array.isArray(data.connection_kinds)) {
       const previous = kinds.value;
-      kinds.replaceChildren(...data.connection_kinds.map(kind => new Option(kind, kind)));
+      const labels={ollama:"Ollama (local)","ollama-cloud":"Ollama Cloud (API distante)",allmodels:"AllModels",openai:"OpenAI",anthropic:"Anthropic",gemini:"Gemini",mistral:"Mistral","openai-compatible":"OpenAI-compatible"};
+      kinds.replaceChildren(...data.connection_kinds.map(kind => new Option(labels[kind]||kind, kind)));
       if (data.connection_kinds.includes(previous)) kinds.value = previous;
     }
     window.DMMulti?.catalogChanged();
@@ -1787,8 +1792,14 @@
     if (name === "missions") window.DMMissions?.open();
     else window.DMMissions?.close();
     if (name === "capabilities") refreshCapabilities();
-    if (name === "library") refreshLibrary().catch(()=>{startupFailures.set("bibliothèque",true);paintStartupStatus();});
-    if (name === "canvas") refreshArtifacts().catch(()=>{startupFailures.set("canvas",true);paintStartupStatus();});
+    const token=state.token;
+    const refreshPanel=(label,fn)=>fn().then(()=>{
+      if(token===state.token){startupFailures.delete(label);paintStartupStatus();}
+    }).catch(()=>{
+      if(token===state.token){startupFailures.set(label,true);paintStartupStatus();}
+    });
+    if (name === "library") refreshPanel("bibliothèque",refreshLibrary);
+    if (name === "canvas") refreshPanel("canvas",refreshArtifacts);
     if (name === "settings") {
       window.DMPersonal?.loadProfile();
       refreshProviders().catch(()=>{});
