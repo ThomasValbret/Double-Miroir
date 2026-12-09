@@ -4,6 +4,7 @@
     token: localStorage.getItem("dm_token") || "",
     pubkey: "",
     profile: null,
+    workspaceReady: false,
     conversationId: localStorage.getItem("dm_conversation_id") || null,
     projectId: localStorage.getItem("dm_project_id") || null,
     projects: [],
@@ -174,8 +175,9 @@
   function projectStatus(message) { $("#project-page-status").textContent=message||""; }
 
   async function api(path, opts = {}) {
+    const token = state.token;
     const headers = Object.assign({ Accept: "application/json" }, opts.headers || {});
-    if (state.token) headers.Authorization = `Bearer ${state.token}`;
+    if (token) headers.Authorization = `Bearer ${token}`;
     if (opts.json) {
       headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(opts.json);
@@ -183,6 +185,8 @@
     }
     const res = await fetch(path, { ...opts, headers, credentials: "same-origin" });
     const text = await res.text();
+    // Never hand data from an old authenticated session to a new one.
+    if (token !== state.token) throw new Error("Session modifiée pendant la requête.");
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
     if (!res.ok) { const error=new Error((data && data.error) || res.statusText);error.status=res.status;throw error; }
@@ -209,6 +213,18 @@
     navigation.reset();
   }
   function showLogin() {
+    state.workspaceReady=false;
+    state.providerCatalog=null;
+    providerRefreshSeq++;
+    startupSeq++;
+    startupBusy=false;
+    startupFailures.clear();
+    paintStartupStatus();
+    clearPendingAttachments();
+    $("#chat-provider").replaceChildren();
+    $("#chat-model").replaceChildren();
+    $("#connections-list").replaceChildren();
+    for(const id of ["library-list","library-artifacts","artifact-list","project-sources-list","composer-sources"])$("#"+id)?.replaceChildren();
     clearAgenticStatus(); inspectionSeq++; navigation.reset();
     $("#chat-run-inspector").hidden=true; $("#chat-run-inspector-body").textContent="";
     $("#citation-panel").hidden=true; $("#citation-body").textContent="";
@@ -222,27 +238,99 @@
     $("#view-app").hidden = true;
   }
 
+  // Bind resume pointers to the authenticated profile. Legacy pointers are
+  // accepted only on an already authenticated reload, and the server's
+  // conversation list remains the authority before any draft is restored.
+  function bindProfile(profile, {reload=false}={}) {
+    const owner=localStorage.getItem("dm_workspace_owner");
+    const id=String(profile?.id||"");
+    if (!id) throw new Error("Profil de session absent.");
+    if (owner!==id && (owner || !reload)) {
+      for(const key of ["dm_conversation_id","dm_project_id","dm_active_run_id","dm_last_event_seq","dm_provider","dm_model","dm_effort"])
+        localStorage.removeItem(key);
+      state.conversationId=null;state.projectId=null;state.activeRunId=null;
+      state.lastEventSeq=0;state.lastProvider="";state.lastModel="";state.lastEffort="auto";
+      state.projects=[];state.artifacts=[];state.activeArtifactId=null;
+      state.activeArtifactVersion=null;state.activeArtifactHash=null;
+      state.temporary=false;clearPendingAttachments();
+      $("#chat-input").value="";
+    }
+    state.profile=profile;
+    localStorage.setItem("dm_workspace_owner",id);
+    state.managedProjectId=null;state.historyProjectId=null;
+  }
+
+  let startupSeq=0, startupBusy=false;
+  const startupFailures=new Map();
+  function paintStartupStatus() {
+    const box=$("#workspace-health");
+    if(!box)return;
+    box.hidden=!startupFailures.size;
+    $("#workspace-health-text").textContent=startupFailures.size
+      ? "Chargement incomplet : "+[...startupFailures.keys()].join(", ")+". Votre session et vos brouillons sont conservés."
+      : "";
+    $("#workspace-retry").disabled=startupBusy;
+  }
+  async function loadWorkspace() {
+    if(startupBusy || !state.token)return;
+    const token=state.token, seq=++startupSeq;
+    const current=()=>token===state.token&&seq===startupSeq;
+    startupBusy=true;paintStartupStatus();
+    try {
+      if(!state.workspaceReady) {
+        try {
+          await bootstrapWorkspace();
+          if(!current())return;
+          state.workspaceReady=true;
+          startupFailures.delete("conversation");
+        } catch(ex) {
+          if(current()){startupFailures.set("conversation",true);paintStartupStatus();}
+          return;
+        }
+      }
+      const tasks=[
+        ["catalogue",refreshProviders],
+        ["bibliothèque",refreshLibrary],
+        ["canvas",refreshArtifacts],
+        ["capacités",refreshCapabilities],
+        ["prompts",loadPrompts],
+        ["dossiers locaux",refreshLocalFolders],
+        ["connecteurs",refreshRemoteStatus],
+      ];
+      // Independent optional panels may fail without invalidating login.
+      // Keep ordered startup to avoid racing preference and canvas hydration.
+      for(const [name,fn] of tasks){
+        if(!current())return;
+        try { await fn(); if(current()&&name!=="catalogue")startupFailures.delete(name); }
+        catch(ex){if(current())startupFailures.set(name,true);}
+        paintStartupStatus();
+      }
+      if(current()){
+        window.DMPersonal?.threadChanged(true);
+        try{await window.DMMulti?.threadChanged(true);startupFailures.delete("multi-chat");}
+        catch(ex){if(current())startupFailures.set("multi-chat",true);}
+      }
+    } finally {if(current()){startupBusy=false;paintStartupStatus();}}
+  }
+  $("#workspace-retry").addEventListener("click",loadWorkspace);
+
   async function afterAuth(data) {
     state.token = data.token;
-    state.profile = data.profile;
-    state.managedProjectId=null;state.historyProjectId=null;
+    bindProfile(data.profile);
+    state.workspaceReady=false;
+    startupFailures.clear();
     localStorage.setItem("dm_token", state.token);
     showApp();
-    await bootstrapWorkspace();
-    await refreshProviders();
-    window.DMPersonal?.threadChanged(true);
-    await window.DMMulti?.threadChanged(true);
-    await refreshLibrary();
-    await refreshArtifacts();
-    await refreshCapabilities();
-    await loadPrompts();
+    await loadWorkspace();
   }
 
   async function reattachActiveRun() {
     const runId = state.activeRunId || localStorage.getItem("dm_active_run_id");
-    if (!runId || !state.conversationId) return;
+    const token=state.token, conversation=state.conversationId;
+    if (!runId || !conversation) return;
     try {
       const run = await api(`/runs/${runId}`);
+      if(token!==state.token||conversation!==state.conversationId)return;
       // Wrong conversation: do not paint late events onto the current thread.
       if (run?.conversation_id && run.conversation_id !== state.conversationId) {
         state.activeRunId=null; state.lastEventSeq=0; persistWorkspace(); return;
@@ -255,7 +343,8 @@
         state.lastEventSeq = 0;
         persistWorkspace();
         try {
-          const msgs = await api(`/conversations/${state.conversationId}/messages`);
+          const msgs = await api(`/conversations/${conversation}/messages`);
+          if(token!==state.token||conversation!==state.conversationId)return;
           renderThread(msgs.messages || []);
           setChatStatus(
             st === "COMPLETE"
@@ -297,7 +386,7 @@
     }
   }
 
-  async function bootstrapWorkspace({ forceNew = false, projectId = state.projectId, temporary = false } = {}) {
+  async function bootstrapWorkspace({ forceNew = false, projectId = null, temporary = false } = {}) {
     const token=state.token;
     // Explicit creation is the only path that creates a new chat when a
     // usable saved conversation already exists. Never auto-create a project.
@@ -313,6 +402,9 @@
       }
     }
     if(!conv){
+      // Automatic startup/recovery must not inherit stale local project IDs.
+      // Explicit new-chat actions supply their chosen project independently.
+      if(!forceNew)projectId=null;
       conv=await api("/conversations",{method:"POST",json:{title:temporary?"Chat temporaire":"",project_id:temporary?null:(projectId||null),temporary}});
     }
     if(token!==state.token)return;
@@ -592,15 +684,33 @@
     el.appendChild(row);
   }
 
+  let providerRefreshSeq=0;
   async function refreshProviders() {
-    const token = state.token;
-    const data = await api("/providers");
-    if (token !== state.token) return;
+    const token = state.token, seq=++providerRefreshSeq;
+    let data;
+    try {
+      data = await api("/providers");
+      if(!data || !Array.isArray(data.providers))throw new Error("Catalogue invalide.");
+    } catch(ex) {
+      if(token!==state.token||seq!==providerRefreshSeq)return;
+      // Preserve the saved identity, not stale selectable transport rows.
+      state.providerCatalog=null;
+      $("#chat-provider").replaceChildren();
+      $("#chat-model").replaceChildren();
+      $("#connections-list").replaceChildren();
+      $("#chat-model-warning").hidden=false;
+      window.DMMulti?.catalogChanged();
+      startupFailures.set("catalogue",true);paintStartupStatus();
+      throw ex;
+    }
+    if (token !== state.token || seq!==providerRefreshSeq) return;
     state.providerCatalog = data;
+    startupFailures.delete("catalogue");paintStartupStatus();
     const kinds = $("#connection-form select[name=kind]");
     if (kinds && Array.isArray(data.connection_kinds)) {
       const previous = kinds.value;
-      kinds.replaceChildren(...data.connection_kinds.map(kind => new Option(kind, kind)));
+      const labels={ollama:"Ollama (local)","ollama-cloud":"Ollama Cloud (API distante)",allmodels:"AllModels",openai:"OpenAI",anthropic:"Anthropic",gemini:"Gemini",mistral:"Mistral","openai-compatible":"OpenAI-compatible"};
+      kinds.replaceChildren(...data.connection_kinds.map(kind => new Option(labels[kind]||kind, kind)));
       if (data.connection_kinds.includes(previous)) kinds.value = previous;
     }
     window.DMMulti?.catalogChanged();
@@ -1672,9 +1782,11 @@
 
   // Tabs (+ gear → Réglages)
   function activateTab(name) {
-    $$("nav [data-tab], #btn-settings").forEach((b) => b.classList.remove("active"));
-    const btn = document.querySelector(`[data-tab="${name}"]`);
-    if (btn) btn.classList.add("active");
+    $$("nav [data-tab], #btn-settings").forEach((b) => {
+      b.classList.toggle("active",b.dataset.tab===name);
+      if(b.dataset.tab===name)b.setAttribute("aria-current","page");
+      else b.removeAttribute("aria-current");
+    });
     $$("[data-panel]").forEach((p) => {
       p.hidden = p.getAttribute("data-panel") !== name;
     });
@@ -1683,9 +1795,17 @@
     if (name === "missions") window.DMMissions?.open();
     else window.DMMissions?.close();
     if (name === "capabilities") refreshCapabilities();
+    const token=state.token;
+    const refreshPanel=(label,fn)=>fn().then(()=>{
+      if(token===state.token){startupFailures.delete(label);paintStartupStatus();}
+    }).catch(()=>{
+      if(token===state.token){startupFailures.set(label,true);paintStartupStatus();}
+    });
+    if (name === "library") refreshPanel("bibliothèque",refreshLibrary);
+    if (name === "canvas") refreshPanel("canvas",refreshArtifacts);
     if (name === "settings") {
       window.DMPersonal?.loadProfile();
-      refreshProviders();
+      refreshProviders().catch(()=>{});
       refreshMemories();
       refreshLocalFolders();
       refreshRemoteStatus();
@@ -1740,6 +1860,7 @@
 
   $("#btn-logout").addEventListener("click", async () => {
     try { await window.DMPersonal?.flush(); await window.DMMulti?.flush(); } catch(ex) { setChatError(ex.message); return; }
+    saveComposerDraft();
     try { await api("/auth/logout", { method: "POST" }); } catch {}
     state.token = "";
     localStorage.removeItem("dm_token");
@@ -1749,6 +1870,7 @@
 
   async function newChat(projectId=null,temporary=false) {
     if(state.sending||state.activeRunId||state.switching){setChatError("Terminez le run avant de changer de fil.");return;}
+    if(!state.workspaceReady){setChatError("Réessayez d’abord le chargement de la conversation.");return;}
     state.switching=true;
     try{
       await window.DMPersonal?.flush();await window.DMMulti?.flush();
@@ -1873,6 +1995,7 @@
     const input = $("#chat-input");
     const content = input.value.trim();
     if (!content || !state.conversationId || state.sending || state.switching || state.activeRunId) return;
+    if (!state.workspaceReady) {setChatError("Conversation non chargée : réessayez le chargement.");return;}
     if (state.uploadInFlight) { setChatError("Import en cours : attendez sa confirmation avant d’envoyer."); return; }
     try { if(await window.DMMulti?.handleSend(content))return; } catch(ex){setChatError(ex.message);return;}
     if(state.sending||state.switching||state.activeRunId)return;
@@ -2573,30 +2696,22 @@
 
   // Boot
   (async () => {
+    if (!state.token) {showLogin();return;}
     try {
-      await loadPubkey();
-      if (state.token) {
-        const me = await api("/auth/me");
-        state.profile = me.profile;
-        showApp();
-        await bootstrapWorkspace();
-        await refreshProjectsRail();
-        await refreshProviders();
-        window.DMPersonal?.threadChanged(true);
-        await window.DMMulti?.threadChanged(true);
-        await refreshLibrary();
-        await refreshArtifacts();
-        await refreshCapabilities();
-        await loadPrompts();
-        await refreshLocalFolders();
-        await refreshRemoteStatus();
-      } else {
-        showLogin();
+      const me = await api("/auth/me");
+      bindProfile(me.profile,{reload:true});
+      showApp();
+      await loadWorkspace();
+    } catch(ex) {
+      // Only an explicit authentication refusal invalidates a saved session.
+      if(ex.status===401||ex.status===403){
+        state.token="";localStorage.removeItem("dm_token");
       }
-    } catch {
-      state.token = "";
-      localStorage.removeItem("dm_token");
       showLogin();
+      $("#login-error").textContent=ex.status===401||ex.status===403
+        ?"Session expirée : reconnectez-vous."
+        :"Session non vérifiée : rechargez la page pour réessayer.";
+      $("#login-error").hidden=false;
     }
   })();
 })();

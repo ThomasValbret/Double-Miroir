@@ -26,7 +26,7 @@
       <header class="top">
         <div class="brand-sm">Double-Miroir</div>
         <nav>
-          <button data-tab="overview" class="active">Chat</button>
+          <button data-tab="overview" class="active" aria-current="page">Chat</button>
           <button data-tab="projects">Projets</button>
           <button data-tab="canvas">Canvas</button>
           <button data-tab="missions">Missions</button>
@@ -40,6 +40,10 @@
       </header>
 
       <main>
+        <div id="workspace-health" class="workspace-health" hidden>
+          <p id="workspace-health-text" role="status"></p>
+          <button type="button" class="ghost" id="workspace-retry">Réessayer le chargement</button>
+        </div>
         <section data-panel="overview" class="panel">
           <div class="row" style="justify-content:space-between;align-items:center">
             <div class="row"><button type="button" id="btn-toggle-threads" class="ghost" aria-controls="threads-rail" aria-expanded="true" aria-label="Afficher ou masquer les conversations">☰</button><h1 id="current-chat-title">Chat</h1></div>
