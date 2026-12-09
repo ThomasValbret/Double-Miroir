@@ -780,6 +780,54 @@
             select.setAttribute("aria-label", "Modèles découverts");
             for (const model of result.models) select.add(new Option(model, model));
             discovery.appendChild(select);
+            if (c.kind === "allmodels") {
+              const routeBtn = document.createElement("button");
+              routeBtn.type = "button";
+              routeBtn.textContent = "Choisir le fournisseur du modèle";
+              const routeBox = document.createElement("div");
+              routeBox.className = "stack";
+              routeBtn.addEventListener("click", async () => {
+                if (select.selectedOptions.length !== 1) {
+                  routeBox.textContent = "Sélectionnez un seul modèle.";
+                  return;
+                }
+                const model = select.value;
+                routeBtn.disabled = true;
+                routeBox.textContent = "Lecture des routes…";
+                try {
+                  const routes = await api(`/connections/${c.id}/discover-routes`, {method:"POST",json:{model}});
+                  if (!card.isConnected || state.token !== token) return;
+                  routeBox.replaceChildren();
+                  const pick = document.createElement("select");
+                  pick.setAttribute("aria-label","Fournisseur AllModels");
+                  pick.add(new Option("Automatique (repli autorisé)",""));
+                  for (const id of routes.providers) pick.add(new Option(id,id));
+                  const manual = document.createElement("input");
+                  manual.placeholder = "Ou ID exact du fournisseur (documentation)";
+                  manual.setAttribute("aria-label","ID fournisseur AllModels");
+                  const save = document.createElement("button");
+                  save.type = "button";
+                  save.textContent = "Ajouter cette route";
+                  const note = document.createElement("p");
+                  note.className = "hint";
+                  note.textContent = "Un fournisseur explicite interdit le repli. Aucun test d’inférence effectué.";
+                  save.addEventListener("click",async()=>{
+                    save.disabled = true;
+                    const id = manual.value.trim() || pick.value;
+                    try {
+                      await api(`/connections/${c.id}`,{method:"PATCH",json:{
+                        models:[...new Set([...(c.models||[]),model+(id?"@"+id:"")])],
+                        expected_revision:routes.revision}});
+                      await refreshProviders();
+                    } catch(ex) { note.textContent=String(ex.message||ex);save.disabled=false; }
+                  });
+                  routeBox.append(pick,manual,save,note);
+                } catch(ex) {
+                  routeBox.textContent=String(ex.message||ex)+" — utilisez Modifier et auteur/modèle@fournisseur pour une route manuelle.";
+                } finally {routeBtn.disabled=false;}
+              });
+              discovery.append(routeBtn,routeBox);
+            }
             const add = document.createElement("button");
             add.type = "button";
             add.textContent = "Ajouter les modèles sélectionnés";

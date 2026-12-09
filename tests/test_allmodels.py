@@ -45,3 +45,25 @@ def test_allmodels_materialization_preserves_identity_and_refuses_endpoint_overr
         service.replace(conn.id,base_url="https://other.example",actor=owner)
     with pytest.raises(DomainError):
         service.replace(conn.id,models=["author/model@"],actor=owner)
+
+
+def test_allmodels_public_routes_no_secret_no_write():
+    from double_miroir.app.connections.discovery import discover_allmodels_routes
+    from double_miroir.domain.errors import IsolationError
+    service=ConnectionService()
+    owner=uuid4()
+    conn=service.add(kind="allmodels",api_key="fixture-secret",models=["author/model"],profile_id=owner)
+    calls=[]
+    def handler(req):
+        calls.append(req)
+        assert req.method=="GET" and req.url.path=="/or/models/author/model/endpoints"
+        assert "authorization" not in req.headers
+        return httpx.Response(200,json={"data":{"endpoints":[{"provider_id":"host-a"},{"provider":{"id":"host-b"}},{"provider_name":"display only"}]}})
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(IsolationError):
+            discover_allmodels_routes(service,conn.id,uuid4(),"author/model",client=client)
+        assert not calls
+        result=discover_allmodels_routes(service,conn.id,owner,"author/model",client=client)
+    assert result["providers"]==["host-a","host-b"]
+    assert service.get(conn.id).revision==conn.revision
+    assert service.get(conn.id).models==["author/model"]

@@ -79,6 +79,10 @@ def discover_models(connections: ConnectionService, connection_id: UUID, actor: 
                 else:
                     ident = row.get("id")
                 if isinstance(ident, str) and 0 < len(ident) <= 512 and ident.strip() == ident and ident.isprintable():
+                    if conn.kind == "allmodels":
+                        from double_miroir.adapters.providers.allmodels import MODEL_RE
+                        if not MODEL_RE.fullmatch(ident):
+                            continue
                     models.add(ident)
                 if len(models) >= MAX_MODELS:
                     truncated = True
@@ -113,3 +117,58 @@ def discover_models(connections: ConnectionService, connection_id: UUID, actor: 
     return {"connection_id": str(conn.id), "revision": conn.revision,
             "models": sorted(models), "truncated": truncated,
             "inference_verified": False}
+
+
+def discover_allmodels_routes(connections: ConnectionService, connection_id: UUID,
+                              actor: UUID, model: str, *, client: httpx.Client | None = None) -> dict:
+    """Read one public endpoint list; never send an API key to the catalog."""
+    from double_miroir.adapters.providers.allmodels import CATALOG_URL, split_model, ROUTE_RE
+    from urllib.parse import quote
+    conn = connections.require_owner(connection_id, profile_id=actor, allow_shared=True)
+    if not conn.enabled or conn.kind != "allmodels":
+        raise DomainError("Connexion AllModels active requise.")
+    model, route = split_model(model)
+    if route is not None:
+        raise DomainError("Choisir un modèle sans suffixe de fournisseur.")
+    author, slug = model.split("/")
+    url = f"{CATALOG_URL}/models/{quote(author, safe='')}/{quote(slug, safe='')}/endpoints"
+    owns = client is None
+    if client is None:
+        client = httpx.Client(timeout=10, follow_redirects=False)
+    try:
+        with client.stream("GET", url, headers={"Accept": "application/json"},
+                           follow_redirects=False, timeout=10) as response:
+            if response.status_code != 200:
+                raise DomainError(f"Routes AllModels indisponibles (HTTP {response.status_code}).")
+            payload = bytearray()
+            for chunk in response.iter_bytes():
+                payload.extend(chunk)
+                if len(payload) > MAX_BYTES:
+                    raise DomainError("Catalogue trop volumineux.")
+        data = json.loads(payload)
+        rows = data.get("data") if isinstance(data, dict) else None
+        if isinstance(rows, dict):
+            rows = rows.get("endpoints")
+        if not isinstance(rows, list):
+            raise ValueError("invalid endpoint list")
+        routes = set()
+        for row in rows[:MAX_MODELS]:
+            if not isinstance(row, dict):
+                continue
+            # IDs only: a display name is not necessarily a route ID.
+            ident = row.get("provider_id") or row.get("provider")
+            if isinstance(ident, dict):
+                ident = ident.get("id")
+            if (isinstance(ident, str) and len(ident) <= 160 and
+                    ROUTE_RE.fullmatch(ident) and "::" not in ident):
+                routes.add(ident)
+    except (httpx.HTTPError, ValueError, TypeError):
+        raise DomainError("Catalogue de routes AllModels inaccessible ou invalide.") from None
+    finally:
+        if owns:
+            client.close()
+    current = connections.require_owner(connection_id, profile_id=actor, allow_shared=True)
+    if not current.enabled or current.revision != conn.revision:
+        raise DomainError("Connexion modifiée pendant la découverte ; recommencer.")
+    return {"model": model, "providers": sorted(routes), "revision": conn.revision,
+            "truncated": len(rows) > MAX_MODELS, "inference_verified": False}
