@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import nullcontext
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
@@ -148,11 +149,13 @@ class GeminiProvider:
         api_key: str,
         base_url: str = "https://generativelanguage.googleapis.com/v1beta",
         timeout: float = 60.0,
+        client: httpx.Client | None = None,
     ) -> None:
         self._pack = pack
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self._client = client
         self.last_body_hash: str = ""
         self.last_prepared_chars: int = 0
 
@@ -240,7 +243,7 @@ class GeminiProvider:
             options=request.options,
         )
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with (nullcontext(self._client) if self._client is not None else httpx.Client(timeout=self.timeout)) as client:
                 resp = client.post(self._model_url(stream=False), json=body)
         except httpx.TimeoutException as exc:
             raise ProviderTimeoutError(
@@ -295,7 +298,7 @@ class GeminiProvider:
         raw_finish = ""
         call_counter = 0
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with (nullcontext(self._client) if self._client is not None else httpx.Client(timeout=self.timeout)) as client:
                 with client.stream("POST", self._model_url(stream=True), json=body) as resp:
                     if resp.status_code >= 400:
                         raw = resp.read().decode("utf-8", errors="replace")

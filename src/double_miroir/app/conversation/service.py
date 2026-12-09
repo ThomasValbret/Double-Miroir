@@ -150,6 +150,7 @@ class ConversationService:
         api_tokens: Any | None = None,
         multimodal: Any | None = None,
         call_port: CallPort | None = None,
+        provider_factory: Any | None = None,
     ) -> None:
         self.chat_store = chat_store
         self.workspace = workspace or WorkspaceStore(chat_store=chat_store)
@@ -177,6 +178,8 @@ class ConversationService:
             connections = ConnectionService()
             connections.bootstrap_from_env()
         self.connections = connections
+        from double_miroir.app.connections.materialize import materialize_provider
+        self.provider_factory = provider_factory or materialize_provider
         if embeddings is None:
             from double_miroir.app.embeddings import EmbeddingService
 
@@ -957,7 +960,7 @@ class ConversationService:
             raise DomainError("effort must be auto|rapide|approfondi")
         try:
             if conn is not None:
-                prov = materialize_provider(self.connections, conn, model=wire_model)
+                prov = self.provider_factory(self.connections, conn, model=wire_model)
                 bind_key = connection_alias(conn.id)
                 if hasattr(self.gateway, "register_alias"):
                     self.gateway.register_alias(bind_key, prov)
@@ -1835,7 +1838,7 @@ class ConversationService:
                 run=self.orchestrator.get(run_id)
                 if getattr(conn,"profile_id",None) not in {None,run.profile_id}:
                     raise IsolationError("Provider connection scope changed")
-                prov = materialize_provider(self.connections, conn, model=model)
+                prov = self.provider_factory(self.connections, conn, model=model)
                 if (prov.pack.provider!=run.provider or prov.pack.model!=run.model
                         or conn.base_url!=(working.get("connection_identity") or {}).get("endpoint",conn.base_url)
                         or (working.get("active_pack") or {}).get("tool_dialect") not in {None,prov.pack.tool_dialect}):
@@ -1886,7 +1889,7 @@ class ConversationService:
                 provider=preferred, profile_id=run.profile_id
             )
         if conn is not None:
-            return materialize_provider(self.connections, conn, model=model)
+            return self.provider_factory(self.connections, conn, model=model)
         if not self.gateway.is_available(kind):
             raise DomainError("Configured auxiliary unavailable")
         return self.gateway.get(kind)

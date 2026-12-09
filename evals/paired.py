@@ -138,7 +138,7 @@ def elapsed(start):
     return round((time.perf_counter()-start)*1000,3)
 
 
-def raw_arm(provider, case):
+def raw_arm(provider, case, *, output_limit=OUTPUT_LIMIT, temperature=TEMPERATURE, options=None):
     port=CallPort()
     start=time.perf_counter()
     parts=[]
@@ -147,7 +147,7 @@ def raw_arm(provider, case):
     error=None
     try:
         for chunk, _ in port.stream(provider,[{"role":"user","content":case["prompt"]}],
-                phase="main.raw",max_tokens=OUTPUT_LIMIT,temperature=TEMPERATURE):
+                phase="main.raw",max_tokens=output_limit,temperature=temperature,options=options):
             if chunk.text and not chunk.internal:
                 if ttft is None:
                     ttft=elapsed(start)
@@ -164,10 +164,12 @@ def raw_arm(provider, case):
                {"terminal":terminal,"error_type":error})
 
 
-def harness_arm(svc, profile, connection, case):
+def harness_arm(svc, profile, connection, case, *, model=MODEL, effort="auto",
+                output_limit=OUTPUT_LIMIT, max_cost=MAX_COST, max_steps=MAX_STEPS,
+                duration=60, conversation=None):
     # Fresh conversation, real admission, executor, context and durable-event
     # shape. No direct calls to private synthesis functions.
-    conv=svc.create_conversation(profile_id=profile.id, title="Paired fixture")
+    conv=conversation or svc.create_conversation(profile_id=profile.id, title="Paired measurement")
     start=time.perf_counter()
     ttft=None
     run=None
@@ -175,9 +177,9 @@ def harness_arm(svc, profile, connection, case):
     error=None
     try:
         run,_=svc.send_message(actor=profile.id,conversation_id=conv.id,
-            content=case["prompt"],provider=connection.kind,model=MODEL,
-            connection_id=connection.id,effort="auto",max_output_tokens=OUTPUT_LIMIT,
-            budget=Budget(max_steps=MAX_STEPS,max_cost_usd=MAX_COST,max_duration_seconds=60),
+            content=case["prompt"],provider=connection.kind,model=model,
+            connection_id=connection.id,effort=effort,max_output_tokens=output_limit,
+            budget=Budget(max_steps=max_steps,max_cost_usd=max_cost,max_duration_seconds=duration),
             start_executor=False)
         for event in svc.stream_run(run.id):
             if ttft is None and event.event_type=="message.token" and event.payload.get("text"):
@@ -200,7 +202,10 @@ def harness_arm(svc, profile, connection, case):
             "call_index":manifest.get("call_index"),"request_hash":e.payload.get("provider_request_hash"),
             "body_chars":manifest.get("body_chars"),"input_estimate":gen.get("input_tokens"),
             "output_limit":gen.get("effective_ceiling",gen.get("output_tokens")),
-            "window":gen.get("window"),"measure_quality":gen.get("measure_quality")})
+            "window":gen.get("window"),"measure_quality":gen.get("measure_quality"),
+            "memory_ids":[str(b["memory_id"]) for b in manifest.get("blocks",[])
+                          if isinstance(b,dict) and b.get("memory_id")],
+            "memory_blocks":sum(1 for b in manifest.get("blocks",[]) if isinstance(b,dict) and b.get("bucket")=="memory")})
     terminal=run.state.value if run is not None else None
     status=("failed" if error or terminal=="FAILED" else "complete"
             if run is not None and run.state is RunState.COMPLETE and run.assistant_message_id
@@ -209,7 +214,14 @@ def harness_arm(svc, profile, connection, case):
     return Arm(status,answer,elapsed(start),ttft,calls,
         {"terminal":terminal,"error_type":error,"contexts":contexts,
          "budget":run.budget.model_dump(mode="json") if run is not None else None,
-         "tool_observations":sum(e.event_type=="tool.observation" for e in events)})
+         "tool_observations":sum(e.event_type=="tool.observation" for e in events),
+         "cognitive_passes":[{k:e.payload.get(k) for k in ("phase","accepted","status","error_type")}
+                            for e in events if e.event_type=="cognition.pass_finished"],
+         "research_calls":sum(1 for e in events if e.event_type=="run.call_record"
+                              and str(e.payload.get("phase","")).startswith("research")),
+         "tool_receipts":[{"tool":e.payload.get("tool"),"ok":e.payload.get("ok"),
+                           "refused":e.payload.get("refused")} for e in events
+                           if e.event_type=="tool.observation"]})
 
 
 @contextmanager

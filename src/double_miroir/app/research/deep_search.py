@@ -178,6 +178,7 @@ class DeepResearchService:
         workers: DurableWorkerStore | None = None,
         cost_tracker: CostTracker | None = None,
         budget: ResearchBudget | None = None,
+        search_fn: Any | None = None,
     ) -> None:
         self.evidence = evidence or EvidenceRegister()
         self.workers = workers or DurableWorkerStore()
@@ -187,6 +188,7 @@ class DeepResearchService:
         self._cancelled: set[UUID] = set()
         self.cancel_run_check = None
         self.plan_advisor = None
+        self.search_fn = search_fn
 
     def cancel(self, job_id: UUID) -> dict[str, Any]:
         """Mark a research job cancelled; durable trails stay readable."""
@@ -374,7 +376,7 @@ class DeepResearchService:
             token = ENGINE_TRACE.set(trace)
             cancel_token = CANCEL_CHECK.set(cancelled)
             try:
-                rows = search_family(family, query, profile_id=profile_id, project_id=project_id)
+                rows = (self.search_fn or search_family)(family, query, profile_id=profile_id, project_id=project_id)
             except Exception:
                 rows = []
                 failed = True
