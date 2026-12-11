@@ -366,18 +366,21 @@ def build_read_tool_stack(
     registry.register(
         ToolDefinition(
             name="research.evidence",
-            version="0.9.1",
+            version="0.9.2",
             description=(
-                "Fetch on-demand d’un span/source déjà récupéré (texte utile sans "
-                "renvoyer tout le crawl dans le contexte)."
+                "Relis un extrait déjà récupéré. Donne span_id (préféré) ou source_id. "
+                "Omet max_chars pour la valeur par défaut 2000, sinon entier JSON de 1 à 8000, "
+                "pas de chaîne, d'unité ni de valeur décimale. Le plafond couvre le texte total. "
+                "Utilise le span_id exact retourné pour evidence.cite."
             ),
             input_schema={
                 "type": "object",
                 "properties": {
                     "span_id": {"type": "string"},
                     "source_id": {"type": "string"},
-                    "max_chars": {"type": "integer"},
+                    "max_chars": {"type": "integer", "minimum": 1, "maximum": 8000, "default": 2000},
                 },
+                "anyOf": [{"required": ["span_id"]}, {"required": ["source_id"]}],
             },
             effect_class=EffectClass.READ,
             idempotent=True,

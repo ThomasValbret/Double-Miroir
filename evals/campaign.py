@@ -576,25 +576,54 @@ def run_arm(target,key,client,ledger,c,variant,pack,output_limit,effort,budget,d
     return data
 
 
-def tasks(stages):
+def tasks(stages, series=None):
+    """Stable identifiers: stage or stage:case_id. No inferred aliases."""
+    selected = set(series or ())
     for stage in STAGES:
         if stage not in stages:
             continue
         if stage in {"paired","context"}:
             a,b=("raw","plain") if stage=="paired" else ("context_full","context_adaptive")
-            for c in load_cases():
-                yield stage,c,a,b
+            rows=((c,a,b) for c in load_cases())
         else:
-            for c,a,b in ABLATIONS[stage]:
+            rows=ABLATIONS[stage]
+        for c,a,b in rows:
+            if not selected or stage in selected or f"{stage}:{c['id']}" in selected:
                 yield stage,c,a,b
 
 
-def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit,context_mode="adaptive"):
-    probe=memory_probe() if "memory" in stages else None
+def series_catalog():
+    return [{"series":f"{stage}:{c['id']}","stage":stage,"case_id":c["id"],
+             "arms":[a,b],"category":c["category"]}
+            for stage,c,a,b in tasks(STAGES)]
+
+
+def resolve_series(stages, series):
+    if stages is None:
+        stages=list(STAGES) if series else list(STAGES[:4])
+    if len(set(stages))!=len(stages) or any(s not in STAGES for s in stages):
+        raise ValueError("invalid or duplicate stage")
+    catalog={row["series"]:row["stage"] for row in series_catalog()}
+    allowed={**{s:s for s in STAGES},**catalog}
+    if series:
+        if len(set(series))!=len(series):
+            raise ValueError("duplicate series")
+        for selector in series:
+            if selector not in allowed or allowed[selector] not in stages:
+                raise ValueError("unknown or excluded series: "+selector)
+    chosen=list(tasks(stages,series))
+    if not chosen:
+        raise ValueError("empty campaign selection")
+    return stages,chosen
+
+
+def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit,context_mode="adaptive",series=None):
+    stages,chosen=resolve_series(stages,series)
+    probe=memory_probe() if any(stage=="memory" for stage,_,_,_ in chosen) else None
     if probe is not None:
         emit({"event":"memory_probe",**probe})
     pairs=[]
-    planned=len(targets)*repeats*sum(1 for _ in tasks(stages))
+    planned=len(targets)*repeats*len(chosen)
     for target in targets:
         if ledger.stop_reason:
             break
@@ -609,7 +638,7 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit,con
         transport=GuardedTransport(ledger,target,base,inner)
         with httpx.Client(transport=transport,timeout=httpx.Timeout(TIMEOUT),follow_redirects=False,trust_env=False) as client:
             for repeat in range(repeats):
-                for index,(stage,c,a,b) in enumerate(tasks(stages)):
+                for index,(stage,c,a,b) in enumerate(chosen):
                     if ledger.stop_reason:
                         break
                     order=[a,b] if (index+repeat)%2==0 else [b,a]
@@ -641,7 +670,7 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit,con
                     break
     groups={}
     for target in targets:
-        for stage,c,a,b in tasks(stages):
+        for stage,c,a,b in chosen:
             name=target.id+"/"+stage+"/"+a+"__"+b
             subset=[p for p in pairs if p["target"]==target.id and p["stage"]==stage and p["arm_names"]==[a,b]]
             if name in groups:
@@ -649,6 +678,14 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit,con
             groups[name]=summarize(subset)
             groups[name]["mechanism_activation"]={key:sum(bool(p["harness"].get("mechanism_observed",{}).get(key))
                 for p in subset) for key in ("cognitive","delegate","research","planner","memory")}
+            groups[name]["research_diagnostics"]={
+                arm:{"unverified_citation_markers":sum(p[arm].get("unverified_citation_markers",0) for p in subset),
+                     "final_synthesis_attempts":sum(len(p[arm].get("final_synthesis_attempts",[])) for p in subset),
+                     "refused_batches":sum(len(p[arm].get("refused_batches",[])) for p in subset),
+                     "correct_abstentions":sum(p[arm].get("correct_abstention")==1 for p in subset),
+                     "abstentions_scored":sum(p[arm].get("correct_abstention") is not None for p in subset)}
+                for arm in ("raw","harness")
+            }
             groups[name]["prompt_profiles"]={
                 arm:{profile:sum(1 for p in subset if
                     (p[arm].get("contexts") or [{}])[0].get("prompt_profile",{}).get("selected")==profile)
@@ -698,8 +735,13 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit,con
 def run_cli(args):
     if not 1<=args.repeats<=20 or not 1<=args.output_limit<=65536 or not 1<=args.deadline_seconds<=86400:
         raise SystemExit("invalid repeats, output limit or deadline")
-    if len(set(args.stages))!=len(args.stages):
-        raise SystemExit("duplicate campaign stage")
+    if args.list_series:
+        print(json.dumps({"stages":list(STAGES),"series":series_catalog()},ensure_ascii=False,indent=2))
+        return 0
+    try:
+        stages,chosen=resolve_series(args.stages,args.series)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     if args.config and not (args.live or args.plan):
         raise SystemExit("--config requires --live or --plan")
     try:
@@ -711,8 +753,9 @@ def run_cli(args):
             or (args.budget_usd is not None and
                 (not math.isfinite(args.budget_usd) or not 0<=args.budget_usd<=10000))):
         raise SystemExit("invalid campaign caps")
-    plan={"targets":[t.public() for t in targets],"stages":args.stages,"repeats":args.repeats,
-          "planned_pairs":len(targets)*args.repeats*sum(1 for _ in tasks(args.stages)),
+    plan={"targets":[t.public() for t in targets],"stages":stages,"repeats":args.repeats,
+          "series":[f"{stage}:{case['id']}" for stage,case,_,_ in chosen],
+          "planned_pairs":len(targets)*args.repeats*len(chosen),
           "output_limit":args.output_limit,"max_calls":args.max_calls,"budget_usd":args.budget_usd,
           "deadline_seconds":args.deadline_seconds,"source_fixture_only":True,
           "context_mode":args.context_mode}
@@ -753,7 +796,7 @@ def run_cli(args):
             os.fsync(file.fileno())
         from double_miroir import __version__
         emit({"event":"start","schema":1,"mode":"live" if args.live else "scripted_fixture",
-              "version":__version__,"plan":plan,"suite_sha256":digest(list(tasks(args.stages))),
+              "version":__version__,"plan":plan,"suite_sha256":digest(chosen),
               "runner_sha256":hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               "usage_provenance":"adapter_reported_or_estimated" if args.live else "scripted_not_billing",
               "tariff_provenance":"operator_supplied_reservation_bound","public_web_quality":"not_tested"})
@@ -761,9 +804,9 @@ def run_cli(args):
                       output_limit=args.output_limit)
         try:
             with isolated_environment():
-                summary=run_campaign(targets,keys,ledger,stages=args.stages,repeats=args.repeats,
+                summary=run_campaign(targets,keys,ledger,stages=stages,repeats=args.repeats,
                                      output_limit=args.output_limit,live=args.live,emit=emit,
-                                     context_mode=args.context_mode)
+                                     context_mode=args.context_mode,series=args.series)
         except (Exception,KeyboardInterrupt) as exc:
             emit({"event":"summary","complete":False,"structural_ok":False,
                   "error_type":type(exc).__name__,"stop_reason":ledger.stop_reason,

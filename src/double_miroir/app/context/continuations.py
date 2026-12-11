@@ -130,3 +130,25 @@ def reconstruct(
         if len(_dump(messages)) <= target_chars:
             break
     return messages, refs
+
+
+def final_synthesis_messages(messages: list[dict[str, Any]], reason: str) -> list[dict[str, Any]]:
+    """One explicit host instruction for a tool-free final call.
+
+    No native calls/results are manufactured, no new sources admitted, no
+    previous instructions removed. Replace an earlier copy on reconstruction.
+    """
+    retained = [m for m in messages if m.get("layer") != "final_synthesis"]
+    instruction = {
+        "role": "system", "layer": "final_synthesis",
+        "content": (
+            "[HOST FINAL SYNTHESIS] No more tools are available. Answer now using only "
+            "the admitted information and actual successful receipts. Do not emit tool "
+            "calls, JSON tool arguments, a promise to continue later, or invented citations. "
+            "Distinguish verified facts from candidates; acknowledge unresolved limits. "
+            "Use the requested language and format. For a citation reproduce the exact "
+            "registered claim immediately followed by its returned marker; otherwise omit it."
+        ),
+    }
+    # Keep system messages ahead of data and native assistant/tool pairs.
+    return [instruction, *retained]
