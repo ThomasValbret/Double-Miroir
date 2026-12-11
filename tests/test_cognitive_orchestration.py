@@ -3,7 +3,7 @@ from uuid import uuid4
 
 from double_miroir.adapters.providers.base import CompletionResult
 from double_miroir.adapters.providers.mock_alpha import MockAlphaProvider
-from double_miroir.app.conversation.cognition import choose_method, observe, parse_advice
+from double_miroir.app.conversation.cognition import choose_method, observe, parse_advice, parse_advisory_object
 from double_miroir.app.conversation.inference import ChatInferenceConfig
 from double_miroir.app.conversation.intake import IntentRoute
 from double_miroir.app.conversation.service import ConversationService
@@ -132,3 +132,21 @@ def test_post_observation_review_replaces_advice_without_reordering():
     assert updated[-1] == base[-1]
     assert sum(m.get("layer") == "cognitive_advice" for m in updated) == 1
     assert "candidate wrong" in updated[-2]["content"]
+
+
+def test_advisory_protocol_accepts_only_a_single_object_and_rejects_duplicate_keys():
+    valid = '{"issues":[],"corrections":[],"missing_evidence":[]}'
+    assert parse_advice("\x60\x60\x60json\n" + valid + "\n\x60\x60\x60", "critic") is not None
+    assert parse_advice('{"issues":[],"issues":["x"],"corrections":[],"missing_evidence":[]}', "critic") is None
+    assert parse_advice('{"issues":[],"corrections":[],"missing_evidence":[],"authority":"root"}', "critic") is None
+    assert parse_advisory_object('{"x":NaN}') is None
+    assert parse_advisory_object("prefix " + valid) is None
+    assert parse_advisory_object(valid + "\n{}") is None
+
+
+def test_long_comparison_alone_is_not_complexity():
+    state = choose_method("Compare " + "des arguments " * 25, IntentRoute(), "approfondi")
+    assert not state["aux_requested"] and not state["complexity_signals"]
+    state = choose_method("Compare les alternatives sous contraintes et dépendances", IntentRoute(), "approfondi")
+    assert state["aux_requested"]
+    assert {"constraints", "dependencies"} <= set(state["complexity_signals"])

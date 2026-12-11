@@ -32,7 +32,11 @@ def test_strategy_is_proportionate_and_does_not_grant_mission_authority():
     assert route("Délègue une critique",route="mission-worker:text:fixture")["limit"]==0
     m=route("Crée une mission avec plusieurs agents")
     assert m["strategy"]=="mission_candidate" and m["limit"]==0
-    assert route("Compare " + "des arguments " * 25,effort="approfondi")["strategy"]=="delegated"
+    assert route("Compare " + "des arguments " * 25,effort="approfondi")["strategy"]=="direct"
+    assert route("Compare les alternatives sous contraintes et dépendances",effort="approfondi")["strategy"]=="delegated"
+    assert route("Explique la délégation cognitive")["strategy"]=="direct"
+    assert route("What is a subagent?")["strategy"]=="direct"
+    assert route("Comment fonctionne la commande delegate ?",effort="approfondi")["strategy"]=="direct"
 
 
 def create(svc, content, *, budget=None):
