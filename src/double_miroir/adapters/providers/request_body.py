@@ -300,6 +300,8 @@ def prepare_request_body(
             for k, v in _strip_secrets(dict(options)).items()
             if k not in SECRET_KEYS
         }
+    from double_miroir.adapters.providers.native_controls import effective_tool_options
+    clean_opts = effective_tool_options(provider, model, tools, clean_opts)
     use_cache = bool(clean_opts.get("cache_prefix"))
     native = encode_native_wire(
         dialect_l, messages, tools, cache_prefix=use_cache
@@ -356,6 +358,10 @@ def prepare_request_body(
     if max_tokens is not None:
         # Native field names kept beside generic max_tokens for measurement.
         envelope["max_tokens"] = int(max_tokens)
+        if provider == "openai":
+            from double_miroir.adapters.providers.packs import _openai_reasoning_capable
+            if _openai_reasoning_capable(model):
+                envelope["max_completion_tokens"] = int(max_tokens)
         if (native.get("kind") or "") == "gemini":
             envelope["maxOutputTokens"] = int(max_tokens)
     has_thinking = bool(clean_opts.get("thinking") or clean_opts.get("reasoning_effort"))

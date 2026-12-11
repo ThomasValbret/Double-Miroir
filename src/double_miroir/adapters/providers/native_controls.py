@@ -19,7 +19,7 @@ class NativeModelSettings(BaseModel):
     frequency_penalty: float | None = Field(default=None, ge=-2, le=2, allow_inf_nan=False)
     presence_penalty: float | None = Field(default=None, ge=-2, le=2, allow_inf_nan=False)
     seed: int | None = Field(default=None, ge=0, le=2147483647, strict=True)
-    reasoning_effort: Literal["low", "medium", "high"] | None = None
+    reasoning_effort: Literal["none", "low", "medium", "high", "xhigh", "max"] | None = None
     reasoning_budget: int | None = Field(default=None, ge=128, le=32768, strict=True)
     max_context_tokens: int | None = Field(default=None, ge=1024, le=10_000_000, strict=True)
     max_prompt_tokens: int | None = Field(default=None, ge=128, le=10_000_000, strict=True)
@@ -49,7 +49,9 @@ def capability_matrix(pack):
         number("seed", 0, 2147483647, True)
         if m.startswith("gemini-2.0-flash"):
             number("top_k", 1, 64, True)
-    if p == "openai" and c.supports_reasoning_effort and re.match(r"^(gpt-5(?:-mini|-nano)?|o3(?:-mini)?|o4-mini)(?:$|-\d{4}-)", m):
+    if p == "openai" and c.supports_reasoning_effort and tools_require_effort_none(pack.provider, pack.model):
+        matrix["reasoning_effort"] = {"choices": ["none", "low", "medium", "high", "xhigh", "max"], "default": None}
+    elif p == "openai" and c.supports_reasoning_effort and re.match(r"^(gpt-5(?:-mini|-nano)?|o3(?:-mini)?|o4-mini)(?:$|-\d{4}-)", m):
         matrix["reasoning_effort"] = {"choices": ["low", "medium", "high"], "default": None}
     if p == "anthropic" and c.supports_thinking and re.match(r"^(claude-3-7-sonnet|claude-sonnet-4|claude-opus-4)(?:$|-\d{8}$)", m):
         number("reasoning_budget", 1024, min(32768, (c.max_output_tokens or 32769)-1), True)
@@ -101,6 +103,28 @@ def explicit_wire(pack, settings):
         elif pack.provider == "gemini":
             opts["thinkingConfig"] = {"thinkingBudget": budget, "includeThoughts": True}
     return opts
+
+
+def tools_require_effort_none(provider, model):
+    """Qualified Chat Completions restriction, observed in the Dec 11 campaign.
+
+    Do not generalize to all OpenAI-compatible servers or all reasoning models.
+    """
+    return provider.lower() == "openai" and bool(
+        re.fullmatch(r"gpt-6-luna(?:-\d{4}-\d{2}-\d{2})?", model.lower()))
+
+
+def effective_tool_options(provider, model, tools, options):
+    """A tool-bearing Luna request cannot carry non-none native effort.
+
+    Apply this same transformation in the measured request and the adapter.
+    The host still controls planning, tools and auxiliary calls; only native
+    reasoning of this particular Chat Completions request is disabled.
+    """
+    out = dict(options or {})
+    if tools and tools_require_effort_none(provider, model):
+        out["reasoning_effort"] = "none"
+    return out
 
 
 def native_sampling_wire(dialect, options):
