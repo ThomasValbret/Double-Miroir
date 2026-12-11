@@ -224,6 +224,11 @@ def harness_arm(svc, profile, connection, case, *, model=MODEL, effort="auto",
          "research_calls":sum(1 for e in events if e.event_type=="run.call_record"
                               and str(e.payload.get("phase","")).startswith("research")),
          "citation_count":len(msg.citation_refs or []) if msg is not None else 0,
+         "unverified_citation_markers":answer.count("[citation non vérifiée]"),
+         "final_synthesis_attempts":[{k:e.payload.get(k) for k in ("reason","call_index")}
+                                   for e in events if e.event_type=="tools.final_synthesis"],
+         "refused_batches":[{k:e.payload.get(k) for k in ("reason","count","remaining")}
+                           for e in events if e.event_type=="tools.batch_refused"],
          "tool_receipts":[{"tool":e.payload.get("tool"),"ok":e.payload.get("ok"),
                            "refused":e.payload.get("refused")} for e in events
                            if e.event_type=="tool.observation"],

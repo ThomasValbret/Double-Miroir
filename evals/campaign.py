@@ -678,6 +678,14 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit,con
             groups[name]=summarize(subset)
             groups[name]["mechanism_activation"]={key:sum(bool(p["harness"].get("mechanism_observed",{}).get(key))
                 for p in subset) for key in ("cognitive","delegate","research","planner","memory")}
+            groups[name]["research_diagnostics"]={
+                arm:{"unverified_citation_markers":sum(p[arm].get("unverified_citation_markers",0) for p in subset),
+                     "final_synthesis_attempts":sum(len(p[arm].get("final_synthesis_attempts",[])) for p in subset),
+                     "refused_batches":sum(len(p[arm].get("refused_batches",[])) for p in subset),
+                     "correct_abstentions":sum(p[arm].get("correct_abstention")==1 for p in subset),
+                     "abstentions_scored":sum(p[arm].get("correct_abstention") is not None for p in subset)}
+                for arm in ("raw","harness")
+            }
             groups[name]["prompt_profiles"]={
                 arm:{profile:sum(1 for p in subset if
                     (p[arm].get("contexts") or [{}])[0].get("prompt_profile",{}).get("selected")==profile)

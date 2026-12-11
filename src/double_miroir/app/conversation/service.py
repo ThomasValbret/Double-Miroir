@@ -4138,10 +4138,12 @@ class ConversationService:
                     # Prefer the admitted user request and the executed result
                     # over optional future tool schemas on a small context window.
                     stream_tools = None
+                    working["tool_stop_reason"] = "context_requires_final_synthesis"
+                    messages=final_synthesis_messages(messages,working["tool_stop_reason"])
+                    working["provider_messages"]=messages
                     rebudget = self._rebudget_after_body_change(
                         run_id, call_index=tool_round, include_tools=False
                     )
-                    working["tool_stop_reason"] = "context_requires_final_synthesis"
                     self.orchestrator.journal.append(
                         run_id, "tools.context_fallback", state=RunState.SYNTHESIZE,
                         payload={"reason": working["tool_stop_reason"],
@@ -4156,6 +4158,8 @@ class ConversationService:
                         target_chars=0, allow_references=bool(working.get("observation_refs_admitted")),
                         permitted_refs=set(working.get("observation_refs_admitted") or []))
                     working["active_observation_refs"] = refs
+                    if tools_payload and not stream_tools:
+                        messages=final_synthesis_messages(messages,working.get("tool_stop_reason") or "native_tool_round_limit")
                     working["provider_messages"] = messages
                     working.get("cognitive", {})["advice_admitted"] = False
                     rebudget = self._rebudget_after_body_change(
