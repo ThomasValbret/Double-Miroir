@@ -93,7 +93,7 @@ def test_full_path_preserves_context_dependencies(dependency):
             content="Nivalis couleur préférée MEMORY_WITNESS",subject_key="explicit:profile:nivalis:colour",
             preference_origin=PreferenceOrigin.EXPLICIT)
     elif dependency=="custom":
-        svc.chat_preferences.patch(owner.id,None,0,{"system_prompt":"CUSTOM_WITNESS"})
+        svc.chat_preferences.patch(owner.id,conv.id,0,{"system_prompt":"CUSTOM_WITNESS"})
     elif dependency=="attachment":
         rec=svc.attachments.upload(actor=owner.id,profile_id=owner.id,
             filename="note.txt",content=b"ATTACHMENT_WITNESS",content_type="text/plain")
