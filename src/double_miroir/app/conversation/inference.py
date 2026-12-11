@@ -67,6 +67,9 @@ class ChatInferenceConfig:
     enable_async_postprocess: bool = False  # legacy umbrella; prefer enable_suggestions
     enable_suggestions: bool = False  # on-demand only (étape 8)
     enable_debate: bool = False
+    # Adaptive only changes the instruction presentation, never data authority.
+    # "full" retains the previous prompt for controlled comparisons.
+    context_prompt_mode: str = "adaptive"
     # Additional plan/review passes only on explicit deliberation or deep complex turns.
     enable_cognitive_aux: bool = True
     enable_native_delegation: bool = True
@@ -112,8 +115,12 @@ def config_from_env() -> ChatInferenceConfig:
         "DM_ENABLE_SUGGESTIONS",
         base.enable_suggestions or enable_async_postprocess,
     )
+    context_prompt_mode = (os.environ.get("DM_CONTEXT_PROMPT_MODE") or base.context_prompt_mode).strip().lower()
+    if context_prompt_mode not in {"adaptive", "full"}:
+        raise ValueError("DM_CONTEXT_PROMPT_MODE must be adaptive or full")
     return ChatInferenceConfig(
         product_name=product,
+        context_prompt_mode=context_prompt_mode,
         editor_name=editor,
         timezone=tz,
         classification=base.classification,

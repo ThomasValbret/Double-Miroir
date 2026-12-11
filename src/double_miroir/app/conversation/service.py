@@ -1694,6 +1694,7 @@ class ConversationService:
             "enable_rewrite": self.inference.enable_rewrite,
             "enable_intake_aux": self.inference.enable_intake_aux,
             "enable_cognitive_aux": self.inference.enable_cognitive_aux,
+            "context_prompt_mode": self.inference.context_prompt_mode,
             "enable_native_delegation": self.inference.enable_native_delegation,
             "enable_research_planner": self.inference.enable_research_planner,
             "enable_compaction": self.inference.enable_compaction,
@@ -2758,6 +2759,44 @@ class ConversationService:
                 for r in corpus_refs
             ]
 
+        # Select only after recall and source admission, not from length alone.
+        # Old frozen runs without a mode keep the full prompt. No retrieval or
+        # authority checks are bypassed by selecting a compact presentation.
+        from double_miroir.app.context.prompt_profile import select_prompt_profile
+        prompt_profile = select_prompt_profile(
+            mode=str(locked.get("context_prompt_mode") or "full"),
+            route=str(working.get("command_route") or ""),
+            text=str(working.get("raw_user_message") or run.goal),
+            intent=intent, cognitive=cognitive,
+            strategy=(working.get("agentic_route") or {}).get("strategy"),
+            effort=str(locked.get("effort") or "auto"),
+            has_tools=bool(announced or intent.tool_names()),
+            has_context=bool(history or summary or memory_rows or project
+                or profile.instructions.strip() or artifact_ids or canvas_pins
+                or raw_att or attachment_refs or working.get("source_ids")
+                or working.get("source_selection") or working.get("vision_parts")
+                or working.get("multi_turn") or worker_mode or working.get("mission_advice")
+                or working.get("multi_history_hits") or working.get("debate_providers")
+                or working.get("documentary_report")
+                or (working.get("chat_preferences") or {}).get("biography")
+                or (working.get("chat_preferences") or {}).get("system_prompt") is not None
+                or self.tools.evidence.list_entries(run_id=run_id)),
+        )
+        if prompt_profile["selected"] == "compact":
+            system = build_system_skeleton(self.inference, include_tool_loop=False,
+                announced_tools=[], prompt_profile="compact")
+            working["system_skeleton"] = system
+            working["system_prompt_meta"] = system_prompt_meta(prompt_profile="compact")
+            # Full mode retains the historical wire baseline, including its
+            # fallback registry. Compact sends no fictitious tool descriptions.
+            tool_schemas = []
+        working["prompt_profile"] = {**prompt_profile,
+            "prompt_id": working["system_prompt_meta"]["prompt_id"],
+            "prompt_version": working["system_prompt_meta"]["prompt_version"],
+            "prompt_fingerprint": working["system_prompt_meta"]["prompt_fingerprint"],
+            "system_chars": len(system),
+        }
+
         assembly = self.context_builder.build(
             profile=profile,
             project=project,
@@ -3047,6 +3086,7 @@ class ConversationService:
             prepared_body=prepared.as_public_dict(),
         )
         manifest["call_index"] = 0
+        manifest["prompt_profile"] = dict(working["prompt_profile"])
         if documentary:
             manifest["documentary"]={k:v for k,v in report.items()
                 if k not in {"documents","missing_sources","candidate_conflicts","themes"}}
@@ -3073,6 +3113,7 @@ class ConversationService:
                     "generation": manifest.get("generation"),
                     "call_index": 0,
                     "body_chars": body_chars,
+                    "prompt_profile": manifest["prompt_profile"],
                     "fits": gen_budget.fits,
                     "breakdown": prepared.breakdown.as_dict(),
                 },
