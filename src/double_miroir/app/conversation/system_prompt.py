@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from double_miroir.app.conversation.inference import ChatInferenceConfig
-from double_miroir.app.prompt.catalog import SYSTEM_MAIN_V1, TOOL_LOOP_V1
+from double_miroir.app.prompt.catalog import SYSTEM_MAIN_V1, SYSTEM_COMPACT_V1, TOOL_LOOP_V1
 
 
 # Backward-compatible alias — content now comes from versioned catalog.
@@ -25,8 +25,21 @@ def build_system_skeleton(
     effort: str = "auto",
     budget_note: str = "",
     custom_prompt: str | None = None,
+    prompt_profile: str = "full",
 ) -> str:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if prompt_profile == "compact":
+        if custom_prompt is not None or announced_tools or personal_memory.strip():
+            raise ValueError("compact prompt requires an uncustomized direct turn")
+        meta = system_prompt_meta(prompt_profile="compact")
+        return "\n".join((
+            SYSTEM_COMPACT_V1.content.strip(),
+            f"[META] produit={config.product_name} date={now} tz={config.timezone}",
+            f"[PROMPT] id={meta['prompt_id']} v={meta['prompt_version']} fp={meta['prompt_fingerprint']}",
+            "[RUN] Aucun outil annoncé pour ce tour.",
+        ))
+    if prompt_profile != "full":
+        raise ValueError("unknown prompt profile")
     memory_block = personal_memory.strip() or "(aucune)"
     tools_line = (
         ", ".join(announced_tools)
@@ -75,9 +88,9 @@ def format_memory_header(entries: list[str]) -> str:
     )
 
 
-def system_prompt_meta(custom_prompt: str | None = None) -> dict[str, str]:
+def system_prompt_meta(custom_prompt: str | None = None, *, prompt_profile: str = "full") -> dict[str, str]:
     if custom_prompt is None:
-        return SYSTEM_MAIN_V1.meta()
+        return (SYSTEM_COMPACT_V1 if prompt_profile == "compact" else SYSTEM_MAIN_V1).meta()
     import hashlib
     fp = hashlib.sha256(custom_prompt.encode("utf-8")).hexdigest()[:16]
     return {"prompt_id":"system.custom","prompt_version":"user:"+fp,"prompt_fingerprint":fp,"target":"chat"}

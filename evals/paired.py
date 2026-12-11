@@ -204,6 +204,7 @@ def harness_arm(svc, profile, connection, case, *, model=MODEL, effort="auto",
             "body_chars":manifest.get("body_chars"),"input_estimate":gen.get("input_tokens"),
             "output_limit":gen.get("effective_ceiling",gen.get("output_tokens")),
             "window":gen.get("window"),"measure_quality":gen.get("measure_quality"),
+            "prompt_profile":manifest.get("prompt_profile") or {},
             # The journal's initial manifest contains a count, not the
             # full private block list. Rebudget receipts omit memory IDs.
             "memory_ids":[str(mid) for mid in manifest["memory_ids"]]

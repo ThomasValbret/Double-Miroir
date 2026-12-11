@@ -1334,6 +1334,7 @@
           "Plafond de sortie autorisé : "+(g.effective_ceiling??g.output_tokens??"inconnu")+" tokens",
           "Fenêtre : "+(g.window??"inconnue")+" · "+(g.measure_quality||""),
           "Blocs : "+(x.blocks??"non enregistré")+" · mémoires : "+(x.memory_hits??"non enregistré")+" · historique : "+(x.history_blocks??"non enregistré"),
+          ...(x.prompt_profile?.selected?["Profil d’instructions : "+x.prompt_profile.selected+" · "+x.prompt_profile.reason+" · "+x.prompt_profile.prompt_id+" @ "+x.prompt_profile.prompt_version+" · "+x.prompt_profile.system_chars+" caractères système"]:[]),
           "Caractères mesurés : "+(x.body_chars??"?")+" · contenu : "+(parts.content_chars??"?")+" · outils : "+(parts.tools_chars??"?")+" · images : "+(parts.image_chars??"?")+" · enveloppe : "+(parts.envelope_chars??"?"),
           "Empreinte : "+(x.request_hash||"indisponible"));
         if(g.adjustment_reason)contextLines.push("Ajustement : "+g.adjustment_reason);

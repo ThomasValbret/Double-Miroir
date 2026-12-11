@@ -1160,6 +1160,9 @@ def create_app(service: ConversationService | None = None) -> Starlette:
                     "memory_hits": data.get("memory_hits"),
                     "history_blocks": data.get("history_blocks"),
                     "body_chars": manifest.get("body_chars"),
+                    "prompt_profile": {k:v for k,v in (manifest.get("prompt_profile") or {}).items()
+                        if k in {"policy_version","requested","selected","reason","prompt_id",
+                                 "prompt_version","prompt_fingerprint","system_chars"}},
                     "generation": {k: v for k, v in gen.items()
                         if k in {"window","input_tokens","output_tokens","reserve","fits",
                                  "effective_ceiling","requested_output","adjustment_reason",

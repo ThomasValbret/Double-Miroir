@@ -90,3 +90,19 @@ def test_campaign_fixture_all_stages(tmp_path):
         r for r in records if r["event"]=="pair_finished" and r["stage"]=="research"]
     assert result["excluded_source_wire_hits"]==0
     assert result["wire_calls"]==sum(r["event"]=="wire_reserved" for r in records)
+
+
+def test_context_ablation_compares_actual_wire_and_frozen_prompt(tmp_path):
+    records=[]
+    ledger=Ledger(records.append,max_calls=100,budget=100,deadline=120,output_limit=1024)
+    with isolated_environment():
+        result=run_campaign([FIXTURE],{"fixture":"fixture-only"},ledger,
+            stages=["context"],repeats=1,output_limit=1024,live=False,emit=records.append)
+    assert result["complete"] and result["structural_ok"],result
+    group=result["groups"]["fixture/context/context_full__context_adaptive"]
+    assert group["eligible_pairs"]==8 and group["ties"]==8
+    assert group["prompt_profiles"]["raw"]["full"]==8
+    assert group["prompt_profiles"]["harness"]["compact"]==8
+    size=group["paired_metrics"]["body_bytes"]
+    assert size["harness_mean"]<0.6*size["raw_mean"]
+    assert result["wire_calls"]==16
