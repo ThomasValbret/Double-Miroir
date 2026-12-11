@@ -706,14 +706,19 @@ class DeepResearchService:
             source = self.evidence.get_source(source_id)  # type: ignore[arg-type]
             spans = self.evidence.list_spans_for_source(source.id)
             clips = []
-            for sp in spans[:8]:
-                clips.append(
-                    {
-                        "span_id": str(sp.id),
-                        "locator": sp.locator,
-                        "text": (sp.text or "")[: max(200, max_chars // 4)],
-                    }
-                )
+            # max_chars is a total text budget, not eight independently
+            # sized excerpts. Preserve offsets and indicate missing tails.
+            remaining = max(0, int(max_chars))
+            selected = spans[:8]
+            for i, sp in enumerate(selected):
+                if remaining <= 0:
+                    break
+                text = sp.text or ""
+                limit = max(1, remaining // (len(selected)-i))
+                clip = text[:limit]
+                remaining -= len(clip)
+                clips.append({"span_id": str(sp.id), "locator": sp.locator,
+                              "text": clip, "truncated": len(clip)<len(text)})
             return {
                 "ok": True,
                 "untrusted": True,
@@ -722,6 +727,7 @@ class DeepResearchService:
                 "uri": source.uri,
                 "title": source.title,
                 "spans": clips,
+                "truncated": len(clips)<len(spans) or any(row["truncated"] for row in clips),
                 "metadata": source.metadata,
             }
         except Exception as exc:  # noqa: BLE001 — surface as tool error

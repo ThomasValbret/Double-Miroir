@@ -2586,8 +2586,10 @@ class ConversationService:
         # Memory enters context once via ContextBuilder MEMORY bucket — not also
         # duplicated into the system skeleton header.
         intent = self._intent_from_working(working)
-        announced = allowed_worker_tools(working, agentic.announced(working, intent.announced_tool_names(),
-            self._provider_for_run(run_id).pack), self.tools.registry)
+        context_pack = self._provider_for_run(run_id).pack
+        announced = allowed_worker_tools(working, agentic.announced(
+            working, self._resolve_announced_tools(intent, pack=context_pack), context_pack),
+            self.tools.registry)
         working["announced_tools"] = list(announced)
         locked_inf = working.get("locked_inference") or {}
         system = build_system_skeleton(
@@ -2635,12 +2637,28 @@ class ConversationService:
             system += ("\n[HOST MISSION SUGGESTION] A durable mission may suit this request. "
                        "You can propose the plan and tell the user to open Missions to approve the mandate, "
                        "tools and budget. No mission is created or launched by this suggestion.")
+        if "research.evidence" in announced and "evidence.cite" in announced:
+            system += ("\n[RESEARCH CONTRACT] Réutilise d'abord les observations déjà reçues. "
+                       "Lis seulement les spans nécessaires, max_chars facultatif (entier 1..8000). "
+                       "N'appelle pas research.status si le résultat est déjà terminal. "
+                       "Pour une citation, relis le span, utilise son identifiant retourné, "
+                       "puis evidence.cite avec citation textuelle exacte et affirmation. "
+                       "Dans la réponse finale, recopie exactement l'affirmation suivie du marker reçu, "
+                       "sans autre mise en forme entre les deux. Un extrait consulté n'est pas une citation. "
+                       "Si le format demandé exclut les citations, ne rajoute pas de marker.")
         if summary:
             system = system + "\n\n[COMPACTION]\n" + summary
         working["system_skeleton"] = system
 
         tool_schemas = []
-        for name in (announced if worker_mode or working.get("multi_turn") else (announced or intent.tool_names() or ["search.cited", "files.read"])):
+        # No tool schema in the system prompt for a tool absent from the
+        # actual host allowlist (including the no-tool campaign control).
+        # Preserve the historical fallback only for ordinary direct full
+        # turns until the full/compact ablation is requalified.
+        registry_names = announced or (
+            ["search.cited", "files.read"]
+            if not worker_mode and not working.get("multi_turn") and not intent.needs_tools else [])
+        for name in registry_names:
             try:
                 definition = self.tools.registry.get(name)
             except KeyError:
@@ -4030,6 +4048,8 @@ class ConversationService:
         working["tool_policy_max_calls"] = max_tool_calls
         working["tool_policy_rounds_allowed"] = max_tool_rounds
         allow_tools = bool(tools_payload)
+        research_turn = bool(intent.recherche_web and "research.deep" in announced)
+        from double_miroir.app.context.continuations import final_synthesis_messages
         for tool_round in range(max_tool_rounds + 1):
             pending_tools: list[ToolCallDelta] = []
             round_done = False
@@ -4080,6 +4100,30 @@ class ConversationService:
                         state=RunState.SYNTHESIZE, payload={"call_index": tool_round, "refs": refs})
                 working["active_observation_refs"] = refs
                 working["provider_messages"] = messages
+            # Reserve room for a final answer before spending another
+            # research inference. This is a conservative estimate, not a
+            # guarantee that a larger observation or supplier bill will fit.
+            if stream_tools and research_turn:
+                rate = float(getattr(pack, "cost_per_1k_tokens_usd", 0) or 0)
+                trial = prepare_request_body(dialect=pack.tool_dialect, provider=pack.provider,
+                    model=pack.model, messages=messages, tools=stream_tools,
+                    max_tokens=main_max_tokens, temperature=main_temperature,
+                    options=effort_options, stream=True)
+                final_trial = prepare_request_body(dialect=pack.tool_dialect, provider=pack.provider,
+                    model=pack.model, messages=final_synthesis_messages(messages,"research_budget_reserve"),
+                    tools=None, max_tokens=main_max_tokens, temperature=main_temperature,
+                    options=effort_options, stream=True)
+                projected = (trial.tokens_est+final_trial.tokens_est+2*main_max_tokens+512)*rate/1000
+                if budget.remaining_steps()<2 or budget.would_exceed(extra_cost=projected):
+                    stream_tools=None
+                    allow_tools=False
+                    working["tool_stop_reason"]="research_budget_reserve"
+            if tools_payload and not stream_tools:
+                reason=working.get("tool_stop_reason") or "native_tool_round_limit"
+                messages=final_synthesis_messages(messages,reason)
+                working["provider_messages"]=messages
+                self.orchestrator.journal.append(run_id,"tools.final_synthesis",
+                    state=RunState.SYNTHESIZE,payload={"reason":reason,"call_index":tool_round})
             # Preloads and continuation observations are part of the actual request.
             # Always measure them before the provider call, with the exact tool set.
             if tool_round > 0 or working.get("tool_preloads_sourced") or tools_payload or working.get("resume_final_only"):
@@ -4249,10 +4293,18 @@ class ConversationService:
                 working["tool_stop_reason"] = "run_budget_exhausted"
                 break
             if not stream_tools or len(pending_tools) > max_tool_calls - executed_tool_calls:
-                # A batch is atomic at the protocol boundary: never silently drop
-                # calls and send an assistant turn with missing results.
+                # Reject the WHOLE unexecuted batch. For read-only research
+                # only, use the next bounded iteration for a tool-free final
+                # attempt based on previous observations, never fake results.
                 finish_reason = "tool_limit"
                 working["tool_stop_reason"] = "tool_budget_exhausted"
+                if stream_tools and research_turn and tool_round<max_tool_rounds:
+                    allow_tools=False
+                    stop_no_progress=True
+                    self.orchestrator.journal.append(run_id,"tools.batch_refused",
+                        state=RunState.SYNTHESIZE,payload={"reason":"tool_budget_exhausted",
+                        "count":len(pending_tools),"remaining":max_tool_calls-executed_tool_calls})
+                    continue
                 break
             ids = [(tc.id or "").strip() for tc in pending_tools]
             if not all(ids) or len(set(ids)) != len(ids):
@@ -4487,7 +4539,8 @@ class ConversationService:
                     working["tool_stop_reason"] = "repeated_read_no_progress"
             # Detect repeated read-only calls with identical arguments/results.
             # Do not assume that a repeated effect is safe to replay.
-            if all(o.get("tool") in {"workspace.read", "workspace.list", READ_TOOL}
+            if all(o.get("tool") in {"workspace.read", "workspace.list", READ_TOOL,
+                                      "research.evidence", "research.status"}
                    for o in observations):
                 signature = hashlib.sha256(json.dumps([
                     (tc.name, tc.arguments, o.get("output"), o.get("error"))

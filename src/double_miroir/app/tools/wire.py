@@ -84,6 +84,16 @@ def normalize_tool_arguments(tool_name: str, args: dict[str, Any]) -> dict[str, 
         query = str(out.get("query") or "").strip()
         if not question and query:
             out["question"] = query
+    if tool_name == "research.evidence":
+        # Live GLM emits quoted decimal counts. Convert only a lossless,
+        # bounded representation of this read-only display-size argument.
+        # Other numeric fields, IDs, effects and malformed values still
+        # pass through the strict schema gate unchanged.
+        value = out.get("max_chars")
+        if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,3}", value):
+            number = int(value)
+            if 1 <= number <= 8000:
+                out["max_chars"] = number
     return out
 
 
