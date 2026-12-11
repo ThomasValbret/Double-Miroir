@@ -852,8 +852,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_campaign.add_argument("--output-limit", type=int, default=4096)
     p_campaign.add_argument("--context-mode", choices=["adaptive","full"], default="adaptive",
                             help="Prompt policy for ordinary campaign arms")
-    p_campaign.add_argument("--stages", nargs="+", choices=["paired","memory","cognition","research","context"], default=["paired","memory","cognition","research"],
-                            help="Add context to compare full and adaptive prompts directly")
+    p_campaign.add_argument("--stages", nargs="+", choices=["paired","memory","cognition","research","context"], default=None,
+                            help="Coarse switch; default paired memory cognition research")
+    p_campaign.add_argument("--series", nargs="+", help="Select exact stage or stage:case_id (see --list-series)")
+    p_campaign.add_argument("--list-series", action="store_true", help="List all series and arms without inference")
     p_campaign.set_defaults(func=lambda args: campaign_module().run_cli(args))
     p_report = eval_sub.add_parser("report", help="Inspect a campaign receipt and detect incomplete runs")
     p_report.add_argument("report", type=str)

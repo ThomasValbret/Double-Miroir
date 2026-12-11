@@ -106,3 +106,31 @@ def test_context_ablation_compares_actual_wire_and_frozen_prompt(tmp_path):
     size=group["paired_metrics"]["body_bytes"]
     assert size["harness_mean"]<0.6*size["raw_mean"]
     assert result["wire_calls"]==16
+
+
+def test_individual_series_switch_and_plan(tmp_path,capsys):
+    parser=build_parser()
+    args=parser.parse_args(["evals","campaign","--list-series"])
+    assert args.func(args)==0
+    catalog=json.loads(capsys.readouterr().out)
+    assert len(catalog["series"])==22
+    args=parser.parse_args(["evals","campaign","--plan","--repeats","2","--series",
+                            "research:research.tools","context:fr.arithmetic"])
+    assert args.func(args)==0
+    plan=json.loads(capsys.readouterr().out)
+    assert plan["planned_pairs"]==4
+    assert set(plan["series"])=={"research:research.tools","context:fr.arithmetic"}
+    for selection in [["--series","unknown"],["--stages","memory","--series","research"]]:
+        args=parser.parse_args(["evals","campaign","--plan",*selection])
+        with pytest.raises(SystemExit):
+            args.func(args)
+    records=[]
+    ledger=Ledger(records.append,max_calls=10,budget=100,deadline=60,output_limit=1024)
+    with isolated_environment():
+        report=run_campaign([FIXTURE],{"fixture":"fixture-only"},ledger,
+            stages=["paired","context"],series=["context:fr.arithmetic"],repeats=1,
+            output_limit=1024,live=False,emit=records.append)
+    assert report["complete"] and report["structural_ok"]
+    assert report["planned_pairs"]==report["finished_pairs"]==1
+    assert list(report["groups"])==["fixture/context/context_full__context_adaptive"]
+    assert report["wire_calls"]==2
