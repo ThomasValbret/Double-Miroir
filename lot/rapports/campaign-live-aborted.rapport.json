@@ -1,0 +1,9 @@
+{
+  "complete": false,
+  "reason": "invalid_or_interrupted_receipt",
+  "observed": {
+    "wire_reserved": 123,
+    "pair_finished": 57,
+    "arm_finished": 115
+  }
+}

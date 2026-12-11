@@ -1,0 +1,28 @@
+{
+  "targets": [
+    {
+      "id": "4mini",
+      "provider": "openai",
+      "model": "gpt-4o-mini",
+      "key_env": "OPENAI_API_KEY",
+      "input_usd_per_million": 0.15,
+      "output_usd_per_million": 0.60
+    },
+    {
+      "id": "5.3-nano",
+      "provider": "openai",
+      "model": "gpt-5.4-nano",
+      "key_env": "OPENAI_API_KEY",
+      "input_usd_per_million": 0.20,
+      "output_usd_per_million": 1.25
+    },
+    {
+      "id": "7-luna",
+      "provider": "openai",
+      "model": "gpt-6-luna",
+      "key_env": "OPENAI_API_KEY",
+      "input_usd_per_million": 0.10,
+      "output_usd_per_million": 0.50
+    }
+  ]
+}
