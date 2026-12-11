@@ -218,7 +218,10 @@ def test_system_prompt_carries_catalog_fingerprint():
     list(svc.stream_run(run.id))
     working = svc.orchestrator.working_memory(run.id)
     skeleton = working.get("system_skeleton") or ""
-    assert SYSTEM_MAIN_V1.fingerprint in skeleton
+    from double_miroir.app.prompt.catalog import SYSTEM_COMPACT_V1
+    assert working["prompt_profile"]["selected"]=="compact"
+    assert SYSTEM_COMPACT_V1.fingerprint in skeleton
+    assert working["system_prompt_meta"]["prompt_id"]==SYSTEM_COMPACT_V1.id
     assert "system.main" in skeleton
     # No false universal capability claim.
     assert "Tu peux chercher sur le web, exécuter du code, mémoriser" not in skeleton

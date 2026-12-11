@@ -40,7 +40,7 @@ from double_miroir.domain.entities import (MemoryKind, PreferenceOrigin, Profile
                                           Source, SourceKind, SourceSpan, ResearchBudget)
 from double_miroir.domain.errors import PolicyDeniedError, IsolationError
 
-STAGES = ("paired","memory","cognition","research")
+STAGES = ("paired","memory","cognition","research","context")
 MAX_BODY = 2_000_000
 MAX_RESPONSE = 8_000_000
 TIMEOUT = 45
@@ -479,8 +479,10 @@ def fixture_reply(request):
                                       +"data: [DONE]\n\n").encode())
 
 
-def create_service(target,key,variant,client,output_limit):
+def create_service(target,key,variant,client,output_limit,context_mode="adaptive"):
+    mode={"context_full":"full","context_adaptive":"adaptive"}.get(variant,context_mode)
     cfg=ChatInferenceConfig(main=InferenceParams(temperature=0.0,max_tokens=output_limit),
+        context_prompt_mode=mode,
         enable_rewrite=False,enable_intake_aux=False,enable_compaction=False,
         enable_async_memory=False,enable_async_postprocess=False,enable_suggestions=False,
         enable_cognitive_aux=variant=="cognitive",enable_native_delegation=variant=="delegate",
@@ -535,9 +537,9 @@ def settings_match(a,b):
     return bool(left and right and all(x==left[0] for x in left+right))
 
 
-def run_arm(target,key,client,ledger,c,variant,pack,output_limit,effort,budget,duration):
+def run_arm(target,key,client,ledger,c,variant,pack,output_limit,effort,budget,duration,context_mode="adaptive"):
     before=len(ledger.wire)
-    svc,profile,conn=create_service(target,key,variant,client,output_limit)
+    svc,profile,conn=create_service(target,key,variant,client,output_limit,context_mode)
     provider=svc.provider_factory(svc.connections,conn,model=target.model)
     native=filter_request_options(pack,resolve_effort(effort,provider=pack.provider,model=pack.model).wire,
                                   refuse_unsupported=False)
@@ -578,15 +580,16 @@ def tasks(stages):
     for stage in STAGES:
         if stage not in stages:
             continue
-        if stage=="paired":
+        if stage in {"paired","context"}:
+            a,b=("raw","plain") if stage=="paired" else ("context_full","context_adaptive")
             for c in load_cases():
-                yield stage,c,"raw","plain"
+                yield stage,c,a,b
         else:
             for c,a,b in ABLATIONS[stage]:
                 yield stage,c,a,b
 
 
-def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit):
+def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit,context_mode="adaptive"):
     probe=memory_probe() if "memory" in stages else None
     if probe is not None:
         emit({"event":"memory_probe",**probe})
@@ -621,7 +624,8 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit):
                                         "repeat":repeat+1,"variant":variant}
                         try:
                             result[variant]=run_arm(target,keys[target.id],client,ledger,c,variant,pack,limit,effort,
-                                                   ledger.budget,max(1,min(300,int(ledger.deadline-time.monotonic()))))
+                                                   ledger.budget,max(1,min(300,int(ledger.deadline-time.monotonic()))),
+                                                   context_mode=context_mode)
                         except Exception as exc:
                             result[variant]={"status":"failed","score":None,"error_type":type(exc).__name__,
                                              "wire":[],"calls":[],"answer":""}
@@ -645,6 +649,12 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit):
             groups[name]=summarize(subset)
             groups[name]["mechanism_activation"]={key:sum(bool(p["harness"].get("mechanism_observed",{}).get(key))
                 for p in subset) for key in ("cognitive","delegate","research","planner","memory")}
+            groups[name]["prompt_profiles"]={
+                arm:{profile:sum(1 for p in subset if
+                    (p[arm].get("contexts") or [{}])[0].get("prompt_profile",{}).get("selected")==profile)
+                    for profile in ("compact","full")}
+                for arm in ("raw","harness")
+            }
     structural_ok=probe is None or probe["passed"]
     memory_leaks=sum(p[arm].get("memory_selection",{}).get("forbidden_hits",0)
                      for p in pairs for arm in ("raw","harness"))
@@ -661,8 +671,15 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit):
             a,b=p["raw"],p["harness"]
             if a["status"]!="complete" or b["status"]!="complete" or not p["comparable_settings"]:
                 fixture_errors.append(p["case_id"]+":execution_or_settings")
-            if p["stage"]=="paired" and (a["score"]!=1 or b["score"]!=1):
+            if p["stage"] in {"paired","context"} and (a["score"]!=1 or b["score"]!=1):
                 fixture_errors.append(p["case_id"]+":oracle")
+            if p["stage"]=="context" and a.get("wire") and b.get("wire"):
+                left=(a.get("contexts") or [{}])[0].get("prompt_profile") or {}
+                right=(b.get("contexts") or [{}])[0].get("prompt_profile") or {}
+                if (left.get("selected")!="full" or right.get("selected")!="compact"
+                        or sum(x["bytes"] for x in b["wire"]) >=
+                           0.6*sum(x["bytes"] for x in a["wire"])):
+                    fixture_errors.append(p["case_id"]+":context_reduction")
             if p["case_id"]=="cognition.plan_critic" and not b.get("mechanism_observed",{}).get("cognitive"):
                 fixture_errors.append(p["case_id"]+":no_advisory_pass")
             if p["case_id"]=="research.tools" and not b.get("mechanism_observed",{}).get("research"):
@@ -697,7 +714,8 @@ def run_cli(args):
     plan={"targets":[t.public() for t in targets],"stages":args.stages,"repeats":args.repeats,
           "planned_pairs":len(targets)*args.repeats*sum(1 for _ in tasks(args.stages)),
           "output_limit":args.output_limit,"max_calls":args.max_calls,"budget_usd":args.budget_usd,
-          "deadline_seconds":args.deadline_seconds,"source_fixture_only":True}
+          "deadline_seconds":args.deadline_seconds,"source_fixture_only":True,
+          "context_mode":args.context_mode}
     if args.plan:
         print(json.dumps(plan,ensure_ascii=False,indent=2))
         return 0
@@ -744,7 +762,8 @@ def run_cli(args):
         try:
             with isolated_environment():
                 summary=run_campaign(targets,keys,ledger,stages=args.stages,repeats=args.repeats,
-                                     output_limit=args.output_limit,live=args.live,emit=emit)
+                                     output_limit=args.output_limit,live=args.live,emit=emit,
+                                     context_mode=args.context_mode)
         except (Exception,KeyboardInterrupt) as exc:
             emit({"event":"summary","complete":False,"structural_ok":False,
                   "error_type":type(exc).__name__,"stop_reason":ledger.stop_reason,
