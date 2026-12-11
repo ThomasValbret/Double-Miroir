@@ -2772,7 +2772,10 @@ class ConversationService:
             effort=str(locked.get("effort") or "auto"),
             has_tools=bool(announced or intent.tool_names()),
             has_context=bool(history or summary or memory_rows or project
-                or profile.instructions.strip() or artifact_ids or canvas_pins
+                or profile.instructions.strip()
+                or any(layer.layer.value in {"project","profile"} and layer.content.strip()
+                       for layer in package.layers)
+                or artifact_ids or canvas_pins
                 or raw_att or attachment_refs or working.get("source_ids")
                 or working.get("source_selection") or working.get("vision_parts")
                 or working.get("multi_turn") or worker_mode or working.get("mission_advice")

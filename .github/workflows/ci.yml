@@ -81,6 +81,8 @@ jobs:
           python -m evals.paired --missing-usage --report "$RUNNER_TEMP/paired-unknown.json"
           dm evals campaign --repeats 1 --output-limit 1024 --report "$RUNNER_TEMP/paired-campaign.jsonl"
           dm evals report "$RUNNER_TEMP/paired-campaign.jsonl"
+          dm evals campaign --stages context --repeats 1 --output-limit 1024 --report "$RUNNER_TEMP/paired-context.jsonl"
+          dm evals report "$RUNNER_TEMP/paired-context.jsonl"
       - name: Upload paired fixture measurement receipts
         if: always()
         uses: actions/upload-artifact@v4
