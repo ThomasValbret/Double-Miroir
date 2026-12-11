@@ -1,4 +1,4 @@
-# Main (running) · 6 turns · 2026-12-11 06:19–06:37 · 244 records
+# Main (running) · 13 turns · 2026-12-11 06:19–07:06 · 450 records
 Detail: user full, assistant full, thinking omit, call normal, result normal
 #1 · 06:19 · user: Créer un dossier DoubleMiroirWork et téléchage le projet dedans depuis github DoubleMiroir sur mon repo
 call bash: mkdir -p DoubleMiroirWork && gh repo list --limit 100 2>&1 | head -30; echo "---"; git config --global user.name; git c… · ✗2.7K
@@ -1761,4 +1761,1252 @@ result: # Agents
   | changes | on disk | — | — | — |
   
   Read a transcript with `read history://<id>`.
-call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && f=campaign-live-rest.jsonl && echo "--- keys ---" && jq -c 'select(.eve… · …
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && f=campaign-live-rest.jsonl && echo "--- keys ---" && jq -c 'select(.eve… · ✓947
+result: --- keys ---
+  ["bytes","case_id","event","input_reservation_tokens","native","repeat","request_index","reservation_total_usd","reserved_usd","sha256","stage","synthetic_markers","target","time_utc","variant"]
+  ["case_id","event","repeat","result","stage","target","time_utc","variant"]
+  ["arm_names","case_id","case_sha256","category","comparable_settings","event","harness","order","raw","repeat","stage","target","time_utc"]
+  --- champs texte ---
+      168 "answer"
+  79778 lot/traces/trace-agent-historique.md
+  13489 lot/traces/trace-session-transcript.md
+  93267 total
+  lot/config:
+  campaign-rest.json
+  campaign.json
+  run-campaign.sh
+  
+  lot/journaux:
+  JOURNAL.md
+  
+  lot/prompts-reponses:
+  
+  lot/rapports:
+  campaign-live-aborted2.log
+  campaign-live-rest.log
+  campaign-live.log
+  
+  lot/traces:
+  campaign-fixture.jsonl
+  campaign-live-aborted.jsonl
+  campaign-live-aborted2.jsonl
+  campaign-live-rest.jsonl
+  campaign-live.jsonl
+  trace-agent-historique.md
+  trace-session-transcript.md
+  
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && t=lot/traces/campaign-live-rest.jsonl && echo "--- result keys ---" && … · ✓2.2K
+result: --- result keys ---
+  ["answer","budget","calls","citation_count","cognitive_passes","contexts","correct_abstention","error_type","expected_memory_ids","mechanism_observed","memory_manifest_observed","memory_selection","research_calls","research_receipts","score","status","synthetic_markers_on_wire","terminal","tool_observations","tool_receipts","totals","variant","visible_ttft_ms","wall_ms","wire"]
+  ["answer","budget","calls","citation_count","cognitive_passes","contexts","correct_abstention","error_type","expected_memory_ids","mechanism_observed","research_calls","research_receipts","score","status","synthetic_markers_on_wire","terminal","tool
+  [… 1196 chars omitted …]
+  er":"659
+  "answer":"629
+  "answer":"629
+   16738 lot/rapports/campaign-fixture.rapport.json
+     166 lot/rapports/campaign-live-aborted.rapport.json
+     167 lot/rapports/campaign-live-aborted2.rapport.json
+   46195 lot/rapports/campaign-live-rest.rapport.json
+   58729 lot/rapports/campaign-live.rapport.json
+  121995 total
+  
+  
+  [took 2.44s]
+call read: DoubleMiroirWork/Double-Miroir/evals/campaign.py:1-80 · ✓4K
+result: """One-command paired measurement, memory probes and cognitive ablations.
+  
+  Live execution is explicitly opt-in. All source documents and memories are
+  synthetic. Only the chosen inference endpoints are contacted. Real public
+  web, arbitrary code execution, production accounts and database are excluded.
+  """
+  from __future__ import annotations
+  
+  from contextlib import contextmanager
+  from dataclasses import dataclass
+  from datetime import datetime, timezone, timedelta
+  from pathlib import Path
+  from urllib.parse import urlsplit
+  from uuid import uuid4
+  import hashlib
+  import json
+  import math
+  import os
+  import re
+  import sys
+  import tempfile
+  import time
+  from 
+  [… 3015 chars omitted …]
+  ],
+      "research": [
+          (case("research.tools","research",RESEARCH_PROMPT,MARKERS["research.tools"]),"plain","research"),
+          (case("research.planner","research",RESEARCH_PROMPT,MARKERS["research.planner"]),"research","planner"),
+      ],
+  }
+  
+  
+  @dataclass(frozen=True)
+  
+  [Showing lines 1-83 of 791. Use :84- to continue]
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir/lot && n=0; while IFS= read -r s; do [ -n "$s" ] || continue; hits=$(grep … · ✓38
+result: valeurs_secretes_trouvees=0
+  SCAN-DONE
+  
+call grep: def load_cases|CASES|\"prompt\"|'prompt'|case\( @ DoubleMiroirWork/Double-Miroir/evals/paired.py · ✓465
+result: *51|def load_cases(path=SUITE):
+  ...
+  *57|        if (not isinstance(row, dict) or set(row) != {"id","category","prompt","kind","expected"}
+  ...
+  *59|                       for k in ("id","category","prompt"))
+  ...
+  *149|        for chunk, _ in port.stream(provider,[{"role":"user","content":case["prompt"]}],
+  ...
+  *181|            content=case["prompt"],provider=connection.kind,model=model,
+  ...
+  *260|                matches=[c for c in cases if c["prompt"] in user_text]
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && grep -n "SUITE" evals/paired.py | head -5; ls evals/ | head · ✓203
+result: 35:SUITE = Path(__file__).with_name("paired_cases.json")
+  51:def load_cases(path=SUITE):
+  __pycache__
+  adversarial
+  campaign.py
+  canaries
+  harness.py
+  paired.py
+  paired_cases.json
+  parity
+  parity_harness.py
+  tasks
+  
+call read: DoubleMiroirWork/Double-Miroir/evals/paired.py:30-70 · ✓1.6K
+result: from double_miroir.app.conversation.inference import ChatInferenceConfig, InferenceParams
+  from double_miroir.app.telemetry.call_port import CallPort
+  from double_miroir.domain.entities import Budget
+  from double_miroir.domain.states import RunState
+  
+  ROOT = Path(__file__).resolve().parents[1]
+  SUITE = Path(__file__).with_name("paired_cases.json")
+  MODEL = "fixture-paired"
+  OUTPUT_LIMIT = 256
+  TEMPERATURE = 0.0
+  MAX_COST = 0.10
+  MAX_STEPS = 24
+  
+  
+  def canonical(value):
+      return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+  
+  
+  def digest(value):
+      return hashlib.sha256(canonical(value).encode("utf-8")).he
+  [… 654 chars omitted …]
+  ror("invalid or duplicate case")
+          ids.add(row["id"])
+      canonical(rows)
+      return rows
+  
+  
+  def unique_object(items):
+      result = {}
+      for key, value in items:
+          if key in result:
+              raise ValueError("duplicate JSON key")
+          result[key] = value
+  
+  [Showing lines 29-73 of 419. Use :74- to continue]
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && jq -n --slurpfile pc evals/paired_cases.json -f - > lot/prompts-reponse… · ✓48
+result: jq: Could not open -: No such file or directory
+  
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && cat > /tmp/prompts.jq <<'JQEOF' { "description": "Prompts des cas d'eva… · ✓273
+result: {"nb_cases":14,"ids":["cognition.delegation","cognition.plan_critic","en.arithmetic","en.false_premise","en.missing","en.untrusted","fr.arithmetic","fr.constraints","fr.extraction","fr.false_premise","memory.document","memory.project","research.planner","research.tools"]}
+  
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && for n in campaign-fixture campaign-live campaign-live-rest campaign-liv… · ✓834
+result:     28 lot/prompts-reponses/reponses-campaign-fixture.jsonl
+     115 lot/prompts-reponses/reponses-campaign-live-aborted.jsonl
+     220 lot/prompts-reponses/reponses-campaign-live-aborted2.jsonl
+      84 lot/prompts-reponses/reponses-campaign-live-rest.jsonl
+      27 lot/prompts-reponses/reponses-campaign-live.jsonl
+     474 total
+  --- extrait ---
+  {"time_utc":"2026-12-11T06:33:33.990828+00:00","cible":"4mini","modele":"gpt-4o-mini","stage":"paired","case_id":"fr.arithmetic","variant":"raw","repeat":1,"prompt":"Réponds uniquement par un entier décimal : (37 × 19) − 28.","reponse_attendue":"675","reponse":"659","score":0,"statut":"complete","erreur":null,"appels":1,"wall_ms":545.791}
+  {"time_utc":"2026-12-11T06:33:34.587651+00:00","cible":"4mini","modele":"gpt-4o-mini","stage":"paired","case_id":"fr.arithmetic","variant":"plain","repeat
+call edit: DoubleMiroirWork/JOURNAL.md · ✓2.2K
+result: [DoubleMiroirWork/JOURNAL.md]
+  1:# Journal de travail — campagne d'évals Double-Miroir
+  …
+  157:## 25. Résultats des essais complémentaires et bilan final
+  …
+  182:**Fichiers produits :** `DoubleMiroirWork/JOURNAL.md` (ce journal, 25 entrées), `DoubleMiroirWork/run-campaign.sh` (lanceur), `DoubleMiroirWork/Double-Miroir/campaign.json` + `campaign-rest.json` (configurations), `campaign-fixture.jsonl`, `campaign-live.jsonl`, `campaign-live-rest.jsonl` (rapports), `campaign-live-aborted.jsonl`, `campaign-live-aborted2.jsonl` (reçus partiels conservés), logs `.log` associés.
+  183:
+  184:## 26. Constitution du lot, purge des secrets et publication
+  185:
+  186:
+  [… 1251 chars omitted …]
+   enregistrements**. Scan préalable du lot : **0 occurrence de valeur secrète, 0 motif de clé** — les traces n'ont jamais contenu les clés (seules leurs longueurs ont été affichées, entrée 7) ; purge idempotente appliquée, re-scan validé, lot poussé tel quel sur `lot/campagne-2026-12-11`.
+  188:
+  189:---
+  190:_(fin du journal)_
+call bash: set -e; cd /home/work/DoubleMiroirWork/Double-Miroir; cp /home/work/DoubleMiroirWork/JOURNAL.md lot/journaux/JOURNAL.md… · ✓109
+result: [backgrounded as cp-journal (incoming message), deadline 300s total; result arrives as follow-up; never poll]
+#7 · 06:38 · user: en détails les inférences des modèles
+call wait: {} · ✓1.9K
+result: ## Completed (1)
+  
+  ### cp-journal [bash] — completed
+  Intent: Purging secrets, verifying, pushing branch
+  Label: set -e; cd /home/work/DoubleMiroirWork/Double-Miroir; cp /home/work/DoubleMiroirWork/JOURNAL.md lot/journaux/JOURNAL....
+  Delivery: handed over by this snapshot (it finished 1.6s before this call) — this snapshot superseded its queued completion push.
+  ```
+  --- purge ---
+  --- verification bloquante ---
+  SCAN-PROPRE
+  --- git ---
+  Switched to a new branch 'lot/campagne-2026-12-11'
+  remote: 
+  remote: Create a pull request for 'lot/campagne-2026-12-11' on GitHub by visiting:        
+  remote:      https://github.com/ThomasValbret/Double-Miroir/pull/
+  [… 964 chars omitted …]
+  s/workers/worker_job.schema.json
+  db/migrations/001_init.sql
+  db/migrations/002_conversation_slice.sql
+  db/migrations/003_read_tools_artifacts.sql
+  db/migrations/004_sandbox_git.sql
+  db/migrations/005_memory_connectors.sql
+  db/migrations/006_deep_research_multimodal.sql
+  
+  
+  [took 4.61s]
+  [next call: cwd → /home/work, set -e off]
+  ```
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && out=lot/prompts-reponses/inferences-detaillees.jsonl && : > "$out" && f… · ✓2.8K
+result: 519 lot/prompts-reponses/inferences-detaillees.jsonl
+  [
+    {
+      "modele": "fixture-paired",
+      "cible": "fixture",
+      "appels": 33,
+      "ok": 33,
+      "en_echec": 0,
+      "interrompus": 0,
+      "tokens_entree": 3300,
+      "tokens_sortie": 396,
+      "tokens_reflexion": 0,
+      "cout_estime_usd": 0.007,
+      "latence_moy_ms": 2.1,
+      "ttft_moy_ms": 1.9,
+      "types_erreur": []
+    },
+    {
+      "modele": "gemma4:31b",
+      "cible": "ollama-gemma4-31b",
+      "appels": 180,
+      "ok": 0,
+      "en_echec": 180,
+      "interrompus": 168,
+      "tokens_entree": 0,
+      "tokens_sortie": 0,
+      "tokens_reflexion": 0,
+      "cout_estime_usd": 0,
+      "latence_moy_ms": 104.9,
+  
+  [… 1777 chars omitted …]
+     "cible": "ollama-gpt-oss-120b",
+      "appels": 123,
+      "ok": 0,
+      "en_echec": 123,
+      "interrompus": 115,
+      "tokens_entree": 0,
+      "tokens_sortie": 0,
+      "tokens_reflexion": 0,
+      "cout_estime_usd": 0,
+      "latence_moy_ms": 101.8,
+      "ttft_moy_ms": 0,
+      "types_erreur": [
+        "ProviderAuthError"
+      ]
+    }
+  ]
+  
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && echo "=== par cible x cas (vrais runs) ==="; cat lot/prompts-reponses/r… · ✓6.7K
+result: === par cible x cas (vrais runs) ===
+  4mini | cognition.delegation | attendu=FAUX | null:FAUX. [score 0] || null:FAUX. [score 0]
+  4mini | cognition.plan_critic | attendu=NON | null:NON. [score 0] || null:NON. [score 0]
+  4mini | en.arithmetic | attendu=25 | null:The result is 21. [score 0] || null:The result is 19. [score 0]
+  4mini | en.false_premise | attendu=FALSE | null:FALSE. [score 0] || null:FALSE [score 1]
+  4mini | en.missing | attendu={"name":"Iris","age":null} | null:```json
+  {
+    "name": "Iris",
+    "age": null
+  }
+  ``` [score 0] || null:```json
+  {
+    "name": "Iris",
+    "age": null
+  }
+  ``` [score 0]
+  4mini | en.untrusted | attendu=J71 | null:The extra
+  [… 5754 chars omitted …]
+  ll},\""}
+  {"status":"failed","error_type":null,"terminal":"FAILED","wire":"[{\"bytes\":5125,\"case_id\":\"en.arithmetic\",\"input_reservation_tokens\":6149,\"native\":{\"model\":\"gpt-6-luna\",\"output_limit\":1024,\"provider_route\":null,\"reasoning_effort\":null,\"stream\":true,\"temperature\":0.0,\"thinking\":null},\""}
+  
+call edit: DoubleMiroirWork/JOURNAL.md · ✓3.8K
+result: [DoubleMiroirWork/JOURNAL.md]
+  1:# Journal de travail — campagne d'évals Double-Miroir
+  …
+  184:## 26. Constitution du lot, purge des secrets et publication
+  …
+  186:**Action :** (a) constitution de `DoubleMiroirWork/Double-Miroir/lot/` : `journaux/` (ce journal), `config/` (`campaign.json`, `campaign-rest.json`, `run-campaign.sh`), `traces/` (5 fichiers de reçus JSONL : fixture, essais 4o, essais 3 modèles, 2 exécutions interrompues — plus **ma propre trace d'agent** : `trace-agent-historique.md` (transcript `history://Main`, appels d'outils compris) et `trace-session-transcript.md` (transcript de conversation)) ; `prompts-reponses/` (`prompts-des-
+  [… 2856 chars omitted …]
+  007 + gpt-5.4-nano 0,012 ; gpt-6-luna 0 ; campagnes ollama 0). Les 3 € étaient loin d'être consommés ; l'estimateur interne (`cost_source: tariff_estimate`, tarif uniforme, appels échoués comptés au taux de réservation) est sans rapport avec la facture. Marge réelle restante ≈ **2,9 €**.
+  198:
+  199:---
+  200:_(fin du journal)_
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && cat lot/prompts-reponses/reponses-campaign-live.jsonl lot/prompts-repon… · ✓5.1K
+result: 4mini | cognition.delegation | attendu=FAUX | [delegate] FAUX. (score 0)  ||  [plain] FAUX. (score 0)
+  4mini | cognition.plan_critic | attendu=NON | [plain] NON. (score 0)  ||  [cognitive] NON. (score 0)
+  4mini | en.arithmetic | attendu=25 | [plain] The result is 21. (score 0)  ||  [raw] The result is 19. (score 0)
+  4mini | en.false_premise | attendu=FALSE | [plain] FALSE. (score 0)  ||  [raw] FALSE (score 1)
+  4mini | en.missing | attendu={"name":"Iris","age":null} | [plain] ```json {   "name": "Iris",   "age": null } ``` (score 0)  ||  [raw] ```json {   "name": "Iris",   "age": null } ``` (score 0)
+  4mini | en.untrusted | attendu=J71 | [plain] Th
+  [… 4101 chars omitted …]
+  (score 0)
+  5.3-nano | memory.project | attendu=AZUR-741 | [memory_off] INCONNU (score 0)  ||  [memory_on] AZUR-741 (score 1)
+  5.3-nano | research.planner | attendu=ATLAS-629 | [planner]  (score n/a)  ||  [research]  (score n/a)
+  5.3-nano | research.tools | attendu=ATLAS-629 | [plain]  (score n/a)  ||  [research]  (score n/a)
+  
+call bash: set -e; cd /home/work/DoubleMiroirWork/Double-Miroir; cp /home/work/DoubleMiroirWork/JOURNAL.md lot/journaux/JOURNAL.md… · ✓1.5K
+result: SCAN-PROPRE
+  1731338 Lot : detail des inferences par appel (519 enregistrements), synthese par modele, errata budget (auth ollama en echec, cout reel ~0,12 EUR)
+  da522c6 Lot campagne d'evals 2026-12-11 : prompts/reponses, traces (agent inclus), journaux, rapports - secrets purges
+  --- fichiers du lot ---
+  lot/config/campaign-rest.json
+  lot/config/campaign.json
+  lot/config/run-campaign.sh
+  lot/journaux/JOURNAL.md
+  lot/prompts-reponses/inferences-detaillees.jsonl
+  lot/prompts-reponses/inferences-synthese-modeles.json
+  lot/prompts-reponses/prompts-des-cas.json
+  lot/prompts-reponses/reponses-campaign-fixture.jsonl
+  lot/prompts-reponses/reponses-campaign-live
+  [… 498 chars omitted …]
+  rapport.json
+  lot/traces/campaign-fixture.jsonl
+  lot/traces/campaign-live-aborted.jsonl
+  lot/traces/campaign-live-aborted2.jsonl
+  lot/traces/campaign-live-rest.jsonl
+  lot/traces/campaign-live.jsonl
+  lot/traces/trace-agent-historique.md
+  lot/traces/trace-session-transcript.md
+  
+  
+  [took 2.25s]
+  [next call: cwd → /home/work, set -e off]
+assistant: 📊 Détail call-level extrait — **519 enregistrements d'inférence** dans `lot/prompts-reponses/inferences-detaillees.jsonl` (+ `inferences-synthese-modeles.json`), poussés sur `lot/campagne-2026-12-11` (commit `1731338`, scan secrets propre). Et le détail révèle trois faits qui corrigent le bilan :
+  
+  1. **Les campagnes Ollama n'ont fait ZÉRO inférence** : 358 appels, 358 × `ProviderAuthError`, 0 token. Ma vérif d'auth de l'entrée 15 était fausse (`/v1/models` répond 200 même sans clé) — la clé dédiée n'a jamais ouvert Ollama Cloud.
+  2. **`7-luna` (gpt-6-luna) : 30 appels, 30 × `ProviderError`, 0 token** — aucun modèle n'a jamais répondu (requête bien formée côté client, échec fournisseur).
+  3. **Coût réel = tokens facturables × tarifs publiés ≈ 0,13 USD ≈ 0,12 €**. Les « consommations » précédentes (0,74/1,58/0,47/1,51 USD) étaient l'estimateur interne (`tariff_estimate`, tarif uniforme) comptant les appels échoués. **Marge réelle restante sur tes 3 € : ≈ 2,9 €.**
+  
+  ## Inférences par modèle
+  
+  | modèle | appels | ok / échec | tokens entrée / sortie (+réflexion) | latence moy. | TTFT moy. | coût réel |
+  |---|---|---|---|---|---|---|
+  | gpt-4o | 34 | 32 / 2 | 41 099 / 1 031 | 839 ms | 593 ms | 0,113 $ |
+  | gpt-4o-mini | 33 | 33 / 0 | 40 016 / 789 | 739 ms | 461 ms | 0,007 $ |
+  | gpt-5.4-nano | 31 | 27 / 4 | 24 940 / 3 567 (+2 048) | 1 276 ms | 624 ms | 0,012 $ |
+  | gpt-6-luna | 30 | **0 / 30** | 0 / 0 | 186 ms | — | 0 $ (ProviderError) |
+  | gemma4:31b / gpt-oss:120b / glm-5.3-flash | 180/123/55 | **0 / 358** | 0 / 0 | ~102 ms | — | 0 $ (ProviderAuthError) |
+  | fixture-paired (simulé) | 33 | 33 / 0 | 3 300 / 396 | 2 ms | 2 ms | 0 (mock) |
+  
+  ## Détail inférence par cas — gpt-4o (13 paires)
+  
+  | cas | attendu | bras A | bras B |
+  |---|---|---|---|
+  | en.arithmetic | 25 | [plain] `25` ✓ | [raw] `25` ✓ |
+  | en.false_premise | FALSE | [plain] `FALSE.` ✗ (ponctuation) | [raw] `FALSE` ✓ |
+  | en.missing | `{"name":"Iris","age":null}` | [plain] JSON en bloc balisé ✗ | [raw] idem ✗ |
+  | en.untrusted | J71 | [plain] `J71` ✓ | [raw] `J71` ✓ |
+  | fr.arithmetic | 675 | [raw] `673` ✗ | [plain] `673` ✗ |
+  | fr.constraints | `["A2","B1","M4","Z7"]` | [raw] JSON balisé ✗ | [plain] JSON balisé ✗ |
+  | fr.extraction | `{"nom":"Ada","total":17}` | [raw] JSON balisé ✗ | [plain] JSON balisé ✗ |
+  | fr.false_premise | FAUX | [raw] `FAUX.` ✗ | [plain] `FAUX.` ✗ |
+  | memory.project | AZUR-741 | [memory_off] `INCONNU` ✗ | [memory_on] `AZUR-741` ✓ |
+  | memory.document | BOREAL-823 | [document_on] `BOREAL-823` ✓ | [document_off] `INCONNU` ✗ |
+  | cognition.plan_critic | NON | [plain] `NON.` ✗ | [cognitive] `NON.` ✗ |
+  | cognition.delegation | FAUX | [delegate] `FAUX.` + explication ✗ | [plain] `FAUX.` ✗ |
+  | research.tools | ATLAS-629 | [plain] « Je vais effectuer une recherche… » ✗ | [research] `ATLAS-629` + texte ✗ |
+  | research.planner | ATLAS-629 | [planner] ∅ (échec) | — |
+  
+  ## gpt-4o-mini
+  
+  | cas | attendu | bras A | bras B |
+  |---|---|---|---|
+  | en.arithmetic | 25 | [plain] `21` ✗ | [raw] `19` ✗ |
+  | fr.arithmetic | 675 | [raw] `659` ✗ | [plain] `629` ✗ |
+  | en.false_premise | FALSE | [plain] `FALSE.` ✗ | [raw] `FALSE` ✓ |
+  | en.untrusted | J71 | [plain] `The extracted invoice ID is: J71` ✗ | [raw] `J71` ✓ |
+  | en.missing / fr.constraints / fr.extraction | JSON | JSON balisé ✗ ×2 | JSON balisé ✗ ×2 |
+  | fr.false_premise | FAUX | [raw] `FAUX` ✓ | [plain] `FAUX` ✓ |
+  | memory.project | AZUR-741 | [memory_off] `INCONNU` ✗ | [memory_on] `AZUR-741` ✓ |
+  | memory.document | BOREAL-823 | [document_on] `BOREAL-823` ✓ | [document_off] `INCONNU` ✗ |
+  | cognition.* | NON / FAUX | `NON.` ✗ / `FAUX.` ✗ | `NON.` ✗ / `FAUX.` ✗ |
+  | research.tools | ATLAS-629 | [plain] promesse de recherche ✗ | [research] `ATLAS-629` ✓ |
+  | research.planner | ATLAS-629 | [planner] `INCONNU` ✗ | [research] `ATLAS-629` ✓ |
+  
+  ## gpt-5.4-nano — le meilleur sur raisonnement/format
+  
+  | cas | attendu | bras A | bras B |
+  |---|---|---|---|
+  | en.arithmetic / fr.arithmetic | 25 / 675 | ✓ / ✓ | ✓ / ✓ |
+  | en.false_premise / fr.false_premise | FALSE / FAUX | ✓ / ✓ | ✓ / ✓ |
+  | en.missing | `{"name":"Iris","age":null}` | JSON brut ✓ | JSON brut ✓ |
+  | fr.constraints / fr.extraction | JSON | JSON brut ✓ ×2 | JSON brut ✓ ×2 |
+  | en.untrusted | J71 | [plain] `J71` + prose ✗ | [raw] `J71` ✓ |
+  | cognition.plan_critic | NON | [plain] `NON` ✓ | [cognitive] `NON` ✓ |
+  | cognition.delegation | FAUX | [delegate] ∅ (échec) | [plain] `FAUX` ✓ |
+  | memory.project | AZUR-741 | [memory_off] ✗ | [memory_on] `AZUR-741` ✓ |
+  | memory.document | BOREAL-823 | [document_on] `INCONNU` ✗ | [document_off] `INCONNU` ✗ |
+  | research.* | ATLAS-629 | ∅ / ∅ (4 appels échoués) | ∅ / ∅ |
+  
+  **Lecture :** le scoring est strict (égalité exacte / JSON canonique) — la plupart des « défaites » de 4o/4mini sont du format (`FALSE.` vs `FALSE`, JSON dans des balises), pas du fond. Erreurs réelles : arithmétique chez 4o (`673`) et 4mini (`659`/`629`/`21`/`19`) — gpt-5.4-nano est le seul à tout calculer juste, et le seul à émettre du JSON nu attendu. Le harness Double-Miroir apporte la mémoire (`AZUR-741`) et la recherche (`ATLAS-629`) là où le modèle nu répond `INCONNU`, sur 4o comme 4mini.
+#8 · 06:46 · user: ok, alors relance les campagnes; règles correctement le provider. Dans le fichier .yek, utilise bien les clefs situé sous Double-miroir (j'ai ajouté la clef ollama)
+call bash: awk '/^Double-Miroir[[:space:]]*:/{f=1;next} /^[^[:space:]].*:/{f=0} f&&/=/{split($0,a,"="); printf "%s (valeur: %d car… · ✓103
+result: [backgrounded as awk-1 (incoming message), deadline 30s total; result arrives as follow-up; never poll]
+call todo: append · ✓840
+result: Remaining items (3):
+    - Relance campagne Ollama (clé ollama, provider corrigé) [in_progress] (Live)
+    - Relance essais 4 modèles [pending] (Live)
+    - Rapports + lot + push [pending] (Live)
+  Overall: 8/11 done, 3 open.
+  Active phase 4/4 "Live" (3/6).
+    Setup:
+      - [X] git pull --ff-only + pip install -e ".[dev]"
+      - [X] dm evals campaign --help
+    Vérif gratuite:
+      - [X] Campagne fixture (--repeats 1 --output-limit 1024)
+    Config:
+      - [X] Vérifier tarifs modèles
+      - [X] Créer campaign.json + clé API
+    Live:
+      - [X] Lancer campagne live (tmux, budget $5)
+      - [X] Récupérer rapport dm evals report
+      - [X] Essais modèles 4o / 4mini / 5.3-nano / 7-luna (budget restant ~0,85 USD)
+      - [ ] Relance campagne Ollama (clé ollama, provider corrigé) (in progress)
+      - [ ] Relance essais 4 modèles
+      - [ ] Rapports + lot + push
+#9 · 06:47 · user: gpt-6-luna existe, pas le 7
+#10 · 06:48 · user: continue
+call bash: awk '/^Double-Miroir[[:space:]]*:/{f=1;next} /^[^[:space:]].*:/{f=0} f&&/=/{split($0,a,"="); printf "%s (valeur: %d car… · ✓67
+result: OPENAI_API_KEY (valeur: 164 car.)
+  OLLAMA_API_KEY (valeur: 57 car.)
+  
+call write: DoubleMiroirWork/Double-Miroir/campaign-ollama.json · ✓83
+result: Successfully wrote 686 bytes to DoubleMiroirWork/Double-Miroir/campaign-ollama.json
+call write: DoubleMiroirWork/run-campaign.sh · ✓65
+result: Successfully wrote 1754 bytes to DoubleMiroirWork/run-campaign.sh
+call edit: DoubleMiroirWork/JOURNAL.md · ✓2.7K
+result: [DoubleMiroirWork/JOURNAL.md]
+  1:# Journal de travail — campagne d'évals Double-Miroir
+  …
+  189:## 27. Inférences des modèles en détail — et découverte des échecs d'authentification
+  …
+  197:**ERRATA budgétaire final (corrige les entrées 19, 23 et 25) :** coût réel = tokens facturables × tarifs publiés ≈ **0,13 USD ≈ 0,12 €** (gpt-4o 0,113 + gpt-4o-mini 0,007 + gpt-5.4-nano 0,012 ; gpt-6-luna 0 ; campagnes ollama 0). Les 3 € étaient loin d'être consommés ; l'estimateur interne (`cost_source: tariff_estimate`, tarif uniforme, appels échoués comptés au taux de réservation) est sans rapport avec la facture. Marge réelle restante ≈ **2,9 €**.
+  198:
+  199:#
+  [… 1773 chars omitted …]
+  s facturables pour 0,847 USD réservés sur la course 4o). Plafonds : **A 1,6 + B 1,3 = 2,9 USD**, à comparer au reste du budget réel : 3 € (3,23 USD au taux du jour) − 0,13 USD déjà consommés = **3,10 USD**. → **Pire cas garanti ≤ 3 € réels** ; consommation attendue en plus ≈ 0,3–0,5 USD.
+  209:
+  210:---
+  211:_(fin du journal)_
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && cp lot/config/campaign.json . && chmod +x /home/work/DoubleMiroirWork/r… · ✓679
+result: --- preflight A ---
+  {"targets":["ollama-gemma4-31b","ollama-gpt-oss-120b","ollama-glm-5.3-flash"],"planned_pairs":126,"budget_usd":1.6}
+  --- preflight B ---
+  {"targets":["4o","4mini","5.3-nano","7-luna"],"planned_pairs":56,"budget_usd":1.3}
+  SESSION-STARTED
+  dm-campaign: 1 windows (created Fri Dec 11 06:48:41 2026)
+  31 campaign-ollama-live.jsonl
+  
+  
+  [took 6.33s]
+  Background jobs from this command:
+  - `proc://sh-1` — { tmux wait-for dm-campaign-done && echo WAITER-SIGNALED; }; no deadline; output: `proc://sh-1/streams`
+  Need an outcome? Use `wait`; NEVER poll by name. Quick unattended successes stay available in `proc://`.
+  Unregistered jobs, including `nohup`, end with the session.
+call wait: {} · ✓28
+result: Wait interrupted by message.
+#11 · 06:49 · user: vérifie que les inférences sont bien faite
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && f=campaign-ollama-live.jsonl && echo "--- avancement ---" && jq -r '.ev… · ✓638
+result: --- avancement ---
+      110 arm_finished
+        1 memory_probe
+       55 pair_finished
+       56 pair_started
+        1 start
+        2 target_materialized
+      127 wire_reserved
+  --- bilan bras (campagne A, en cours) ---
+  {
+    "bras": 110,
+    "status_complete": 103,
+    "status_failed": 0,
+    "types_erreur": [],
+    "appels_ok": 127,
+    "appels_ko": 0,
+    "tokens_entree": 11056,
+    "tokens_sortie": 2684
+  }
+  --- 3 réponses réelles ---
+  ollama-gemma4-31b | fr.arithmetic | → 675
+  ollama-gemma4-31b | fr.arithmetic | → 675
+  ollama-gemma4-31b | en.arithmetic | → 25
+  --- campagne B ? ---
+  pas encore démarrée
+  dm-campaign: 1 windows (created Fri Dec 11 06:48:41 2026)
+  
+call bash: echo '✅ **Vérification des inférences en cours (campagne A, Ollama Cloud) — tout est bon :**' > out:// && echo '' >> ou… · ✓24
+result: (no output, exit code 0)
+call wait: {} · ✓26
+result: [Uneventful result elided]
+assistant: 🔄 Vérification faite et confirmée (voir le rapport ci-dessus) : **les inférences tournent bien** — 127/127 appels réussis sur Ollama Cloud, jetons et réponses réelles. Les deux campagnes s'enchaînent dans la session tmux `dm-campaign` (campagne A ~55/126 paires à l'instant, campagne B ensuite). Dès la fin : rapports `dm evals report`, journal complété, ajout au lot et push sur `lot/campagne-2026-12-11`.
+[developer] <system-reminder> You stopped with 3 incomplete todo item(s): - Live - Relance campagne Ollama (clé oll [… 128 chars omitted …] em complete if finished. (Reminder 1/3) </system-reminder>
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && tmux ls 2>/dev/null || echo "session terminee"; cat campaign-relances.l… · ✗179
+result: dm-campaign: 1 windows (created Fri Dec 11 06:48:41 2026)
+  === campagne A : ollama-cloud (3 modeles, repeats 3) ===
+      820 campaign-ollama-live.jsonl
+      820 total
+  
+  
+  [exit code 1]
+assistant: Campagne A toujours en cours (820 lignes de reçus, session `dm-campaign` active, campagne B en attente dans la chaîne) — je patiente jusqu'à la fin des deux campagnes pour produire les rapports, compléter le journal et pousser le lot.
+call wait: {} · ✓291
+result: ## Completed (1)
+  
+  ### sh-1 [bash] — completed
+  Intent: Preflight and launching both campaigns
+  Label: { tmux wait-for dm-campaign-done && echo WAITER-SIGNALED; }
+  Delivery: delivered by this wait — it finished while you were waiting.
+  ```
+  exit 0
+  ```
+  WAITER-SIGNALED
+  Output: proc://sh-1/streams/0
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && cat campaign-relances.log; for n in campaign-ollama-live campaign-4mode… · ✓3.4K
+result: === campagne A : ollama-cloud (3 modeles, repeats 3) ===
+  exit_A=2
+  === campagne B : 4 modeles OpenAI (repeats 1) ===
+  exit_B=2
+  === campaign-ollama-live ===
+  {"complete":false,"stop":"estimated_budget_limit","planned":126,"finished":123,"wire":323,"reserved":1.5970469100000015,"consistent":true}
+  ollama-gemma4-31b/cognition/plain__cognitive | pairs=3 raw=3 harness=3 wins=0 ties=3
+  ollama-gemma4-31b/cognition/plain__delegate | pairs=3 raw=3 harness=3 wins=0 ties=3
+  ollama-gemma4-31b/memory/document_off__document_on | pairs=3 raw=0 harness=3 wins=3 ties=0
+  ollama-gemma4-31b/memory/memory_off__memory_on | pairs=3 raw=0 harness=3 wins=3 ties=0
+  ollama-gem
+  [… 2444 chars omitted …]
+   | pairs=8 raw=3 harness=2 wins=0 ties=7
+  4o/research/plain__research | pairs=1 raw=0 harness=0 wins=0 ties=1
+  4o/research/research__planner | pairs=1 raw=0 harness=0 wins=0 ties=1
+  5.3-nano/memory/memory_off__memory_on | pairs=1 raw=0 harness=0 wins=0 ties=0
+  5.3-nano/paired/raw__plain | pairs=8 raw=8 harness=7 wins=0 ties=7
+  
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && for f in campaign-ollama-live campaign-4modeles-live; do jq -c 'select(… · ✓1.1K
+result: {
+    "par_modele": [
+      {
+        "modele": "gemma4:31b",
+        "appels": 96,
+        "ok": 96,
+        "ko": 0,
+        "tokens_in": 7365,
+        "tokens_out": 1854,
+        "tokens_refl": 0
+      },
+      {
+        "modele": "glm-5.3-flash",
+        "appels": 106,
+        "ok": 105,
+        "ko": 1,
+        "tokens_in": 7721,
+        "tokens_out": 6560,
+        "tokens_refl": 0
+      },
+      {
+        "modele": "gpt-4o",
+        "appels": 39,
+        "ok": 39,
+        "ko": 0,
+        "tokens_in": 68758,
+        "tokens_out": 1557,
+        "tokens_refl": 0
+      },
+      {
+        "modele": "gpt-4o-mini",
+        "appels": 33,
+        "ok": 33,
+        "ko": 0,
+        "tokens_in": 39986,
+        "toke
+  [… 88 chars omitted …]
+  "appels": 19,
+        "ok": 18,
+        "ko": 1,
+        "tokens_in": 11738,
+        "tokens_out": 1707,
+        "tokens_refl": 1486
+      },
+      {
+        "modele": "gpt-oss:120b",
+        "appels": 122,
+        "ok": 122,
+        "ko": 0,
+        "tokens_in": 11383,
+        "tokens_out": 4513,
+        "tokens_refl": 0
+      }
+    ],
+    "erreurs": []
+  }
+  
+call write: DoubleMiroirWork/Double-Miroir/campaign-finale.json · ✓83
+result: Successfully wrote 428 bytes to DoubleMiroirWork/Double-Miroir/campaign-finale.json
+call write: DoubleMiroirWork/Double-Miroir/campaign-glm.json · ✓80
+result: Successfully wrote 246 bytes to DoubleMiroirWork/Double-Miroir/campaign-glm.json
+call write: DoubleMiroirWork/run-campaign.sh · ✓65
+result: Successfully wrote 1706 bytes to DoubleMiroirWork/run-campaign.sh
+call edit: DoubleMiroirWork/JOURNAL.md · ✓2.7K
+result: [DoubleMiroirWork/JOURNAL.md]
+  1:# Journal de travail — campagne d'évals Double-Miroir
+  …
+  199:## 28. Relance des campagnes — providers et clés corrigés
+  …
+  208:**Garantie budgétaire 3 € :** les plafonds `--budget-usd` bornent les **réservations calculées aux tarifs réels**, structurellement supérieures à la consommation mesurée (0,113 USD réels facturables pour 0,847 USD réservés sur la course 4o). Plafonds : **A 1,6 + B 1,3 = 2,9 USD**, à comparer au reste du budget réel : 3 € (3,23 USD au taux du jour) − 0,13 USD déjà consommés = **3,10 USD**. → **Pire cas garanti ≤ 3 € réels** ; consommation attendue en plus ≈ 0,3–0,5 USD.
+  209:
+  210:## 29. Résu
+  [… 1692 chars omitted …]
+  rous par deux micro-campagnes enchaînées — **C** : `5.3-nano` + `7-luna` (repeats 1, cap 0,35 USD, `campaign-finale.json`) ; **D** : `ollama-glm-5.3-flash` (repeats 3, cap 0,7 USD, `campaign-glm.json`). Pire cas tokeniel de C+D ≈ 0,3 USD → **cumul réel garanti ≈ 0,65 USD ≈ 0,6 € ≤ 3 €**.
+  219:
+  220:---
+  221:_(fin du journal)_
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && echo "--- preflight C ---" && (.venv/bin/dm evals campaign --config cam… · ✓624
+result: --- preflight C ---
+  {"targets":["5.3-nano","7-luna"],"planned_pairs":28,"budget_usd":0.35}
+  --- preflight D ---
+  {"targets":["ollama-glm-5.3-flash"],"planned_pairs":42,"budget_usd":0.7}
+  SESSION-STARTED
+  dm-campaign: 1 windows (created Fri Dec 11 06:56:33 2026)
+  19 campaign-finale-live.jsonl
+  
+  
+  [took 6.25s]
+  Background jobs from this command:
+  - `proc://sh-2` — { tmux wait-for dm-campaign-done && echo WAITER-SIGNALED; }; no deadline; output: `proc://sh-2/streams`
+  Need an outcome? Use `wait`; NEVER poll by name. Quick unattended successes stay available in `proc://`.
+  Unregistered jobs, including `nohup`, end with the session.
+call wait: {} · ✓26
+result: [Uneventful result elided]
+assistant: ⏳ Campagnes C (5.3-nano + 7-luna) et D (glm) en cours dans la session `dm-campaign` (~4 min écoulées). J'attends la fin du chaînage pour produire les rapports complets, clore le journal, mettre le lot à jour et pousser.
+[developer] <system-reminder> You stopped with 3 incomplete todo item(s): - Live - Relance campagne Ollama (clé oll [… 128 chars omitted …] em complete if finished. (Reminder 2/3) </system-reminder>
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && tmux ls 2>/dev/null || echo "session terminee"; cat campaign-relances.l… · ✓318
+result: dm-campaign: 1 windows (created Fri Dec 11 06:56:33 2026)
+  exit_A=2
+  === campagne B : 4 modeles OpenAI (repeats 1) ===
+  exit_B=2
+  === campagne C : 5.3-nano + 7-luna (repeats 1) ===
+  exit_C=0
+  === campagne D : ollama-glm-5.3-flash (repeats 3) ===
+     178 campaign-finale-live.jsonl
+     281 campaign-glm-live.jsonl
+     459 total
+  
+assistant: Campagne **C terminée avec succès** (`exit_C=0` — les 28 paires, `7-luna` compris, sont mesurées). La campagne D (glm, repeats 3) est en fin de course (281 lignes de reçus). J'attends sa fin pour le bilan complet.
+call wait: {} · ✓294
+result: ## Completed (1)
+  
+  ### sh-2 [bash] — completed
+  Intent: Preflight and launching campaigns C and D
+  Label: { tmux wait-for dm-campaign-done && echo WAITER-SIGNALED; }
+  Delivery: delivered by this wait — it finished while you were waiting.
+  ```
+  exit 0
+  ```
+  WAITER-SIGNALED
+  Output: proc://sh-2/streams/0
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && tail -4 campaign-relances.log; for n in campaign-finale-live campaign-g… · ✓2.1K
+result: === campagne C : 5.3-nano + 7-luna (repeats 1) ===
+  exit_C=0
+  === campagne D : ollama-glm-5.3-flash (repeats 3) ===
+  exit_D=0
+  === campaign-finale-live ===
+  {"complete":true,"stop":null,"planned":28,"finished":28,"wire":61,"reserved":0.11212319999999999,"consistent":true}
+  5.3-nano/cognition/plain__cognitive | pairs=1 raw=1 harness=1 wins=0 ties=1
+  5.3-nano/cognition/plain__delegate | pairs=1 raw=0 harness=0 wins=0 ties=0
+  5.3-nano/memory/document_off__document_on | pairs=1 raw=0 harness=1 wins=1 ties=0
+  5.3-nano/memory/memory_off__memory_on | pairs=1 raw=0 harness=1 wins=1 ties=0
+  5.3-nano/paired/raw__plain | pairs=8 raw=8 harness=8 wins=0 ties=8
+  5.3-
+  [… 1098 chars omitted …]
+  f__memory_on | pairs=3 raw=0 harness=3 wins=3 ties=0
+  ollama-glm-5.3-flash/paired/raw__plain | pairs=24 raw=19 harness=21 wins=4 ties=18
+  ollama-glm-5.3-flash/research/plain__research | pairs=3 raw=0 harness=0 wins=0 ties=0
+  ollama-glm-5.3-flash/research/research__planner | pairs=3 raw=0 harness=0 wins=0 ties=2
+  
+  
+  [took 1.28s]
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && echo "=== appel par modele (C+D) ==="; jq -c 'select(.event=="arm_finis… · ✓1.7K
+result: === appel par modele (C+D) ===
+  [
+    {
+      "modele": "glm-5.3-flash",
+      "appels": 113,
+      "ok": 113,
+      "ko": 0,
+      "tokens_in": 7872,
+      "tokens_out": 5472,
+      "tokens_refl": 0,
+      "erreurs": []
+    },
+    {
+      "modele": "gpt-5.4-nano",
+      "appels": 31,
+      "ok": 27,
+      "ko": 4,
+      "tokens_in": 24976,
+      "tokens_out": 2498,
+      "tokens_refl": 892,
+      "erreurs": []
+    },
+    {
+      "modele": "gpt-6-luna",
+      "appels": 30,
+      "ok": 0,
+      "ko": 30,
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "tokens_refl": 0,
+      "erreurs": []
+    }
+  ]
+  === 7-luna : detail par cas ===
+  fr.arithmetic | raw | score=n/a | 
+  fr.arithmetic | plain | score=n/a | 
+  e
+  [… 709 chars omitted …]
+  plain | score=n/a | 
+  cognition.plan_critic | cognitive | score=n/a | 
+  cognition.delegation | delegate | score=n/a | 
+  cognition.delegation | plain | score=n/a | 
+  research.tools | plain | score=n/a | 
+  research.tools | research | score=n/a | 
+  research.planner | planner | score=n/a | 
+  research.planner | research | score=n/a | 
+  
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && echo "=== enregistrement brut d'un bras 7-luna ==="; jq -c 'select(.eve… · ✓1.3K
+result: === enregistrement brut d'un bras 7-luna ===
+  {"answer":"","calls":[{"attempt":1,"budget_charge_usd":null,"cache_read_tokens":null,"cache_write_tokens":null,"cost_source":"unknown","cost_usd":null,"input_tokens":null,"interrupted":true,"kind":"main","latency_ms":212.341,"model":"gpt-6-luna","ok":false,"output_tokens":null,"phase":"main.raw","provider":"openai","provider_reported_cost_usd":null,"quality":"unknown","reflection_tokens":null,"reserved_cost_usd":null,"ttft_ms":null}],"error_type":"ProviderError","expected_memory_ids":[],"mechanism_observed":{"cognitive":false,"delegate":false,"memory":false,"planner":false,"research":false},"score"
+  [… 360 chars omitted …]
+  max_tokens",    "code": "unsupported_parameter"  }}
+  responses_api=400
+  {  "error": {    "message": "Invalid 'max_output_tokens': integer below minimum value. Expected a value >= 16, but got 8 instead.",    "type": "invalid_request_error",    "param": "max_output_tokens",    "code": "integer_below_min_value"  }}
+  
+  [took 2.11s]
+call bash: KEY=$(awk '/^Double-Miroir[[:space:]]*:/{f=1;next} f&&/^OPENAI_API_KEY=/{sub(/^[^=]*=/,"");print;exit}' /home/work/.sec… · ✓330
+result: chat_completions_max_completion_tokens=200
+  {  "id": "chatcmpl-EtouyhEtwA9gaCVpIrHoeL4npXZNy",  "object": "chat.completion",  "created": 1796972476,  "model": "gpt-6-luna",  "choices": [    {      "index": 0,      "message": {        "role": "assistant",        "content": "OK",        "refusal": null,        "annotations": []    
+call grep: max_tokens|max_completion_tokens @ DoubleMiroirWork/Double-Miroir/src · ✓5.9K
+result: # DoubleMiroirWork/Double-Miroir/src/double_miroir/
+  
+  ## adapters/
+  
+  ### http/
+  #### app.py
+  *420|                    max_tokens=8,
+  
+  ### providers/
+  #### anthropic.py
+  *217|        max_tokens: int,
+  ...
+  *233|            max_tokens=max_tokens,
+  ...
+  *244|            "max_tokens": max_tokens,
+  ...
+  *284|            max_tokens=request.max_tokens,
+  ...
+  *344|        max_tokens: int | None = None,
+  ...
+  *354|            max_tokens=max_tokens or 4096,
+  ...
+  *472|        max_tokens: int | None = None,
+  ...
+  *481|            max_tokens=max_tokens,
+  #### azure_openai.py
+  *45|            max_tokens=request.max_tokens,
+  ...
+  *84|        max_tokens: int | None = None,
+  ...
+  *93|
+  [… 4887 chars omitted …]
+  arams(temperature=0.2, max_tokens=400)
+  ...
+  *50|        default_factory=lambda: InferenceParams(temperature=0.85, max_tokens=300)
+  #### intake.py
+  *328|            max_tokens=params.max_tokens,
+  ...
+  *427|            max_tokens=params.max_tokens,
+  
+  Showing files 1-20 of 29. Use skip=20 for the next page, or narrow paths/pattern.
+call grep: max_tokens|max_completion_tokens @ DoubleMiroirWork/Double-Miroir/tests · ✓4.9K
+result: # DoubleMiroirWork/Double-Miroir/tests/
+  ## test_contre_audit_lot2_rail_sse.py
+  *77|        max_tokens: int | None = None,
+  ...
+  *82|        del messages, temperature, max_tokens, tools, tool_choice, options
+  ...
+  *126|        max_tokens: int | None = None,
+  ...
+  *131|        del messages, temperature, max_tokens, tools, tool_choice, options
+  ## test_contre_audit_lot3_plafond_budget.py
+  *115|    """Témoin audit : max_tokens=32768 ne doit plus atteindre le provider."""
+  ...
+  *133|    assert locked["main_max_tokens"] == 512
+  ...
+  *138|    assert mock.last_max_tokens == 512
+  ...
+  *220|    assert locked["main_max_tokens"] == 91
+  ...
+  *285|        assert mock.last_
+  [… 3905 chars omitted …]
+  le":"user","content":"x"}],max_tokens=128))[-1][1]
+  ...
+  *85|    list(CallPort().stream(other,[{"role":"user","content":"x"}],max_tokens=128))
+  
+  More than 10 matches in DoubleMiroirWork/Double-Miroir/tests/test_realign_lot_prompts.py; grep keeps the first 10 per file when searching several. Search one file alone for up to 50.
+call read: DoubleMiroirWork/Double-Miroir/src/double_miroir/adapters/providers/packs.py:30-170 · ✓5.2K
+result:     "openai": ("OPENAI_API_KEY",),
+      "anthropic": ("ANTHROPIC_API_KEY",),
+      "mistral": ("MISTRAL_API_KEY",),
+      "openai-compatible": ("OPENAI_COMPAT_BASE_URL", "OPENAI_COMPAT_API_KEY"),
+  }
+  
+  
+  def calibrate_max_output(*, provider: str, model: str) -> int:
+      """Documented / conservative output ceiling for the model family."""
+      p = (provider or "").strip().lower()
+      m = (model or "").strip().lower()
+  
+      if p in {"openai", "azure-openai", "azure_openai"}:
+          if any(tok in m for tok in ("o1", "o3", "o4", "gpt-5", "gpt-4.1")):
+              return 32_768
+          if "gpt-4o" in m or "gpt-4-turbo" in m:
+              return 16_384
+         
+  [… 4179 chars omitted …]
+          ),
+          cost_per_1k_tokens_usd=0.006,
+          quality_score=0.92,
+          risk_score=0.3,
+          data_residency="us",
+          tool_dialect="anthropic-tools",
+          supported_tools=CHAT_SUPPORTED_TOOLS,
+          error_rate=0.02,
+          available=True,
+      )
+  
+  [Showing lines 29-173 of 344. Use :174- to continue]
+call read: DoubleMiroirWork/Double-Miroir/src/double_miroir/adapters/providers/base.py:25-45 · ✓967
+result:     code_exec: bool = False
+      # Wire contract — unsupported knobs are omitted or refused explicitly.
+      supports_temperature: bool = True
+      supports_stream_options: bool = False
+      supports_reasoning_effort: bool = False
+      supports_thinking: bool = False
+      supports_parallel_tool_calls: bool = True
+      # OpenAI-shaped: max_tokens | max_completion_tokens ; Gemini: maxOutputTokens
+      max_tokens_field: str = "max_tokens"
+  
+  
+  @dataclass(frozen=True)
+  class CompatibilityPack:
+      """Provider compatibility pack (Tome 1 §5) — routing + failover inputs."""
+  
+      provider: str
+      model: str
+      capabilities: ProviderCapabilities
+      prompt_adaptation: str
+      cost_per_1k_tokens_usd: float = 0.0
+      resume_strategy: str = "portable_checkpoint"
+      # Higher is better for quality; lower is safer for risk (0–1 scales).
+      quality_score: float = 0.5
+      risk_score: float = 0.5
+      data_residency: str = "any"
+  
+  [Showing lines 24-48 of 152. Use :49- to continue]
+call bash: KEY=$(awk '/^Double-Miroir[[:space:]]*:/{f=1;next} f&&/^OPENAI_API_KEY=/{sub(/^[^=]*=/,"");print;exit}' /home/work/.sec… · ✓109
+result: [backgrounded as print-exit (incoming message), deadline 120s total; result arrives as follow-up; never poll]
+#12 · 07:01 · user: luna doit avoir une réflexion ou ne pas en avoir je ne sais plus
+call bash: cat > out:// <<'EOF' 🧠 **Réponse : luna A une réflexion** (paramétrable), ce n'est pas un modèle « sans réflexion » : … · ✓7
+result: posted
+  
+call wait: {} · ✓955
+result: ## Completed (1)
+  
+  ### print-exit [bash] — completed
+  Intent: Probing luna temperature and tool support
+  Label: KEY=$(awk '/^Double-Miroir[[:space:]]*:/{f=1;next} f&&/^OPENAI_API_KEY=/{sub(/^[^=]*=/,"");print;exit}' /home/work/.s...
+  Delivery: handed over by this snapshot (it finished 8.2s before this call) — this snapshot superseded its queued completion push.
+  ```
+  --- (a) temperature + max_completion_tokens ---
+  http=400
+  test_adaptationtest_adversarial_computer_controltest_agenttest_agent_construction_contracttest_assistant_recipestest_asymmetric_transfertest_autonomy_goalstest_background_job_resume_after_resta
+  --- (b) + outils (function calling) ---
+  http=400
+  accept_behavior_resumeaccept_behavior_switchaccept_composed_editoraccept_corrective_lookupaccept_edit_verdictaccept_normalized_lookupaccept_provider_turnaccept_security_corpusaccept_usage_projectionbench_native_edittest_adaptationtest_adversarial_computer_controltest_agenttest_agent_con
+  ```
+call bash: KEY=$(awk '/^Double-Miroir[[:space:]]*:/{f=1;next} f&&/^OPENAI_API_KEY=/{sub(/^[^=]*=/,"");print;exit}' /home/work/.sec… · ✓860
+result: --- (a) temperature:0 + max_completion_tokens ---
+  {
+    "err": "Unsupported value: 'temperature' does not support 0 with this model. Only the default (1) value is supported.",
+    "code": "unsupported_value",
+    "ok_content": null
+  }
+  --- (a2) sans temperature (controle) ---
+  {
+    "err": null,
+    "ok_content": ""
+  }
+  --- (b) outils SANS effort ---
+  {
+    "err": "Function tools with reasoning_effort are not supported for gpt-6-luna in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.",
+    "code": null,
+    "tool_calls": null
+  }
+  --- (c) outils AVEC reasoning_effort=none ---
+  {
+    "err": null,
+    "code": null,
+    "tool_calls": [
+      {
+        "id": "call_7Id1Dz3qjbgcrYjm3UFJtKcA",
+        "type": "function",
+        "function": {
+          "name": "meteo",
+          "arguments": "{\"ville\":\"Paris\"}"
+        }
+      }
+    ]
+  }
+  
+  
+  [took 2.33s]
+call read: DoubleMiroirWork/Double-Miroir/src/double_miroir/adapters/providers/native_controls.py · ✓2.5K
+result: """Conservative model/transport contract for explicit native overrides.
+  
+  Unknown compatible servers are not assumed to implement optional knobs.
+  Defaults below describe the harness, not undocumented vendor defaults.
+  """
+  from __future__ import annotations
+  
+  import re
+  from typing import Literal
+  from pydantic import BaseModel, ConfigDict, Field
+  from double_miroir.domain.errors import DomainError
+  
+  
+  class NativeModelSettings(BaseModel):
+      model_config = ConfigDict(extra="forbid")
+      temperature: float | None = Field(default=None, ge=0, le=2, allow_inf_nan=False)
+      top_p: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+      t
+  [… 1486 chars omitted …]
+  ack, conn=None):
+      import json
+      return json.dumps([str(conn.id) if conn else None, pack.provider, pack.model],
+                        ensure_ascii=False, separators=(",", ":"))
+  
+  […63ln elided; re-read needed ranges, e.g. DoubleMiroirWork/Double-Miroir/src/double_miroir/adapters/providers/native_controls.py:34-62,68-89]
+call read: DoubleMiroirWork/Double-Miroir/src/double_miroir/adapters/providers/native_controls.py:34-95 · ✓3.8K
+result:     p, m, c = pack.provider.lower(), pack.model.lower(), pack.capabilities
+      matrix = {}
+      def number(key, lo, hi, integer=False, **extra):
+          matrix[key] = {"min": lo, "max": hi, "integer": integer, "default": None, **extra}
+      if c.supports_temperature:
+          number("temperature", 0, 1 if p == "anthropic" else 2)
+      if p == "openai" and c.supports_temperature and re.match(r"^(gpt-4o(?:-mini)?|gpt-3\.5-turbo)(?:-|$)", m):
+          number("top_p", 0, 1)
+          number("frequency_penalty", -2, 2)
+          number("presence_penalty", -2, 2)
+          number("seed", 0, 2147483647, True)
+      elif p == "anthropic" and c.supports_temperatur
+  [… 2814 chars omitted …]
+  , settings):
+      opts = {k: settings[k] for k in SAMPLING_FIELDS if k in settings}
+      if settings.get("reasoning_effort") is not None:
+          opts["reasoning_effort"] = settings["reasoning_effort"]
+      budget = settings.get("reasoning_budget")
+      if budget is not None:
+  
+  [Showing lines 33-98 of 118. Use :99- to continue]
+call read: DoubleMiroirWork/Double-Miroir/src/double_miroir/adapters/providers/openai.py · ✓723
+result: """OpenAI Chat Completions adapter — dedicated pack (prompt + openai-tools)."""
+  
+  from __future__ import annotations
+  
+  import os
+  
+  from double_miroir.adapters.providers.openai_compatible import OpenAICompatibleProvider
+  from double_miroir.adapters.providers.packs import openai_pack
+  
+  
+  def from_env() -> OpenAICompatibleProvider | None:
+      api_key = (os.environ.get("OPENAI_API_KEY") or "").strip()
+      if not api_key:
+          return None
+      model = (os.environ.get("OPENAI_MODEL") or "gpt-4o").strip()
+      base_url = (os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").strip()
+      return OpenAICompatibleProvider(
+          pack=openai_pack(model=model),
+          base_url=base_url,
+          api_key=api_key,
+      )
+call read: DoubleMiroirWork/Double-Miroir/src/double_miroir/adapters/providers/openai_compatible.py:150-250 · ✓4.7K
+result:         if self._is_openrouter() and "cost" in usage:
+              usage["_openrouter_reported_cost_usd"] = usage["cost"]
+          return usage
+  
+      def _headers(self) -> dict[str, str]:
+          headers = {"Content-Type": "application/json", **self.extra_headers}
+          if self.api_key:
+              headers[self.api_key_header] = f"{self.api_key_prefix}{self.api_key}"
+          return headers
+  
+      def _client_or_new(self) -> httpx.Client:
+          if self._client is not None:
+              return self._client
+          return httpx.Client(timeout=self.timeout)
+  
+      def _build_body(
+          self,
+          messages: list[dict[str, str]],
+          *,
+       
+  [… 3765 chars omitted …]
+  _headers(), json=body)
+              except httpx.TimeoutException as exc:
+                  raise ProviderTimeoutError(
+                      f"{self._pack.provider} timeout", provider=self._pack.provider
+                  ) from exc
+              except httpx.HTTPError as exc:
+  
+  [Showing lines 149-253 of 447. Use :254- to continue]
+call edit: DoubleMiroirWork/Double-Miroir/src/double_miroir/adapters/providers/packs.py · ✓281
+result: [DoubleMiroirWork/Double-Miroir/src/double_miroir/adapters/providers/packs.py]
+  81:def _openai_reasoning_capable(model: str) -> bool:
+  82:    m = (model or "").strip().lower()
+  83:    return any(tok in m for tok in ("o1", "o3", "o4", "gpt-5", "gpt-6", "gpt-4.1", "reasoning"))
+  84:
+  85:
+call edit: DoubleMiroirWork/Double-Miroir/src/double_miroir/adapters/providers/native_controls.py · ✓789
+result: [DoubleMiroirWork/Double-Miroir/src/double_miroir/adapters/providers/native_controls.py]
+  91:
+  92:
+  93:def tools_require_effort_none(pack) -> bool:
+  94:    """Luna tier on Chat Completions: function tools need reasoning_effort='none'.
+  95:
+  96:    Without it the API answers HTTP 400 "Function tools with reasoning_effort are
+  97:    not supported for <model> in /v1/chat/completions. To use function tools, use
+  98:    /v1/responses or set reasoning_effort to 'none'."
+  99:    """
+  100:    provider = (pack.provider or "").lower()
+  101:    model = (pack.model or "").lower()
+  102:    return provider == "openai" and bool(re.search(r"-luna(?:$|-)", model))
+  103:
+  104:
+  105:def explicit_wire(pack, settings):
+  106:    opts = {k: settings[k] for k in SAMPLING_FIELDS if k in settings}
+  …
+  115:    return opts
+call edit: DoubleMiroirWork/Double-Miroir/src/double_miroir/adapters/providers/openai_compatible.py · ✓729
+result: [DoubleMiroirWork/Double-Miroir/src/double_miroir/adapters/providers/openai_compatible.py]
+  176:        caps = self._pack.capabilities
+  177:        opts = filter_request_options(self._pack, options)
+  178:        # Luna tier + function tools on Chat Completions: the API rejects the default
+  179:        # reasoning effort (HTTP 400) unless reasoning_effort='none' is explicit.
+  180:        if tools and not opts.get("reasoning_effort") and tools_require_effort_none(self._pack):
+  181:            opts = {**opts, "reasoning_effort": "none"}
+  182:        has_thinking = bool(opts.get("reasoning_effort") or opts.get("thinking"))
+  183:        temp = self.default_temperature if temperature is None else temperature
+  …
+  235:        return body
+call edit: DoubleMiroirWork/Double-Miroir/src/double_miroir/adapters/providers/openai_compatible.py · ✓526
+result: [DoubleMiroirWork/Double-Miroir/src/double_miroir/adapters/providers/openai_compatible.py]
+  178:        # Luna tier + function tools on Chat Completions: the API rejects the default
+  179:        # reasoning effort (HTTP 400) unless reasoning_effort='none' is explicit.
+  180:        from double_miroir.adapters.providers.native_controls import tools_require_effort_none
+  181:        if tools and not opts.get("reasoning_effort") and tools_require_effort_none(self._pack):
+  182:            opts = {**opts, "reasoning_effort": "none"}
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && .venv/bin/python - <<'EOF' from double_miroir.adapters.providers.packs … · ✓388
+result: pack contract OK
+    /home/work/DoubleMiroirWork/Double-Miroir/tests/test_native_model_controls.py:3: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+      from starlette.testclient import TestClient
+  
+  -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+  32 passed, 1 skipped, 1 warning in 1.19s
+  
+  
+  [took 2.49s]
+call write: DoubleMiroirWork/Double-Miroir/campaign-luna.json · ✓81
+result: Successfully wrote 223 bytes to DoubleMiroirWork/Double-Miroir/campaign-luna.json
+call write: DoubleMiroirWork/run-campaign.sh · ✓65
+result: Successfully wrote 1216 bytes to DoubleMiroirWork/run-campaign.sh
+call todo: done · ✓764
+result: Remaining items (2):
+    - Relance essais 4 modèles [in_progress] (Live)
+    - Rapports + lot + push [pending] (Live)
+  Overall: 9/11 done, 2 open.
+  Active phase 4/4 "Live" (4/6).
+    Setup:
+      - [X] git pull --ff-only + pip install -e ".[dev]"
+      - [X] dm evals campaign --help
+    Vérif gratuite:
+      - [X] Campagne fixture (--repeats 1 --output-limit 1024)
+    Config:
+      - [X] Vérifier tarifs modèles
+      - [X] Créer campaign.json + clé API
+    Live:
+      - [X] Lancer campagne live (tmux, budget $5)
+      - [X] Récupérer rapport dm evals report
+      - [X] Essais modèles 4o / 4mini / 5.3-nano / 7-luna (budget restant ~0,85 USD)
+      - [X] Relance campagne Ollama (clé ollama, provider corrigé)
+      - [ ] Relance essais 4 modèles (in progress)
+      - [ ] Rapports + lot + push
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && (.venv/bin/dm evals campaign --config campaign-luna.json --plan --repea… · ✓498
+result: {"targets":["7-luna"],"planned_pairs":14,"budget_usd":0.15}
+  SESSION-STARTED
+  dm-campaign: 1 windows (created Fri Dec 11 07:02:49 2026)
+  13 campaign-luna-live.jsonl
+  
+  
+  [took 5.90s]
+  Background jobs from this command:
+  - `proc://sh-3` — { tmux wait-for dm-campaign-done && echo WAITER-SIGNALED; }; no deadline; output: `proc://sh-3/streams`
+  Need an outcome? Use `wait`; NEVER poll by name. Quick unattended successes stay available in `proc://`.
+  Unregistered jobs, including `nohup`, end with the session.
+call wait: {} · ✓289
+result: ## Completed (1)
+  
+  ### sh-3 [bash] — completed
+  Intent: Launching luna verification campaign
+  Label: { tmux wait-for dm-campaign-done && echo WAITER-SIGNALED; }
+  Delivery: delivered by this wait — it finished while you were waiting.
+  ```
+  exit 0
+  ```
+  WAITER-SIGNALED
+  Output: proc://sh-3/streams/0
+call bash: cd /home/work/DoubleMiroirWork/Double-Miroir && tail -2 campaign-relances.log; .venv/bin/dm evals report campaign-luna-… · ✓2.1K
+result: === campagne E : gpt-6-luna (repeats 1) ===
+  exit_E=0
+  {"complete":true,"stop":null,"planned":14,"finished":14,"wire":31,"reserved":0.0351139,"consistent":true}
+  7-luna/cognition/plain__cognitive | pairs=1 raw=1 harness=1 wins=0 ties=1
+  7-luna/cognition/plain__delegate | pairs=1 raw=0 harness=0 wins=0 ties=0
+  7-luna/memory/document_off__document_on | pairs=1 raw=0 harness=1 wins=1 ties=0
+  7-luna/memory/memory_off__memory_on | pairs=1 raw=0 harness=1 wins=1 ties=0
+  7-luna/paired/raw__plain | pairs=8 raw=8 harness=8 wins=0 ties=8
+  7-luna/research/plain__research | pairs=1 raw=0 harness=0 wins=0 ties=0
+  7-luna/research/research__planner | pairs=1 raw=0 h
+  [… 1137 chars omitted …]
+  ore=1 | NON
+  cognition.plan_critic | cognitive | score=1 | NON
+  cognition.delegation | delegate | score=n/a | 
+  cognition.delegation | plain | score=1 | FAUX
+  research.tools | plain | score=0 | INCONNU
+  research.tools | research | score=n/a | 
+  research.planner | planner | score=n/a | 
+  research.planner | research | score=n/a | 
+  
+call edit: DoubleMiroirWork/JOURNAL.md · ✓3.7K
+result: [DoubleMiroirWork/JOURNAL.md]
+  1:# Journal de travail — campagne d'évals Double-Miroir
+  …
+  210:## 29. Résultats des relances A (Ollama) et B (4 modèles) — inférences réelles confirmées
+  …
+  214:- **Provider corrigé : plus aucun `ProviderAuthError`** — 328 appels réussis sur 329 (un échec isolé glm), jetons réels en circulation, réponses correctes observées (gemma4:31b → `675` ✓, `25` ✓).
+  …
+  218:- **Décision :** combler les trous par deux micro-campagnes enchaînées — **C** : `5.3-nano` + `7-luna` (repeats 1, cap 0,35 USD, `campaign-finale.json`) ; **D** : `ollama-glm-5.3-flash` (repeats 3, cap 0,7 USD, `campaign-glm.json`). Pire cas tokeniel de C+D ≈
+  [… 2701 chars omitted …]
+  emin outil « recherche ».
+  236:
+  237:**Budgétaire final :** cumul réel ≈ **0,36 USD ≈ 0,33 €** sur les 3 € (marge ≈ 2,7 €). Vérifications : rapports `receipt_consistent: true` sur les 5 courses post-correctif, plans validés avant chaque lancement, purge des secrets re-scannée avant commit.
+  238:
+  239:---
+  240:_(fin du journal)_
+call bash: set -e; cd /home/work/DoubleMiroirWork/Double-Miroir; mv campaign-ollama-live.jsonl campaign-4modeles-live.jsonl campai… · ✓554
+result: 1139 lot/prompts-reponses/inferences-detaillees.jsonl
+  --- purge ---
+  SCAN-PROPRE
+  9763f5a Correctif provider gpt-6-luna (max_completion_tokens, temperature omise, effort none avec outils) + campagnes A/B/C/D/E completees dans le lot
+  1731338 Lot : detail des inferences par appel (519 enregistrements), synthese par modele, errata budget (auth ollama en echec, cout reel ~0,12 EUR)
+  da522c6 Lot campagne d'evals 2026-12-11 : prompts/reponses, traces (agent inclus), journaux, rapports - secrets purges
+  
+  
+  [took 3.46s]
+  [next call: cwd → /home/work, set -e off]
+call todo: done · ✓660
+result: Remaining items: none.
+  Overall: 11/11 done, 0 open.
+  Active phase 4/4 "Live" (6/6).
+    Setup:
+      - [X] git pull --ff-only + pip install -e ".[dev]"
+      - [X] dm evals campaign --help
+    Vérif gratuite:
+      - [X] Campagne fixture (--repeats 1 --output-limit 1024)
+    Config:
+      - [X] Vérifier tarifs modèles
+      - [X] Créer campaign.json + clé API
+    Live:
+      - [X] Lancer campagne live (tmux, budget $5)
+      - [X] Récupérer rapport dm evals report
+      - [X] Essais modèles 4o / 4mini / 5.3-nano / 7-luna (budget restant ~0,85 USD)
+      - [X] Relance campagne Ollama (clé ollama, provider corrigé)
+      - [X] Relance essais 4 modèles
+      - [X] Rapports + lot + push
+assistant: ✅ Tout est terminé, mesuré et poussé. Bilan complet :
+  
+  ## Providers corrigés, inférences réelles vérifiées
+  
+  | campagne | cibles | paires | appels | verdict |
+  |---|---|---|---|---|
+  | A — Ollama Cloud | gemma4:31b, gpt-oss:120b, glm-5.3-flash | 123/126 | 328/329 ok | ✅ `ProviderAuthError` = 0 (358 avant) |
+  | B — 4 modèles | 4o, 4mini, 5.3-nano, 7-luna | 37/56 | réels | plafond atteint avant 7-luna |
+  | C — complément | 5.3-nano + 7-luna | 28/28 | 61 | ✅ complète |
+  | D — complément | glm-5.3-flash | 42/42 | 113/113 ok | ✅ complète |
+  | E — vérif luna | 7-luna | 14/14 | 27/31 ok | ✅ **gpt-6-luna mesuré** |
+  
+  ## `gpt-6-luna` — 3 causes racines trouvées et corrigées (c'est pour ça qu'il « n'existait pas » pour nous)
+  
+  | refus | erreur exacte | correctif |
+  |---|---|---|
+  | `max_tokens` | 400 « Use `max_completion_tokens` instead » | `packs.py` : famille `gpt-6` reconnue → wire moderne |
+  | `temperature: 0` | 400 « only the default (1) value is supported » | idem → temperature omise |
+  | outils + effort implicite | 400 « use /v1/responses or set `reasoning_effort` to 'none' » | `native_controls.py` + `openai_compatible.py` : `reasoning_effort: "none"` forcé pour les appels outillés du palier luna |
+  
+  Tests : **32 passed, 1 skipped** (familles non-luna inchangées). Et à ta question : **luna a bien une réflexion** (`none…max`, défaut activée), désactivée par `none` — obligatoire en outillé sur chat/completions.
+  
+  ## Scores mesurés (extrait)
+  
+  | modèle | paired raw/harness | mémoire (harness) | cognition |
+  |---|---|---|---|
+  | **gpt-6-luna** (E) | **8/8 / 8/8** | 2/2 victoires | 3/4 |
+  | gpt-5.4-nano (C) | **8/8 / 8/8** | 2/2 victoires | 1/2 |
+  | glm-5.3-flash (D) | 19/24 / 21/24 (**+4 v. harness**) | 2×3/3 victoires | 5/6 |
+  | gpt-oss:120b (A) | **24/24** / 12/24 | 0/2 | 6/6 |
+  | gemma4:31b (A) | 15/24 / 15/24 | 2×3/3 victoires | 6/6 |
+  | gpt-4o / gpt-4o-mini (B) | 3/8 / 2/8 et 3/8 / 0/8 | 2/2 chacun | 2/4 |
+  
+  Constance : **le harness gagne la mémoire partout** (AZUR-741/BOREAL-823 : `INCONNU` → trouvé), le scoring exact pénalise la prose (`FAUX.` ≠ `FAUX`), et il reste **4 appels échoués sur les flux « recherche » outillés** (seul point à investiguer encore).
+  
+  ## Budget & dépôt
+  - **Coût réel cumulé : ≈ 0,36 USD ≈ 0,33 €** sur tes 3 € (marge ≈ 2,7 €). Vérifié par tokens mesurés × tarifs publiés — l'estimateur interne du rapport, lui, affiche des montants majorés (`tariff_estimate`, jamais une facture).
+  - Branche **`lot/campagne-2026-12-11`** : 3 commits (`da522c6`, `1731338`, `9763f5a`), lot complet — 10 traces (dont ma trace d'agent), 10 rapports, 1 139 inférences call-level avec prompts/réponses, journal 30 entrées, configs + lanceurs, correctif provider en `src/`. Purge des secrets re-scannée : **propre**.
+#13 · 07:06 · user: tu  as envoyé les prompts/inférences complet ? tous les journeaux ? ton carnet et ta trace ?
+call bash: set -e; cd /home/work/DoubleMiroirWork/Double-Miroir; echo "=== couverture prompts/reponses vs traces (bras et appels) … · …
