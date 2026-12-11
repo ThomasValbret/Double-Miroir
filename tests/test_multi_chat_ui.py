@@ -213,14 +213,26 @@ def test_browser_multi_chat_real_cycle(monkeypatch,tmp_path):
             for i in range(6):page.get_by_role("button",name="Retirer intervention 2",exact=True).click()
             # Exercise each of the remaining modes through real UI calls.
             for mode in ("biography","provider","shared"):
+                cycle_status=page.locator("#multi-cycle-status")
+                previous_cycle=cycle_status.get_attribute("data-cycle-id")
+                assert previous_cycle
+                previous_calls=len(calls)
                 page.locator("#multi-memory").select_option(mode)
                 expect(page.locator("#multi-config-status")).to_contain_text("Enregistré")
                 page.locator("#chat-input").fill("NEXT_"+mode)
                 page.locator("#multi-consent-transcript").check()
                 page.locator("#multi-consent-memory").check()
                 page.locator("#btn-send-chat").click()
-                expect(page.locator("#multi-cycle-status")).to_contain_text("COMPLETE",timeout=20000)
-                expect(page.locator(".msg.multi-speaker")).to_have_count({"biography":8,"provider":9,"shared":10}[mode])
+                page.wait_for_function("""old => {
+                    const el=document.querySelector('#multi-cycle-status');
+                    return el.dataset.cycleId && el.dataset.cycleId!==old &&
+                           el.textContent.includes('COMPLETE');
+                }""",arg=previous_cycle,timeout=20000)
+                expect(page.locator(".msg.multi-speaker:not([data-multi-live='1'])")).to_have_count(
+                    {"biography":8,"provider":9,"shared":10}[mode])
+                expect(page.locator(".msg.multi-speaker[data-multi-live='1']")).to_have_count(0)
+                assert len(calls)==previous_calls+1
+                assert "NEXT_"+mode in calls[-1][1]
                 assert ("UI_MULTI_BIO_23" in calls[-1][1])==(mode in {"biography","shared"})
             # Cancel a real in-flight step, preserving the old transcript.
             page.locator("#chat-input").fill("STOP_UI_23")

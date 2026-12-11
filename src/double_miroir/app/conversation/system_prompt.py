@@ -45,7 +45,11 @@ def build_system_skeleton(
     parts.extend(
         [
             f"[MEMOIRE_PERSO] {memory_block}",
-            "[FORMAT] Markdown. Pas de pléonasme conclusif.",
+            "[FORMAT] La contrainte explicite de restitution de la demande actuelle "
+            "prime sur le style par défaut. Si elle exige une valeur seule, un JSON brut "
+            "ou aucun autre texte, ne rajoute ni Markdown, ni ponctuation, ni préambule, "
+            "ni conclusion. Sinon, Markdown est facultatif. Ne masque pas un échec "
+            "ou une incertitude qui empêcherait une réponse honnête.",
         ]
     )
     if include_tool_loop and announced_tools:

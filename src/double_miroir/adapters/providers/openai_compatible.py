@@ -175,6 +175,8 @@ class OpenAICompatibleProvider:
     ) -> dict[str, Any]:
         caps = self._pack.capabilities
         opts = filter_request_options(self._pack, options)
+        from double_miroir.adapters.providers.native_controls import effective_tool_options
+        opts = effective_tool_options(self._pack.provider, self._pack.model, tools, opts)
         has_thinking = bool(opts.get("reasoning_effort") or opts.get("thinking"))
         temp = self.default_temperature if temperature is None else temperature
         if temperature is None and "temperature_hint" in opts:

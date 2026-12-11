@@ -59,6 +59,7 @@ def _openai_family(model: str) -> bool:
             "o3",
             "o4",
             "gpt-5",
+            "gpt-6",
             "gpt-4.1",
             "reasoning",
         )

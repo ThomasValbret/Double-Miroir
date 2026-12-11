@@ -27,6 +27,8 @@ def cloud_pack(model):
     return replace(pack, provider="ollama-cloud", data_residency="any",
         prompt_adaptation="Ollama Cloud via OpenAI-compatible Chat Completions. "
                           "Use tools only as supported; do not assume local execution.",
-        capabilities=replace(pack.capabilities, structured_json=False),
+        # Official OpenAI compatibility docs list stream_options.include_usage.
+        # Unknown usage remains unknown if the cloud omits the final receipt.
+        capabilities=replace(pack.capabilities, structured_json=False, supports_stream_options=True),
         cost_per_1k_tokens_usd=max(price)/1000 if price else 0.0,
         available=price is not None)

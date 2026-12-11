@@ -27,6 +27,17 @@ def bind_provider_model(provider: Provider, model: str) -> Provider:
         return provider
     new_pack = pack_with_model(provider.pack, model)
     if isinstance(provider, OpenAICompatibleProvider):
+        # A model switch on the same connection must refresh model-specific
+        # wire capabilities and price reservations, not just its display name.
+        if provider.pack.provider == "openai":
+            from double_miroir.adapters.providers.packs import openai_pack
+            new_pack = openai_pack(model=model)
+        elif provider.pack.provider == "ollama-cloud":
+            from double_miroir.adapters.providers.ollama_cloud import cloud_pack
+            new_pack = cloud_pack(model)
+        elif provider.pack.provider == "allmodels":
+            from double_miroir.adapters.providers.allmodels import allmodels_pack
+            new_pack = allmodels_pack(model)
         return OpenAICompatibleProvider(
             pack=new_pack,
             base_url=provider.base_url,

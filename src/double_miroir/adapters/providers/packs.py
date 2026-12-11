@@ -80,7 +80,14 @@ def calibrate_max_output(*, provider: str, model: str) -> int:
 
 def _openai_reasoning_capable(model: str) -> bool:
     m = (model or "").strip().lower()
-    return any(tok in m for tok in ("o1", "o3", "o4", "gpt-5", "gpt-4.1", "reasoning"))
+    return any(tok in m for tok in ("o1", "o3", "o4", "gpt-5", "gpt-6", "gpt-4.1", "reasoning"))
+
+
+def _openai_reservation_rate(model: str) -> float:
+    from double_miroir.adapters.providers.tariffs import openai_rates
+    rates = openai_rates(model)
+    # Legacy admission fallback is a reservation, not an actual cost estimate.
+    return max(rates) / 1000 if rates else 0.005
 
 
 def openai_pack(*, model: str) -> CompatibilityPack:
@@ -109,10 +116,10 @@ def openai_pack(*, model: str) -> CompatibilityPack:
             f"PROVIDER ADAPTATION openai/{model}\n"
             "- Dialect: OpenAI Chat Completions + native function/tool calling.\n"
             "- Prefer tool calls for verifiable, time-sensitive, or file-bound facts.\n"
-            "- Markdown answers; never invent tool results.\n"
+            "- Use the explicitly requested output format; never invent tool results.\n"
             "- Parallel tool calls allowed when independent."
         ),
-        cost_per_1k_tokens_usd=0.005,
+        cost_per_1k_tokens_usd=_openai_reservation_rate(model),
         quality_score=0.9,
         risk_score=0.35,
         data_residency="us",

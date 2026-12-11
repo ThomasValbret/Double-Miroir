@@ -108,15 +108,11 @@ def normalize_usage(
         total = _as_int(raw.get("totalTokenCount"))
     if cache_read is None:
         cache_read = _as_int(raw.get("cachedContentTokenCount"))
-    reflection = _as_int(
-        raw.get("thoughtsTokenCount")
-        or raw.get("reasoning_tokens")
-        or (
-            raw.get("completion_tokens_details", {}).get("reasoning_tokens")
-            if isinstance(raw.get("completion_tokens_details"), dict)
-            else None
-        )
-    )
+    completion_details = raw.get("completion_tokens_details")
+    reflection = _as_int(_first_known(
+        raw.get("thoughtsTokenCount"), raw.get("reasoning_tokens"),
+        completion_details.get("reasoning_tokens") if isinstance(completion_details, dict) else None,
+    ))
     # Gemini / some OpenAI: thoughts often billed separately; OpenAI o-series
     # often folds reasoning into completion_tokens.
     reflection_included = bool(
@@ -124,8 +120,9 @@ def normalize_usage(
         or (
             reflection is not None
             and out is not None
-            and provider.startswith("openai")
-            and "reasoning" in str(raw.get("completion_tokens_details") or {})
+            and (provider.startswith("openai") or provider in {"ollama-cloud", "ollama", "allmodels"})
+            and isinstance(completion_details, dict)
+            and "reasoning_tokens" in completion_details
         )
     )
     # If only total known, mark estimated split unknown.
@@ -170,13 +167,24 @@ def normalize_usage(
 
 
 def estimate_cost_usd(usage: NormalizedUsage, *, cost_per_1k: float = 0.0) -> float | None:
-    if usage.provider == "ollama-cloud":
-        from double_miroir.adapters.providers.ollama_cloud import rates
-        price = rates(usage.model)
+    if usage.provider == "ollama-cloud" or (
+            usage.provider == "openai" and usage.model and usage.kind != "embedding"):
+        if usage.provider == "ollama-cloud":
+            from double_miroir.adapters.providers.ollama_cloud import rates
+            price = rates(usage.model)
+        else:
+            from double_miroir.adapters.providers.tariffs import openai_rates
+            price = openai_rates(usage.model)
         out = usage.billable_output_tokens()
         if price is None or usage.input_tokens is None or out is None:
             return None
-        # Peak-rate estimate, no assumed cache/off-peak discount.
+        if usage.input_tokens + out == 0:
+            return None
+        # Standard/peak estimate, no assumed cache or service-tier discount.
+        # A total-only receipt cannot identify the input/output split. An
+        # inconsistent larger total may hide billable usage: don't guess.
+        if usage.total_tokens is not None and usage.total_tokens > usage.input_tokens + out:
+            return None
         return (usage.input_tokens * price[0] + out * price[1]) / 1000000
     if usage.provider == "allmodels":
         # The rate used for admission is an enforced ceiling, not a tariff.
