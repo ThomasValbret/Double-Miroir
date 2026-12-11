@@ -80,7 +80,7 @@ def calibrate_max_output(*, provider: str, model: str) -> int:
 
 def _openai_reasoning_capable(model: str) -> bool:
     m = (model or "").strip().lower()
-    return any(tok in m for tok in ("o1", "o3", "o4", "gpt-5", "gpt-4.1", "reasoning"))
+    return any(tok in m for tok in ("o1", "o3", "o4", "gpt-5", "gpt-6", "gpt-4.1", "reasoning"))
 
 
 def openai_pack(*, model: str) -> CompatibilityPack:

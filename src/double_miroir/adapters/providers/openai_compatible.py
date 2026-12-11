@@ -175,6 +175,11 @@ class OpenAICompatibleProvider:
     ) -> dict[str, Any]:
         caps = self._pack.capabilities
         opts = filter_request_options(self._pack, options)
+        # Luna tier + function tools on Chat Completions: the API rejects the default
+        # reasoning effort (HTTP 400) unless reasoning_effort='none' is explicit.
+        from double_miroir.adapters.providers.native_controls import tools_require_effort_none
+        if tools and not opts.get("reasoning_effort") and tools_require_effort_none(self._pack):
+            opts = {**opts, "reasoning_effort": "none"}
         has_thinking = bool(opts.get("reasoning_effort") or opts.get("thinking"))
         temp = self.default_temperature if temperature is None else temperature
         if temperature is None and "temperature_hint" in opts:

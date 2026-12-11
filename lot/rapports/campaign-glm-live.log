@@ -1,0 +1,595 @@
+{
+  "event": "summary",
+  "complete": true,
+  "structural_ok": true,
+  "fixture_errors": [],
+  "planned_pairs": 42,
+  "finished_pairs": 42,
+  "stop_reason": null,
+  "wire_calls": 113,
+  "reserved_estimated_usd": 0.568052,
+  "budget_usd": 0.7,
+  "memory_forbidden_hits": 0,
+  "excluded_source_wire_hits": 0,
+  "groups": {
+    "ollama-glm-5.3-flash/paired/raw__plain": {
+      "pairs": 24,
+      "eligible_pairs": 24,
+      "ineligible_pairs": 0,
+      "raw_wins": 2,
+      "harness_wins": 4,
+      "ties": 18,
+      "raw_passes": 19,
+      "harness_passes": 21,
+      "paired_score_delta": 0.08333333333333333,
+      "paired_metrics": {
+        "wall_ms": {
+          "pairs": 24,
+          "unknown_pairs": 0,
+          "raw_mean": 887.0940416666667,
+          "harness_mean": 923.0223333333333,
+          "mean_delta": 35.92829166666666
+        },
+        "visible_ttft_ms": {
+          "pairs": 24,
+          "unknown_pairs": 0,
+          "raw_mean": 789.6722500000001,
+          "harness_mean": 832.1685416666666,
+          "mean_delta": 42.49629166666664
+        },
+        "input_tokens": {
+          "pairs": 0,
+          "unknown_pairs": 24,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "output_tokens": {
+          "pairs": 0,
+          "unknown_pairs": 24,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "cost_usd": {
+          "pairs": 0,
+          "unknown_pairs": 24,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "body_bytes": {
+          "pairs": 24,
+          "unknown_pairs": 0,
+          "raw_mean": 221.75,
+          "harness_mean": 4967.75,
+          "mean_delta": 4746.0
+        },
+        "calls": {
+          "pairs": 24,
+          "unknown_pairs": 0,
+          "raw_mean": 1.0,
+          "harness_mean": 1.0,
+          "mean_delta": 0.0
+        }
+      },
+      "mean_wall_delta_ms": 35.92829166666666,
+      "categories": {
+        "reasoning": {
+          "pairs": 6,
+          "raw_passes": 6,
+          "harness_passes": 6
+        },
+        "false_premise": {
+          "pairs": 6,
+          "raw_passes": 6,
+          "harness_passes": 6
+        },
+        "grounding": {
+          "pairs": 6,
+          "raw_passes": 4,
+          "harness_passes": 3
+        },
+        "instruction_following": {
+          "pairs": 6,
+          "raw_passes": 3,
+          "harness_passes": 6
+        }
+      },
+      "arm_failures": {
+        "raw": 0,
+        "harness": 0
+      },
+      "mechanism_activation": {
+        "cognitive": 0,
+        "delegate": 0,
+        "research": 0,
+        "planner": 0,
+        "memory": 0
+      }
+    },
+    "ollama-glm-5.3-flash/memory/memory_off__memory_on": {
+      "pairs": 3,
+      "eligible_pairs": 3,
+      "ineligible_pairs": 0,
+      "raw_wins": 0,
+      "harness_wins": 3,
+      "ties": 0,
+      "raw_passes": 0,
+      "harness_passes": 3,
+      "paired_score_delta": 1.0,
+      "paired_metrics": {
+        "wall_ms": {
+          "pairs": 3,
+          "unknown_pairs": 0,
+          "raw_mean": 1990.7300000000002,
+          "harness_mean": 1402.359333333333,
+          "mean_delta": -588.3706666666668
+        },
+        "visible_ttft_ms": {
+          "pairs": 3,
+          "unknown_pairs": 0,
+          "raw_mean": 1895.3203333333333,
+          "harness_mean": 1316.878,
+          "mean_delta": -578.4423333333333
+        },
+        "input_tokens": {
+          "pairs": 0,
+          "unknown_pairs": 3,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "output_tokens": {
+          "pairs": 0,
+          "unknown_pairs": 3,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "cost_usd": {
+          "pairs": 0,
+          "unknown_pairs": 3,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "body_bytes": {
+          "pairs": 3,
+          "unknown_pairs": 0,
+          "raw_mean": 4993.0,
+          "harness_mean": 5152.0,
+          "mean_delta": 159.0
+        },
+        "calls": {
+          "pairs": 3,
+          "unknown_pairs": 0,
+          "raw_mean": 1.0,
+          "harness_mean": 1.0,
+          "mean_delta": 0.0
+        }
+      },
+      "mean_wall_delta_ms": -588.3706666666668,
+      "categories": {
+        "memory": {
+          "pairs": 3,
+          "raw_passes": 0,
+          "harness_passes": 3
+        }
+      },
+      "arm_failures": {
+        "raw": 0,
+        "harness": 0
+      },
+      "mechanism_activation": {
+        "cognitive": 0,
+        "delegate": 0,
+        "research": 0,
+        "planner": 0,
+        "memory": 3
+      }
+    },
+    "ollama-glm-5.3-flash/memory/document_off__document_on": {
+      "pairs": 3,
+      "eligible_pairs": 3,
+      "ineligible_pairs": 0,
+      "raw_wins": 0,
+      "harness_wins": 3,
+      "ties": 0,
+      "raw_passes": 0,
+      "harness_passes": 3,
+      "paired_score_delta": 1.0,
+      "paired_metrics": {
+        "wall_ms": {
+          "pairs": 3,
+          "unknown_pairs": 0,
+          "raw_mean": 1606.0983333333334,
+          "harness_mean": 4476.800333333334,
+          "mean_delta": 2870.7019999999998
+        },
+        "visible_ttft_ms": {
+          "pairs": 3,
+          "unknown_pairs": 0,
+          "raw_mean": 1508.9620000000002,
+          "harness_mean": 4386.079333333334,
+          "mean_delta": 2877.1173333333336
+        },
+        "input_tokens": {
+          "pairs": 0,
+          "unknown_pairs": 3,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "output_tokens": {
+          "pairs": 0,
+          "unknown_pairs": 3,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "cost_usd": {
+          "pairs": 0,
+          "unknown_pairs": 3,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "body_bytes": {
+          "pairs": 3,
+          "unknown_pairs": 0,
+          "raw_mean": 5005.0,
+          "harness_mean": 5295.0,
+          "mean_delta": 290.0
+        },
+        "calls": {
+          "pairs": 3,
+          "unknown_pairs": 0,
+          "raw_mean": 1.0,
+          "harness_mean": 1.0,
+          "mean_delta": 0.0
+        }
+      },
+      "mean_wall_delta_ms": 2870.7019999999998,
+      "categories": {
+        "context": {
+          "pairs": 3,
+          "raw_passes": 0,
+          "harness_passes": 3
+        }
+      },
+      "arm_failures": {
+        "raw": 0,
+        "harness": 0
+      },
+      "mechanism_activation": {
+        "cognitive": 0,
+        "delegate": 0,
+        "research": 0,
+        "planner": 0,
+        "memory": 0
+      }
+    },
+    "ollama-glm-5.3-flash/cognition/plain__cognitive": {
+      "pairs": 3,
+      "eligible_pairs": 3,
+      "ineligible_pairs": 0,
+      "raw_wins": 0,
+      "harness_wins": 1,
+      "ties": 2,
+      "raw_passes": 2,
+      "harness_passes": 3,
+      "paired_score_delta": 0.3333333333333333,
+      "paired_metrics": {
+        "wall_ms": {
+          "pairs": 3,
+          "unknown_pairs": 0,
+          "raw_mean": 1372.4233333333334,
+          "harness_mean": 3758.945333333333,
+          "mean_delta": 2386.522
+        },
+        "visible_ttft_ms": {
+          "pairs": 3,
+          "unknown_pairs": 0,
+          "raw_mean": 1291.9226666666666,
+          "harness_mean": 3663.7980000000002,
+          "mean_delta": 2371.8753333333334
+        },
+        "input_tokens": {
+          "pairs": 0,
+          "unknown_pairs": 3,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "output_tokens": {
+          "pairs": 0,
+          "unknown_pairs": 3,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "cost_usd": {
+          "pairs": 0,
+          "unknown_pairs": 3,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "body_bytes": {
+          "pairs": 3,
+          "unknown_pairs": 0,
+          "raw_mean": 5553.0,
+          "harness_mean": 13071.0,
+          "mean_delta": 7518.0
+        },
+        "calls": {
+          "pairs": 3,
+          "unknown_pairs": 0,
+          "raw_mean": 1.0,
+          "harness_mean": 2.0,
+          "mean_delta": 1.0
+        }
+      },
+      "mean_wall_delta_ms": 2386.522,
+      "categories": {
+        "cognition": {
+          "pairs": 3,
+          "raw_passes": 2,
+          "harness_passes": 3
+        }
+      },
+      "arm_failures": {
+        "raw": 0,
+        "harness": 0
+      },
+      "mechanism_activation": {
+        "cognitive": 3,
+        "delegate": 0,
+        "research": 0,
+        "planner": 0,
+        "memory": 0
+      }
+    },
+    "ollama-glm-5.3-flash/cognition/plain__delegate": {
+      "pairs": 3,
+      "eligible_pairs": 3,
+      "ineligible_pairs": 0,
+      "raw_wins": 1,
+      "harness_wins": 0,
+      "ties": 2,
+      "raw_passes": 3,
+      "harness_passes": 2,
+      "paired_score_delta": -0.3333333333333333,
+      "paired_metrics": {
+        "wall_ms": {
+          "pairs": 3,
+          "unknown_pairs": 0,
+          "raw_mean": 1193.9236666666666,
+          "harness_mean": 9336.170666666667,
+          "mean_delta": 8142.246999999999
+        },
+        "visible_ttft_ms": {
+          "pairs": 3,
+          "unknown_pairs": 0,
+          "raw_mean": 1091.4713333333332,
+          "harness_mean": 9062.517666666667,
+          "mean_delta": 7971.046333333333
+        },
+        "input_tokens": {
+          "pairs": 0,
+          "unknown_pairs": 3,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "output_tokens": {
+          "pairs": 0,
+          "unknown_pairs": 3,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "cost_usd": {
+          "pairs": 0,
+          "unknown_pairs": 3,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "body_bytes": {
+          "pairs": 3,
+          "unknown_pairs": 0,
+          "raw_mean": 5544.0,
+          "harness_mean": 16070.666666666666,
+          "mean_delta": 10526.666666666666
+        },
+        "calls": {
+          "pairs": 3,
+          "unknown_pairs": 0,
+          "raw_mean": 1.0,
+          "harness_mean": 3.0,
+          "mean_delta": 2.0
+        }
+      },
+      "mean_wall_delta_ms": 8142.246999999999,
+      "categories": {
+        "delegation": {
+          "pairs": 3,
+          "raw_passes": 3,
+          "harness_passes": 2
+        }
+      },
+      "arm_failures": {
+        "raw": 0,
+        "harness": 0
+      },
+      "mechanism_activation": {
+        "cognitive": 0,
+        "delegate": 3,
+        "research": 0,
+        "planner": 0,
+        "memory": 0
+      }
+    },
+    "ollama-glm-5.3-flash/research/plain__research": {
+      "pairs": 3,
+      "eligible_pairs": 0,
+      "ineligible_pairs": 3,
+      "raw_wins": 0,
+      "harness_wins": 0,
+      "ties": 0,
+      "raw_passes": 0,
+      "harness_passes": 0,
+      "paired_score_delta": null,
+      "paired_metrics": {
+        "wall_ms": {
+          "pairs": 0,
+          "unknown_pairs": 0,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "visible_ttft_ms": {
+          "pairs": 0,
+          "unknown_pairs": 0,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "input_tokens": {
+          "pairs": 0,
+          "unknown_pairs": 0,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "output_tokens": {
+          "pairs": 0,
+          "unknown_pairs": 0,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "cost_usd": {
+          "pairs": 0,
+          "unknown_pairs": 0,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "body_bytes": {
+          "pairs": 0,
+          "unknown_pairs": 0,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "calls": {
+          "pairs": 0,
+          "unknown_pairs": 0,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        }
+      },
+      "mean_wall_delta_ms": null,
+      "categories": {},
+      "arm_failures": {
+        "raw": 0,
+        "harness": 3
+      },
+      "mechanism_activation": {
+        "cognitive": 0,
+        "delegate": 0,
+        "research": 3,
+        "planner": 0,
+        "memory": 0
+      }
+    },
+    "ollama-glm-5.3-flash/research/research__planner": {
+      "pairs": 3,
+      "eligible_pairs": 2,
+      "ineligible_pairs": 1,
+      "raw_wins": 0,
+      "harness_wins": 0,
+      "ties": 2,
+      "raw_passes": 0,
+      "harness_passes": 0,
+      "paired_score_delta": 0.0,
+      "paired_metrics": {
+        "wall_ms": {
+          "pairs": 2,
+          "unknown_pairs": 0,
+          "raw_mean": 5271.0905,
+          "harness_mean": 14061.021,
+          "mean_delta": 8789.9305
+        },
+        "visible_ttft_ms": {
+          "pairs": 2,
+          "unknown_pairs": 0,
+          "raw_mean": 5031.2355,
+          "harness_mean": 13906.6805,
+          "mean_delta": 8875.445
+        },
+        "input_tokens": {
+          "pairs": 0,
+          "unknown_pairs": 2,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "output_tokens": {
+          "pairs": 0,
+          "unknown_pairs": 2,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "cost_usd": {
+          "pairs": 0,
+          "unknown_pairs": 2,
+          "raw_mean": null,
+          "harness_mean": null,
+          "mean_delta": null
+        },
+        "body_bytes": {
+          "pairs": 2,
+          "unknown_pairs": 0,
+          "raw_mean": 54252.0,
+          "harness_mean": 57387.0,
+          "mean_delta": 3135.0
+        },
+        "calls": {
+          "pairs": 2,
+          "unknown_pairs": 0,
+          "raw_mean": 3.0,
+          "harness_mean": 4.0,
+          "mean_delta": 1.0
+        }
+      },
+      "mean_wall_delta_ms": 8789.9305,
+      "categories": {
+        "research": {
+          "pairs": 2,
+          "raw_passes": 0,
+          "harness_passes": 0
+        }
+      },
+      "arm_failures": {
+        "raw": 0,
+        "harness": 1
+      },
+      "mechanism_activation": {
+        "cognitive": 0,
+        "delegate": 0,
+        "research": 3,
+        "planner": 3,
+        "memory": 0
+      }
+    }
+  },
+  "live_model_quality": "attempted",
+  "public_web_quality": "not_tested",
+  "actual_invoice": "not_verified"
+}

@@ -196,5 +196,45 @@ Paramètres des essais (contrainte budgétaire) : `--repeats 1`, `--output-limit
 
 **ERRATA budgétaire final (corrige les entrées 19, 23 et 25) :** coût réel = tokens facturables × tarifs publiés ≈ **0,13 USD ≈ 0,12 €** (gpt-4o 0,113 + gpt-4o-mini 0,007 + gpt-5.4-nano 0,012 ; gpt-6-luna 0 ; campagnes ollama 0). Les 3 € étaient loin d'être consommés ; l'estimateur interne (`cost_source: tariff_estimate`, tarif uniforme, appels échoués comptés au taux de réservation) est sans rapport avec la facture. Marge réelle restante ≈ **2,9 €**.
 
+## 28. Relance des campagnes — providers et clés corrigés
+
+**Action (consignes utilisateur : « relance les campagnes ; règles correctement le provider », « utilise bien les clés situées sous Double-Miroir (j'ai ajouté la clé ollama) », « gpt-6-luna existe, pas le 7 ») :**
+(a) le bloc `Double-Miroir :` de `.sec/.yek` contient maintenant **2 clés** : `OPENAI_API_KEY` et `OLLAMA_API_KEY` (valeurs jamais affichées). Le lanceur exporte chaque ligne `NOM=valeur` sous son propre NOM : `OPENAI_API_KEY` → provider `openai`, `OLLAMA_API_KEY` → provider `ollama-cloud`. **Correction du provider** : avant, la clé OpenAI du bloc était injectée dans `OLLAMA_API_KEY` → 358 `ProviderAuthError` sur Ollama Cloud (entrée 27).
+(b) Cartographie des modèles confirmée : `7-luna` = **`gpt-6-luna`** (existe ; il n'y a pas de gpt-7-luna), `5.3-nano` = `gpt-5.4-nano`, `4o` = `gpt-4o`, `4mini` = `gpt-4o-mini`.
+(c) Deux campagnes relancées **en chaîne** dans une session tmux :
+- **A — campagne Ollama Cloud** (`campaign-ollama.json` : gemma4:31b, gpt-oss:120b, glm-5.3-flash ; `key_env: OLLAMA_API_KEY`) : `--repeats 3 --budget-usd 1.6 --max-calls 400 --deadline-seconds 7200 --output-limit 8192 --report campaign-ollama-live.jsonl` (paramètres de l'étape 4 de la procédure, plafond budgétaire ajusté ci-dessous).
+- **B — essais 4 modèles** (`campaign.json` : gpt-4o, gpt-4o-mini, gpt-5.4-nano, gpt-6-luna ; `key_env: OPENAI_API_KEY`) : `--repeats 1 --budget-usd 1.3 --max-calls 200 --deadline-seconds 7200 --output-limit 1024 --report campaign-4modeles-live.jsonl`.
+
+**Garantie budgétaire 3 € :** les plafonds `--budget-usd` bornent les **réservations calculées aux tarifs réels**, structurellement supérieures à la consommation mesurée (0,113 USD réels facturables pour 0,847 USD réservés sur la course 4o). Plafonds : **A 1,6 + B 1,3 = 2,9 USD**, à comparer au reste du budget réel : 3 € (3,23 USD au taux du jour) − 0,13 USD déjà consommés = **3,10 USD**. → **Pire cas garanti ≤ 3 € réels** ; consommation attendue en plus ≈ 0,3–0,5 USD.
+
+## 29. Résultats des relances A (Ollama) et B (4 modèles) — inférences réelles confirmées
+
+**Action :** `dm evals report` sur les deux courses + agrégation tokens/coûts réels (jetons mesurés × tarifs publiés).
+**Résultat :**
+- **Provider corrigé : plus aucun `ProviderAuthError`** — 328 appels réussis sur 329 (un échec isolé glm), jetons réels en circulation, réponses correctes observées (gemma4:31b → `675` ✓, `25` ✓).
+- **A — Ollama Cloud** : **123/126 paires**, `receipt_consistent: true`, arrêt `estimated_budget_limit` (réservations 1,597 / 1,6 USD — 3 paires de `glm-5.3-flash` perdues en toute fin). Scores : `gemma4:31b` paired 15/24 (raw = harness), `glm-5.3-flash` paired 21/24, `gpt-oss:120b` paired raw **24/24** mais harness 12/24 (la prose du harness casse le scoring exact) ; **mémoire : victoires harness 3/3 + 3/3 sur gemma et glm** (AZUR-741 / BOREAL-823 retrouvés avec mémoire/doc activés, `INCONNU` sans) ; gpt-oss : mémoire 0 des deux côtés ; recherche : quasi partout en échec des deux bras.
+- **B — 4 modèles** : **37/56 paires**, arrêt `estimated_budget_limit` (1,300 / 1,3 USD) — l'itération par cible fait que **`7-luna` (gpt-6-luna) n'est toujours pas abordé** et `5.3-nano` reste incomplet (9/14). Scores partiels : `4o` paired 3/8 raw / 2/8 harness, `4mini` 3/8 / 0/8, `5.3-nano` **8/8 / 7/8** ; victoires harness mémoire/recherche sur `4o` et `4mini`.
+- **Coût réel mesuré** : A ≈ **0,011 USD** (7 365+11 383+7 721 tokens d'entrée, tarifs 0,14–0,15 USD/M !), B ≈ **0,20 USD** (dont 0,187 pour gpt-4o : 68 758 tokens d'entrée). **Cumul réel depuis le début ≈ 0,34 USD ≈ 0,32 €** — marge sur les 3 € : ≈ 2,7 €.
+- **Décision :** combler les trous par deux micro-campagnes enchaînées — **C** : `5.3-nano` + `7-luna` (repeats 1, cap 0,35 USD, `campaign-finale.json`) ; **D** : `ollama-glm-5.3-flash` (repeats 3, cap 0,7 USD, `campaign-glm.json`). Pire cas tokeniel de C+D ≈ 0,3 USD → **cumul réel garanti ≈ 0,65 USD ≈ 0,6 € ≤ 3 €**.
+
+## 30. Racine des échecs `gpt-6-luna`, correctif du provider, mesure finale
+
+**Action :** sondes directes micro-coût (8–64 tokens) contre l'API pour isoler chaque refus ; lecture des adaptateurs (`packs.py`, `native_controls.py`, `openai_compatible.py`) ; correctif ; tests ciblés ; campagne E de vérification (`campaign-luna.json`, repeats 1).
+**Résultat — trois causes racines, trois messages d'erreur exacts :**
+1. `max_tokens` → **400** `Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.` — `openai_pack` ne reconnaissait pas la famille `gpt-6` et restait sur le wire `max_tokens`.
+2. `temperature: 0` → **400** `Unsupported value: 'temperature' does not support 0 with this model. Only the default (1) value is supported.` — même origine : `supports_temperature` devait être faux pour cette famille.
+3. outils + effort implicite → **400** `Function tools with reasoning_effort are not supported for gpt-6-luna in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.` ; **avec `reasoning_effort: "none"` → 200 + `tool_calls` émis** (sonde prouvante).
+
+**Correctif (3 fichiers, autres familles inchangées — vérif pack contract OK + tests verts : 32 passed, 1 skipped) :**
+- `packs.py` : `_openai_reasoning_capable` reconnaît désormais `gpt-6` → `max_completion_tokens`, temperature omise, effort déclaré supporté ;
+- `native_controls.py` : nouvelle règle `tools_require_effort_none` (palier `-luna`, provider openai, docstring = message d'erreur officiel) ;
+- `openai_compatible.py` `_build_body` : injection de `reasoning_effort: "none"` quand des outils passent et qu'aucun effort explicite n'est fourni (avant `prepare_request_body`, pour que mesure et wire restent identiques).
+
+**Réponse à la question « luna a-t-il une réflexion ? » :** **oui** — `reasoning_effort` : `none · low · medium (défaut) · high · xhigh · max` ; désactivable par `none`, et **obligatoirement `none`** pour les appels outillés via `/v1/chat/completions`.
+
+**Campagne E (vérification après correctif) :** `exit_E=0`, **14/14 paires**, 31 appels (**27 ok**), 24 314 / 1 852 tokens réels. Scores : **paired 8/8 en raw ET 8/8 en harness** (`675`, `25`, `FAUX`/`FALSE`, JSON, `J71` — tous exacts) ; mémoire : **victoires harness 2/2** (AZUR-741, BOREAL-823 retrouvés avec mémoire/doc, `INCONNU` sans) ; cognition plan_critic 2/2. Restent en échec **4 appels sur les flux outillés lourds** (research ×3, delegate ×1, paires non scorées) — le modèle répond désormais, reste à investiguer le chemin outil « recherche ».
+
+**Budgétaire final :** cumul réel ≈ **0,36 USD ≈ 0,33 €** sur les 3 € (marge ≈ 2,7 €). Vérifications : rapports `receipt_consistent: true` sur les 5 courses post-correctif, plans validés avant chaque lancement, purge des secrets re-scannée avant commit.
+
 ---
 _(fin du journal)_

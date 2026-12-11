@@ -1,22 +1,27 @@
 #!/bin/bash
-# Essais complémentaires : 4mini, 5.3-nano, 7-luna (voir DoubleMiroirWork/JOURNAL.md, entrée 24).
-# Les essais sur 4o (gpt-4o) ont épuisé le plafond de 0,85 USD seuls (13 paires, charge 0,47 USD).
-# Budget 3 € : charges cumulées 2,79 USD ; ce relais est plafonné à 0,30 USD
-# (total worst-case 3,09 USD ≈ 2,87 € ≤ 3 €, EUR/USD ≈ 1,078 le 2026-12-11).
-# Clé dédiée : bloc "Double-Miroir :" de /home/work/.sec/.yek, exportée en OPENAI_API_KEY
-# (key_env des cibles), jamais affichée.
+# Campagne E : verification de gpt-6-luna apres correctif du provider (JOURNAL.md, entree 30).
+# Correctifs appliques : max_completion_tokens (max_tokens = HTTP 400), temperature omise
+# (seule la valeur par defaut 1 est acceptee), reasoning_effort='none' force quand des outils
+# passent par /v1/chat/completions (sinon HTTP 400 de la famille luna).
+# Cle : ligne OPENAI_API_KEY du bloc "Double-Miroir :" de /home/work/.sec/.yek (jamais affichee).
+# Budget : reservations attendues ~0,03 USD, reel ~0,002 USD ; cumul reel ~0,35 EUR / 3 EUR.
 cd /home/work/DoubleMiroirWork/Double-Miroir || exit 1
-KEY=$(awk '/^Double-Miroir[[:space:]]*:/{f=1;next} f&&/=/{sub(/^[^=]*=/,"");print;exit}' /home/work/.sec/.yek)
-export OPENAI_API_KEY="$KEY"
+while IFS= read -r line; do
+  case "$line" in
+    *=*) export "${line%%=*}=${line#*=}" ;;
+  esac
+done < <(awk '/^Double-Miroir[[:space:]]*:/{f=1;next} /^[^[:space:]].*:/{f=0} f&&/=/' /home/work/.sec/.yek)
+
+echo "=== campagne E : gpt-6-luna (repeats 1) ===" >> campaign-relances.log
 .venv/bin/dm evals campaign \
   --live \
-  --config campaign-rest.json \
+  --config campaign-luna.json \
   --repeats 1 \
-  --budget-usd 0.30 \
-  --max-calls 120 \
-  --deadline-seconds 7200 \
+  --budget-usd 0.15 \
+  --max-calls 50 \
+  --deadline-seconds 3600 \
   --output-limit 1024 \
-  --report campaign-live-rest.jsonl > campaign-live-rest.log 2>&1
-status=$?
-echo "exit_status=$status" >> campaign-live-rest.log
+  --report campaign-luna-live.jsonl > campaign-luna-live.log 2>&1
+echo "exit_E=$?" >> campaign-relances.log
+
 tmux wait-for -S dm-campaign-done

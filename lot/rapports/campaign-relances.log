@@ -1,0 +1,10 @@
+=== campagne A : ollama-cloud (3 modeles, repeats 3) ===
+exit_A=2
+=== campagne B : 4 modeles OpenAI (repeats 1) ===
+exit_B=2
+=== campagne C : 5.3-nano + 7-luna (repeats 1) ===
+exit_C=0
+=== campagne D : ollama-glm-5.3-flash (repeats 3) ===
+exit_D=0
+=== campagne E : gpt-6-luna (repeats 1) ===
+exit_E=0

@@ -1,0 +1,12 @@
+{
+  "targets": [
+    {
+      "id": "7-luna",
+      "provider": "openai",
+      "model": "gpt-6-luna",
+      "key_env": "OPENAI_API_KEY",
+      "input_usd_per_million": 0.10,
+      "output_usd_per_million": 0.50
+    }
+  ]
+}

@@ -90,6 +90,18 @@ def validate_native(pack, values, effort="auto"):
     return clean
 
 
+def tools_require_effort_none(pack) -> bool:
+    """Luna tier on Chat Completions: function tools need reasoning_effort='none'.
+
+    Without it the API answers HTTP 400 "Function tools with reasoning_effort are
+    not supported for <model> in /v1/chat/completions. To use function tools, use
+    /v1/responses or set reasoning_effort to 'none'."
+    """
+    provider = (pack.provider or "").lower()
+    model = (pack.model or "").lower()
+    return provider == "openai" and bool(re.search(r"-luna(?:$|-)", model))
+
+
 def explicit_wire(pack, settings):
     opts = {k: settings[k] for k in SAMPLING_FIELDS if k in settings}
     if settings.get("reasoning_effort") is not None:

@@ -1,0 +1,28 @@
+{
+  "targets": [
+    {
+      "id": "ollama-gemma4-31b",
+      "provider": "ollama-cloud",
+      "model": "gemma4:31b",
+      "key_env": "OLLAMA_API_KEY",
+      "input_usd_per_million": 0.14,
+      "output_usd_per_million": 0.40
+    },
+    {
+      "id": "ollama-gpt-oss-120b",
+      "provider": "ollama-cloud",
+      "model": "gpt-oss:120b",
+      "key_env": "OLLAMA_API_KEY",
+      "input_usd_per_million": 0.15,
+      "output_usd_per_million": 0.60
+    },
+    {
+      "id": "ollama-glm-5.3-flash",
+      "provider": "ollama-cloud",
+      "model": "glm-5.3-flash",
+      "key_env": "OLLAMA_API_KEY",
+      "input_usd_per_million": 0.15,
+      "output_usd_per_million": 0.50
+    }
+  ]
+}
