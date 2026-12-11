@@ -53,7 +53,7 @@
     if(ctx&&ctx.thread===thread&&ctx.token===token){if(force&&ctx.config)renderConfig(ctx);return ctx.ready;}
     if(ctx){const old=ctx;closeStream(old);if(old.dirty&&!old.busy)save(old).catch(()=>{});}
     hidePanel();
-    const c={thread,token,config:null,revision:0,dirty:false,busy:null,error:null,latest:null,totals:{},selected:null,es:null,streamRun:null,serial:++epoch,ready:null,action:false,polling:false,requestId:null,sources:[],selectedSources:new Set(),sourceSeq:0};
+    const c={thread,token,config:null,revision:0,dirty:false,busy:null,error:null,latest:null,totals:{},selected:null,es:null,streamRun:null,serial:++epoch,ready:null,action:false,starting:false,polling:false,cycleEpoch:0,requestId:null,sources:[],selectedSources:new Set(),sourceSeq:0};
     ctx=c;setMode(false);consentReset();$("#multi-source-list").replaceChildren();$("#multi-source-wrap").hidden=true;
     c.ready=(async()=>{
       try{
@@ -225,7 +225,9 @@
   function renderCycle(c){
     if(!current(c))return;
     const r=c.latest,active=r&&ACTIVE.has(r.status),paused=r?.status==="PAUSED";
-    $("#multi-cycle-status").textContent=r?"Cycle : "+r.status+" · "+r.cursor+"/"+r.steps.length:"Aucun cycle";
+    const statusEl=$("#multi-cycle-status");
+    statusEl.dataset.cycleId=c.starting?"":(r?.id||"");
+    statusEl.textContent=c.starting?"Lancement du cycle…":r?"Cycle : "+r.status+" · "+r.cursor+"/"+r.steps.length:"Aucun cycle";
     $("#multi-cycle-note").textContent=r?.reason?"Motif : "+r.reason:active?"La reprise est explicite après interruption du serveur.":(c.fxDate?"Coûts estimés · taux EUR du "+c.fxDate: "Coûts estimés ; EUR indisponible sans taux daté.");
     $("#multi-cycle-budget").textContent=r?"Estimé : "+Number(r.cost_usd||0).toFixed(4)+" $ / "+r.max_cost_usd+" $ · mémoire "+r.config.memory+(r.source_snapshot?.length?" · "+r.source_snapshot.length+" document(s)":""):"";
     $("#multi-pause").hidden=r?.status!=="RUNNING";$("#multi-resume").hidden=!active;
@@ -237,11 +239,19 @@
     const order=$("#multi-cycle-order");order.replaceChildren();
     for(const s of r?.steps||[]){const p=r.config.participants.find(p=>p.id===s.participant_id);const x=element("span",(s.index+1)+". "+(p?.name||s.participant_id)+" · "+s.status,"multi-step");x.dataset.state=s.status;x.style.setProperty("--speaker-color",p?.color||"#888888");order.append(x);}
   }
-  async function reloadMessages(c){
+  function pollCurrent(c,seq){return current(c)&&!c.action&&c.cycleEpoch===seq;}
+  async function reloadMessages(c,seq){
     const data=await host.api("/conversations/"+c.thread+"/messages");
-    if(!current(c))return;
-    const marker=JSON.stringify((data.messages||[]).map(m=>[m.id,m.run_state,m.content]));
-    if(marker!==c.messageMarker){c.messageMarker=marker;host.renderThread(data.messages||[]);}
+    if(!pollCurrent(c,seq))return;
+    const messages=data.messages||[];
+    const marker=JSON.stringify(messages.map(m=>[m.id,m.run_state,m.content]));
+    const committed=new Set(messages.filter(m=>m.run_id).map(m=>String(m.run_id)));
+    // A terminal cycle must not retain an optimistic speaker bubble, even
+    // when the committed transcript hash has not changed.
+    for(const el of document.querySelectorAll('#chat-log [data-multi-live="1"]')){
+      if(committed.has(el.dataset.runId)||!ACTIVE.has(c.latest?.status))el.remove();
+    }
+    if(marker!==c.messageMarker){c.messageMarker=marker;host.renderThread(messages);}
   }
   function stream(c,rid,p){
     if(!current(c)||c.streamRun===rid)return;
@@ -271,22 +281,24 @@
   async function poll(c){
     if(!current(c)||!c.config||c.polling||c.action)return;
     c.polling=true;
+    const seq=c.cycleEpoch;
     try{
-      const d=await host.api(path(c)+"/cycles?summary=1");if(!current(c)||c.action)return;
-      c.latest=d.latest;c.totals=d.participant_usage||{};c.fxDate=d.fx_date;renderUsage(c);renderCycle(c);
-      await reloadMessages(c);if(!current(c)||c.action)return;
+      const d=await host.api(path(c)+"/cycles?summary=1");if(!pollCurrent(c,seq))return;
+      c.latest=d.latest;c.totals=d.participant_usage||{};c.fxDate=d.fx_date;
+      await reloadMessages(c,seq);if(!pollCurrent(c,seq))return;
+      renderUsage(c);renderCycle(c);
       const r=c.latest,s=r?.steps?.[r.cursor];
       if(r&&ACTIVE.has(r.status)&&s?.run_id&&s.status==="RUNNING"){
         const p=r.config.participants.find(x=>x.id===s.participant_id);
         if(c.streamRun===s.run_id&&!document.querySelector('.msg[data-run-id="'+s.run_id+'"]'))closeStream(c);
         stream(c,s.run_id,p);
       }else closeStream(c);
-    }catch(ex){if(current(c))$("#multi-cycle-note").textContent="Suivi indisponible : "+ex.message;}
-    finally{c.polling=false;}
+    }catch(ex){if(pollCurrent(c,seq))$("#multi-cycle-note").textContent="Suivi indisponible : "+ex.message;}
+    finally{c.polling=false;if(current(c)&&!c.action&&c.cycleEpoch!==seq)void poll(c);}
   }
   async function action(c,verb,intervention){
     if(!current(c)||!c.latest||c.action)return;
-    c.action=true;host.state.sending=true;renderCycle(c);host.setChatError("");
+    c.action=true;c.cycleEpoch++;host.state.sending=true;renderCycle(c);host.setChatError("");
     try{
       // The driver can commit a step receipt between the last poll and the
       // click. Refresh the SAME cycle, never retarget the intent to a new one.
@@ -332,7 +344,7 @@
     if(!transcript||(c.config.memory!=="fresh"&&!memory))throw Error("Confirmez les transferts de données avant de lancer le cycle.");
     const budget=$("#multi-budget");if(!budget.checkValidity()||!budget.value)throw Error("Budget du cycle invalide.");
     const confirmedConfig=JSON.stringify(c.config);
-    c.action=true;host.state.sending=true;renderCycle(c);host.setChatError("");
+    c.action=true;c.starting=true;c.cycleEpoch++;host.state.sending=true;renderCycle(c);host.setChatError("");
     try{
       await flush();if(!current(c))return true;
       if(JSON.stringify(c.config)!==confirmedConfig||JSON.stringify([...c.selectedSources])!==JSON.stringify(sourceIds))throw Error("Configuration modifiée : confirmez de nouveau les transferts.");
@@ -342,7 +354,7 @@
       c.latest=await host.api(path(c)+"/cycles",{method:"POST",json:{...command,cycle_id:c.requestId.id}});
       if(!current(c))return true;
       c.requestId=null;$("#chat-input").value="";host.clearComposerDraft(c.thread);host.autosizeChatInput();c.selectedSources.clear();renderSources(c);consentReset();
-    }finally{host.state.sending=false;c.action=false;if(current(c)){renderCycle(c);await poll(c);}}
+    }finally{host.state.sending=false;c.action=false;c.starting=false;if(current(c)){renderCycle(c);await poll(c);}}
     return true;
   }
   function renderSources(c){
