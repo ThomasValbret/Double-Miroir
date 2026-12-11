@@ -16,6 +16,9 @@ restent intactes, un appel sans outils conserve son effort natif. Limite :
 le choix de l'effort natif pour un appel avec outils Luna est contraint
 par Chat Completions ; il n'y a pas de bascule implicite vers Responses.
 Les autres familles gpt-6 ne sont pas qualifiées live par ce lot.
+La sélection dynamique sur une connexion OpenAI/AllModels/Ollama Cloud
+reconstruit le pack du modèle choisi (capacité et réservation), y compris
+sans connexion enregistrée dans le registre. Aucun secret changé.
 
 La documentation officielle Ollama
 https://docs.ollama.com/api/openai-compatibility (11 décembre 2026)

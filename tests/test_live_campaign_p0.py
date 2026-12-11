@@ -107,3 +107,29 @@ def test_output_format_contract_no_longer_mandates_markdown():
     assert "ne rajoute ni Markdown" in skeleton
     assert "Markdown answers" not in openai_pack(model="gpt-4o").prompt_adaptation
     assert "explicitly requested output format" in openai_pack(model="gpt-4o").prompt_adaptation
+
+
+def test_rebinding_model_refreshes_native_pack_and_tariff():
+    from double_miroir.adapters.providers.model_bind import bind_provider_model
+    adapter=OpenAICompatibleProvider(pack=openai_pack(model="gpt-4o"),
+        base_url="https://api.openai.com/v1",api_key="fixture")
+    switched=bind_provider_model(adapter,"gpt-6-luna")
+    assert switched.pack.model=="gpt-6-luna"
+    assert switched.pack.capabilities.max_tokens_field=="max_completion_tokens"
+    assert switched.pack.cost_per_1k_tokens_usd==pytest.approx(.00025)
+    assert switched.base_url==adapter.base_url and switched.api_key==adapter.api_key
+    cloud=OpenAICompatibleProvider(pack=cloud_pack("gemma4:31b"),base_url=BASE_URL,api_key="fixture")
+    assert bind_provider_model(cloud,"gpt-oss:120b").pack.cost_per_1k_tokens_usd==pytest.approx(.0006)
+    assert not bind_provider_model(cloud,"unknown-cloud-model").pack.available
+
+
+def test_luna_auxiliary_measurement_omits_temperature_without_explicit_effort():
+    pack=openai_pack(model="gpt-6-luna")
+    provider=OpenAICompatibleProvider(pack=pack,base_url="https://api.openai.com/v1",api_key="fixture")
+    messages=[{"role":"user","content":"Check this"}]
+    body=provider._build_body(messages,stream=False,temperature=0,max_tokens=512,
+                              tools=None,tool_choice=None,options=None)
+    measured=prepare_request_body(dialect=pack.tool_dialect,provider=pack.provider,model=pack.model,
+        messages=messages,max_tokens=512,temperature=0,stream=False)
+    assert "temperature" not in measured.envelope and "temperature" not in body
+    assert provider.last_body_hash==measured.body_hash

@@ -104,6 +104,7 @@ class PreparedRequestBody:
             "tool_def_count": len(self.tools_wire or []),
             "message_count": len(self.messages_wire),
             "envelope_keys": sorted(self.envelope.keys()),
+            "effective_reasoning_effort": self.envelope.get("reasoning_effort"),
             "kind": self.envelope.get("kind"),
             "has_system": bool(self.native_system),
         }
@@ -366,7 +367,11 @@ def prepare_request_body(
             envelope["maxOutputTokens"] = int(max_tokens)
     has_thinking = bool(clean_opts.get("thinking") or clean_opts.get("reasoning_effort"))
     anthropic_sampling = native.get("kind") == "anthropic" and "top_p" in clean_opts
-    if temperature is not None and not has_thinking and not anthropic_sampling:
+    omit_native_temperature = False
+    if provider == "openai":
+        from double_miroir.adapters.providers.packs import _openai_reasoning_capable
+        omit_native_temperature = _openai_reasoning_capable(model)
+    if temperature is not None and not has_thinking and not anthropic_sampling and not omit_native_temperature:
         envelope["temperature"] = float(temperature)
     if tools_wire:
         envelope["tools"] = True  # flag only in envelope meta; full tools counted apart
