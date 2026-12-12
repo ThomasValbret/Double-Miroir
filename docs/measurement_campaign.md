@@ -102,7 +102,8 @@ ni un plafond de facturation fournisseur : coûts cachés, cache, réflexion,
 tarifs modifiés ou dépassement fournisseur restent possibles. Plafond de
 requêtes dur; durée contrôlée entre requêtes et chunks, délai réseau de 45 s
 par opération, pas de garantie temps réel. Budget jamais remboursé sur reçu
-absent/échec. Les appels du moteur réel passent par le transport injecté; les
+absent/échec. Voir [reprise durable](campaign_durable_resume.md) pour la
+réconciliation conservatrice des bras mesurés et la récupération via JSONL. Les appels du moteur réel passent par le transport injecté; les
 embeddings restent locaux, les outils hors liste sont refusés. Pas de code
 généré, de commandes système, de connecteurs personnels ni de web live.
 

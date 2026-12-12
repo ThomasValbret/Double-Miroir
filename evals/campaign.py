@@ -6,7 +6,7 @@ web, arbitrary code execution, production accounts and database are excluded.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -41,6 +41,7 @@ from double_miroir.domain.entities import (MemoryKind, PreferenceOrigin, Profile
 from double_miroir.domain.errors import PolicyDeniedError, IsolationError
 
 from .cognitive_cases import complex_cases
+from . import campaign_recovery as recovery
 
 STAGES = ("paired","memory","cognition","research","context","cognition_complex")
 MAX_BODY = 2_000_000
@@ -164,7 +165,7 @@ class LimitReached(RuntimeError):
 
 
 class Ledger:
-    """Reserve before forwarding. No reimbursement of unknown/failed calls.
+    """Reserve before forwarding; settle only complete, linked measured arms.
 
     Dollar ceiling is a conservative host estimate, NOT a supplier invoice
     guarantee. Request count, destination, response bytes and output caps are
@@ -181,6 +182,39 @@ class Ledger:
         self.stop_reason=None
         self.current={}
         self.wire=[]
+        self.gross_reserved=0.0
+        self.settled_reserved=0.0
+        self.settled_charge=0.0
+        self.settled_indices=set()
+
+    def settle(self, target, result, *, record=True):
+        indices=[w["request_index"] for w in result.get("wire",[])]
+        if (not indices or len(set(indices))!=len(indices)
+                or any(type(i) is not int or not 1<=i<=len(self.wire)
+                       or i in self.settled_indices for i in indices)):
+            return
+        wires=[self.wire[i-1] for i in indices]
+        charge=recovery.settlement(target,result,wires)
+        if charge is None:
+            return
+        reserved=sum(w["reserved_usd"] for w in wires)
+        self.settled_indices.update(indices)
+        self.settled_reserved+=reserved
+        self.settled_charge+=charge
+        self.reserved=max(0.0,self.gross_reserved-self.settled_reserved+self.settled_charge)
+        if record:
+            self.emit({"event":"arm_settled",**self.current,"request_indices":indices,
+                       "original_reserved_usd":reserved,"settled_estimated_usd":charge,
+                       "reservation_total_usd":self.reserved})
+
+    def restore(self, state, targets):
+        self.wire=list(state["wires"])
+        self.calls=len(self.wire)
+        self.gross_reserved=sum(w["reserved_usd"] for w in self.wire)
+        self.reserved=self.gross_reserved
+        by_id={t.id:t for t in targets}
+        for key,result in state["arms"].items():
+            self.settle(by_id[key[0]],result,record=False)
 
     def deny(self, reason):
         self.stop_reason=self.stop_reason or reason
@@ -266,6 +300,7 @@ class Ledger:
         self.emit(row)
         self.calls+=1
         self.reserved+=amount
+        self.gross_reserved+=amount
         self.wire.append({k:v for k,v in row.items() if k not in {"event"}})
 
 
@@ -628,57 +663,86 @@ def resolve_series(stages, series):
     return stages,chosen
 
 
-def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit,context_mode="adaptive",series=None):
+def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit,context_mode="adaptive",series=None,
+                 recovered=None):
     stages,chosen=resolve_series(stages,series)
     probe=memory_probe() if any(stage=="memory" for stage,_,_,_ in chosen) else None
     if probe is not None:
         emit({"event":"memory_probe",**probe})
-    pairs=[]
+    previous=recovered or {"pairs":{},"arms":{},"materialized":{}}
+    pairs=list(previous["pairs"].values())
+    finished=set(previous["pairs"])
     planned=len(targets)*repeats*len(chosen)
+    # Verify identities before *any* new provider request, also on resume.
+    materialized={}
     for target in targets:
-        if ledger.stop_reason:
-            break
         base,pack=target_base(target,keys[target.id])
         limit=min(output_limit,pack.capabilities.max_output_tokens or output_limit)
-        emit({"event":"target_materialized","target":target.id,"provider":pack.provider,
-              "model":pack.model,"endpoint_sha256":hashlib.sha256(base.encode()).hexdigest(),
+        meta={"target":target.id,"provider":pack.provider,"model":pack.model,
+              "endpoint_sha256":hashlib.sha256(base.encode()).hexdigest(),
               "context_window_declared":pack.capabilities.context_tokens,
               "output_limit":limit,"pack_adaptation":pack.adaptation_fingerprint(),
-              "route_attestation":"strict_requested" if target.provider=="allmodels" else "provider_model_requested"})
-        inner=httpx.HTTPTransport(retries=0,trust_env=False) if live else httpx.MockTransport(fixture_reply)
-        transport=GuardedTransport(ledger,target,base,inner)
-        with httpx.Client(transport=transport,timeout=httpx.Timeout(TIMEOUT),follow_redirects=False,trust_env=False) as client:
-            for repeat in range(repeats):
-                for index,(stage,c,a,b) in enumerate(chosen):
+              "route_attestation":"strict_requested" if target.provider=="allmodels" else "provider_model_requested"}
+        old=previous["materialized"].get(target.id)
+        if old and any(old.get(k)!=meta[k] for k in ("provider","model","endpoint_sha256","output_limit","pack_adaptation")):
+            raise ValueError("resume materialized target differs")
+        materialized[target.id]=(base,pack,limit,meta)
+    # Round-robin across models, instead of exhausting the budget on model 1.
+    with ExitStack() as stack:
+        clients={}
+        for repeat in range(repeats):
+            for index,(stage,c,a,b) in enumerate(chosen):
+                for target in targets:
                     if ledger.stop_reason:
                         break
+                    key=(target.id,stage,c["id"],repeat+1)
+                    if key in finished:
+                        continue
+                    base,pack,limit,meta=materialized[target.id]
+                    if target.id not in clients:
+                        emit({"event":"target_materialized",**meta})
+                        inner=httpx.HTTPTransport(retries=0,trust_env=False) if live else httpx.MockTransport(fixture_reply)
+                        transport=GuardedTransport(ledger,target,base,inner)
+                        clients[target.id]=stack.enter_context(httpx.Client(transport=transport,
+                            timeout=httpx.Timeout(TIMEOUT),follow_redirects=False,trust_env=False))
+                    client=clients[target.id]
                     order=[a,b] if (index+repeat)%2==0 else [b,a]
-                    result={}
+                    result={v:previous["arms"][(*key,v)] for v in order if (*key,v) in previous["arms"]}
                     effort="auto"
                     emit({"event":"pair_started","target":target.id,"stage":stage,"case_id":c["id"],
-                          "repeat":repeat+1,"order":order})
+                          "repeat":repeat+1,"order":order,"reused_arms":list(result)})
                     for variant in order:
+                        if variant in result:
+                            continue
                         if ledger.stop_reason:
                             break
                         ledger.current={"target":target.id,"stage":stage,"case_id":c["id"],
                                         "repeat":repeat+1,"variant":variant}
                         try:
-                            result[variant]=run_arm(target,keys[target.id],client,ledger,c,variant,pack,limit,effort,
-                                                   ledger.budget,max(1,min(300,int(ledger.deadline-time.monotonic()))),
-                                                   context_mode=context_mode)
+                            arm=run_arm(target,keys[target.id],client,ledger,c,variant,pack,limit,effort,
+                                        ledger.budget,max(1,min(300,int(ledger.deadline-time.monotonic()))),
+                                        context_mode=context_mode)
                         except Exception as exc:
-                            result[variant]={"status":"failed","score":None,"error_type":type(exc).__name__,
-                                             "wire":[],"calls":[],"answer":""}
-                        emit({"event":"arm_finished",**ledger.current,"result":result[variant]})
+                            arm={"status":"failed","score":None,"error_type":type(exc).__name__,
+                                 "wire":[],"calls":[],"answer":""}
+                        if ledger.stop_reason and arm.get("status")!="complete":
+                            emit({"event":"arm_suspended",**ledger.current,"reason":ledger.stop_reason,"result":arm})
+                            break
+                        emit({"event":"arm_finished",**ledger.current,"result":arm})
+                        ledger.settle(target,arm)
+                        result[variant]=arm
                     if a in result and b in result:
                         ra,rb=result[a],result[b]
                         row={"target":target.id,"stage":stage,"case_id":c["id"],"category":c["category"],
                              "case_sha256":digest(c),"repeat":repeat+1,"order":order,"arm_names":[a,b],
                              "raw":ra,"harness":rb,"comparable_settings":settings_match(ra["wire"],rb["wire"])}
                         pairs.append(row)
+                        finished.add(key)
                         emit({"event":"pair_finished",**row})
                 if ledger.stop_reason:
                     break
+            if ledger.stop_reason:
+                break
     groups={}
     for target in targets:
         for stage,c,a,b in chosen:
@@ -687,6 +751,9 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit,con
             if name in groups:
                 continue
             groups[name]=summarize(subset)
+            expected_pairs=repeats*sum(1 for st,_,left,right in chosen if (st,left,right)==(stage,a,b))
+            groups[name]["planned_pairs"]=expected_pairs
+            groups[name]["not_run_pairs"]=expected_pairs-len(subset)
             groups[name]["mechanism_activation"]={key:sum(bool(p["harness"].get("mechanism_observed",{}).get(key))
                 for p in subset) for key in ("cognitive","cognitive_accepted","critic_accepted",
                     "delegate","delegate_accepted","research","planner","memory")}
@@ -747,6 +814,10 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit,con
             "fixture_errors":fixture_errors,
             "planned_pairs":planned,"finished_pairs":len(pairs),"stop_reason":ledger.stop_reason,
             "wire_calls":ledger.calls,"reserved_estimated_usd":ledger.reserved,
+            "gross_reserved_usd":ledger.gross_reserved,
+            "settled_estimated_usd":ledger.settled_charge,
+            "unsettled_reserved_usd":max(0.0,ledger.gross_reserved-ledger.settled_reserved),
+            "not_run_pairs":planned-len(pairs),
             "budget_usd":ledger.budget,"memory_forbidden_hits":memory_leaks,
             "excluded_source_wire_hits":excluded_wire_leaks,"groups":groups,
             "live_model_quality":"attempted" if live else "not_tested","public_web_quality":"not_tested",
@@ -754,6 +825,25 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit,con
 
 
 def run_cli(args):
+    # Old receipts contain all experimental parameters but no API keys.
+    previous_plan={}
+    if args.resume:
+        if args.report or args.plan or args.list_series:
+            raise SystemExit("--resume is incompatible with --report, --plan and --list-series")
+        try:
+            rows=recovery.snapshot(args.resume)
+            previous_plan=recovery.inspect_rows(rows)["latest_plan"]
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            raise SystemExit("invalid resume receipt ("+type(exc).__name__+")") from None
+    if args.retry_uncertain and not args.resume:
+        raise SystemExit("--retry-uncertain requires --resume")
+    for key,default in (("repeats",3),("output_limit",4096),("deadline_seconds",3600),
+                        ("context_mode","adaptive"),("max_calls",None),("budget_usd",None),
+                        ("stages",None),("series",None)):
+        if getattr(args,key) is None:
+            setattr(args,key,previous_plan.get(key,default))
+    if args.tmux and (args.plan or args.list_series):
+        raise SystemExit("--tmux requires a real campaign, not a plan")
     if not 1<=args.repeats<=20 or not 1<=args.output_limit<=65536 or not 1<=args.deadline_seconds<=86400:
         raise SystemExit("invalid repeats, output limit or deadline")
     if args.list_series:
@@ -779,12 +869,13 @@ def run_cli(args):
           "planned_pairs":len(targets)*args.repeats*len(chosen),
           "output_limit":args.output_limit,"max_calls":args.max_calls,"budget_usd":args.budget_usd,
           "deadline_seconds":args.deadline_seconds,"source_fixture_only":True,
-          "context_mode":args.context_mode}
+          "context_mode":args.context_mode,
+          "target_config_sha256":digest([{"target":t.public(),"base_url":t.base_url,"key_env":t.key_env} for t in targets])}
     if args.plan:
         print(json.dumps(plan,ensure_ascii=False,indent=2))
         return 0
-    if not args.report:
-        raise SystemExit("--report is required (new JSONL path)")
+    if not args.report and not args.resume:
+        raise SystemExit("--report or --resume is required")
     if args.live and (args.max_calls is None or args.budget_usd is None):
         raise SystemExit("live requires explicit --max-calls and --budget-usd")
     max_calls=args.max_calls if args.max_calls is not None else 10000
@@ -796,79 +887,150 @@ def run_cli(args):
         raise SystemExit("one or more named API keys are missing")
     if not args.live:
         keys={t.id:"fixture-only" for t in targets}
-    report=Path(args.report).resolve()
-    fd=os.open(report,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-    with os.fdopen(fd,"w",encoding="utf-8") as file:
-        def emit(row):
-            # A supplier must not be able to echo an API key into a durable receipt.
-            def redact(value):
-                if isinstance(value,str):
-                    for key in keys.values():
-                        if key and len(key)>=8:
-                            value=value.replace(key,"[REDACTED]")
-                    return value
-                if isinstance(value,list):
-                    return [redact(x) for x in value]
-                if isinstance(value,dict):
-                    return {k:redact(v) for k,v in value.items()}
-                return value
-            file.write(canonical(redact({"time_utc":datetime.now(timezone.utc).isoformat(),**row}))+"\n")
-            file.flush()
-            os.fsync(file.fileno())
-        from double_miroir import __version__
-        emit({"event":"start","schema":1,"mode":"live" if args.live else "scripted_fixture",
-              "version":__version__,"plan":plan,"suite_sha256":digest(chosen),
-              "runner_sha256":hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-              "usage_provenance":"adapter_reported_or_estimated" if args.live else "scripted_not_billing",
-              "tariff_provenance":"operator_supplied_reservation_bound","public_web_quality":"not_tested"})
-        ledger=Ledger(emit,max_calls=max_calls,budget=budget,deadline=args.deadline_seconds,
-                      output_limit=args.output_limit)
+    report=Path(args.resume or args.report).resolve()
+    mode="live" if args.live else "scripted_fixture"
+    if args.tmux:
         try:
-            with isolated_environment():
-                summary=run_campaign(targets,keys,ledger,stages=stages,repeats=args.repeats,
-                                     output_limit=args.output_limit,live=args.live,emit=emit,
-                                     context_mode=args.context_mode,series=args.series)
-        except (Exception,KeyboardInterrupt) as exc:
-            emit({"event":"summary","complete":False,"structural_ok":False,
-                  "error_type":type(exc).__name__,"stop_reason":ledger.stop_reason,
-                  "wire_calls":ledger.calls,"reserved_estimated_usd":ledger.reserved})
-            print("Campaign incomplete; inspect receipt.",file=sys.stderr)
-            return 2
-        emit(summary)
+            if args.resume:
+                # Check the writer lock and show uncertainty before launching a
+                # detached session which could otherwise exit invisibly.
+                with recovery.journal(report,resume=True) as existing:
+                    state=recovery.inspect_rows(recovery.read_rows(existing)[0])
+                    recovery.validate_resume(state,plan,chosen,mode)
+                    if state["last"].get("event")=="summary" and state["last"].get("complete"):
+                        if len(state["pairs"])!=plan["planned_pairs"]:
+                            raise ValueError("complete summary does not match pair count")
+                        print(json.dumps({"complete":True,"already_complete":True,
+                                          "finished_pairs":len(state["pairs"])},indent=2))
+                        return 0
+                    if state["pending"] and not args.retry_uncertain:
+                        print(json.dumps({"reason":"uncertain_previous_arm",
+                            "pending_arms":[list(k) for k in sorted(state["pending"])],
+                            "action":"use --retry-uncertain only if another charge for that arm is acceptable"},
+                            ensure_ascii=False,indent=2),file=sys.stderr)
+                        return 2
+            elif report.exists():
+                raise ValueError("report exists; use --resume or a new path")
+            print(json.dumps(recovery.launch_tmux(args,report),ensure_ascii=False,indent=2))
+            return 0
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            raise SystemExit("campaign launch refused: "+str(exc)) from None
+    try:
+        with recovery.journal(report,resume=bool(args.resume)) as file:
+            state=None
+            if args.resume:
+                rows,end,torn,missing_newline=recovery.read_rows(file)
+                state=recovery.inspect_rows(rows)
+                recovery.validate_resume(state,plan,chosen,mode)
+                if state["last"].get("event")=="summary" and state["last"].get("complete"):
+                    if len(state["pairs"])!=plan["planned_pairs"]:
+                        raise ValueError("complete summary does not match pair count")
+                    print(json.dumps({"complete":True,"already_complete":True,
+                                      "finished_pairs":len(state["pairs"])},indent=2))
+                    return 0
+                if state["pending"] and not args.retry_uncertain:
+                    print(json.dumps({"complete":False,"reason":"uncertain_previous_arm",
+                        "finished_pairs":len(state["pairs"]),
+                        "pending_arms":[list(k) for k in sorted(state["pending"])],
+                        "action":"use --retry-uncertain only if another charge for that arm is acceptable"},
+                        ensure_ascii=False,indent=2),file=sys.stderr)
+                    return 2
+                recovery.repair_tail(file,report,end,torn,missing_newline)
+            else:
+                file.seek(0,os.SEEK_END)
+            completed=len(state["pairs"]) if state else 0
+            planned=plan["planned_pairs"]
+            def emit(row):
+                nonlocal completed
+                # A supplier must not be able to echo an API key into a durable receipt.
+                def redact(value):
+                    if isinstance(value,str):
+                        for secret in keys.values():
+                            if secret and len(secret)>=8:
+                                value=value.replace(secret,"[REDACTED]")
+                        return value
+                    if isinstance(value,list):
+                        return [redact(x) for x in value]
+                    if isinstance(value,dict):
+                        return {k:redact(v) for k,v in value.items()}
+                    return value
+                file.write((canonical(redact({"time_utc":datetime.now(timezone.utc).isoformat(),**row}))+"\n").encode("utf-8"))
+                file.flush()
+                os.fsync(file.fileno())
+                if row["event"]=="pair_finished":
+                    completed+=1
+                if args.progress and row["event"] in {"resume_started","pair_started","pair_finished","wire_reserved","wire_denied","arm_settled","arm_suspended"}:
+                    current="/".join(str(row.get(k,"")) for k in ("target","stage","case_id","variant"))
+                    amount=row.get("reservation_total_usd")
+                    detail=f" budget engagé estimé={amount:.5f}/${budget:.2f}" if amount is not None else ""
+                    print(f"[{completed}/{planned}] {row['event']} {current}{detail}",file=sys.stderr,flush=True)
+            from double_miroir import __version__
+            fingerprint=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+            ledger=Ledger(emit,max_calls=max_calls,budget=budget,deadline=args.deadline_seconds,
+                          output_limit=args.output_limit)
+            if state:
+                ledger.restore(state,targets)
+                emit({"event":"resume_started","plan":plan,"suite_sha256":digest(chosen),
+                      "runner_sha256":fingerprint,"recovered_pairs":len(state["pairs"]),
+                      "recovered_arms":len(state["arms"]),"wire_calls":ledger.calls,
+                      "reservation_total_usd":ledger.reserved,
+                      "retry_uncertain_arms":[list(k) for k in sorted(state["pending"])],
+                      "tail_repaired":bool(torn or missing_newline)})
+            else:
+                emit({"event":"start","schema":2,"mode":mode,
+                      "version":__version__,"plan":plan,"suite_sha256":digest(chosen),
+                      "runner_sha256":fingerprint,
+                      "usage_provenance":"adapter_reported_or_estimated" if args.live else "scripted_not_billing",
+                      "tariff_provenance":"operator_supplied_reservation_bound","public_web_quality":"not_tested"})
+            try:
+                with isolated_environment():
+                    summary=run_campaign(targets,keys,ledger,stages=stages,repeats=args.repeats,
+                                         output_limit=args.output_limit,live=args.live,emit=emit,
+                                         context_mode=args.context_mode,series=args.series,recovered=state)
+            except (Exception,KeyboardInterrupt) as exc:
+                emit({"event":"summary","complete":False,"structural_ok":False,
+                      "error_type":type(exc).__name__,"stop_reason":ledger.stop_reason,
+                      "wire_calls":ledger.calls,"reserved_estimated_usd":ledger.reserved,
+                      "finished_pairs":completed,"planned_pairs":planned})
+                print("Campaign incomplete; inspect receipt.",file=sys.stderr)
+                return 2
+            emit(summary)
+    except (OSError,ValueError,TypeError,KeyError) as exc:
+        raise SystemExit("campaign journal refused ("+type(exc).__name__+"): "+str(exc)) from None
     print(json.dumps(summary,ensure_ascii=False,indent=2))
     return 0 if summary["complete"] and summary["structural_ok"] else 2
 
 
-def report_cli(args):
-    last=None
-    start=None
-    counts={"wire_reserved":0,"pair_finished":0,"arm_finished":0}
-    malformed=False
+def status_cli(args):
     try:
-        with Path(args.report).open(encoding="utf-8") as f:
-            for line in f:
-                row=json.loads(line)
-                if not isinstance(row,dict) or (last and last.get("event")=="summary"):
-                    raise ValueError("invalid event sequence")
-                if start is None:
-                    start=row
-                event=row.get("event")
-                if event in counts:
-                    counts[event]+=1
-                if event=="wire_reserved" and row.get("request_index")!=counts[event]:
-                    raise ValueError("missing or duplicate reservation")
-                last=row
-    except (OSError,ValueError):
-        malformed=True
-    if malformed or not start or start.get("event")!="start" or not last or last.get("event")!="summary":
+        print(json.dumps(recovery.status(args.report),ensure_ascii=False,indent=2))
+        return 0
+    except (OSError,ValueError,TypeError,KeyError):
+        print(json.dumps({"complete":False,"reason":"invalid_or_missing_receipt"}))
+        return 2
+
+
+def report_cli(args):
+    counts={"wire_reserved":0,"pair_finished":0,"arm_finished":0}
+    try:
+        rows=recovery.snapshot(args.report)
+        state=recovery.inspect_rows(rows)
+        counts={"wire_reserved":len(state["wires"]),"pair_finished":len(state["pairs"]),
+                "arm_finished":len(state["arms"])}
+        last=state["last"]
+    except (OSError,ValueError,TypeError,KeyError):
         print(json.dumps({"complete":False,"reason":"invalid_or_interrupted_receipt","observed":counts},
                          ensure_ascii=False,indent=2))
+        return 2
+    if last.get("event")!="summary":
+        print(json.dumps({"complete":False,"reason":"invalid_or_interrupted_receipt","observed":counts,
+                          "pending_uncertain_arms":len(state["pending"])},ensure_ascii=False,indent=2))
         return 2
     consistent=(last.get("wire_calls")==counts["wire_reserved"] and
                 (not last.get("complete") or
                  (last.get("finished_pairs")==last.get("planned_pairs")==counts["pair_finished"]
                   and counts["arm_finished"]==2*counts["pair_finished"])))
-    print(json.dumps({"mode":start.get("mode"),"plan":start.get("plan"),"summary":last,
+    print(json.dumps({"mode":state["start"].get("mode"),"plan":state["latest_plan"],"summary":last,
                       "receipt_counts":counts,"receipt_consistent":consistent},
                      ensure_ascii=False,indent=2))
     return 0 if consistent and last.get("complete") and last.get("structural_ok") else 2
