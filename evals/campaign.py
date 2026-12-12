@@ -832,7 +832,7 @@ def run_cli(args):
             raise SystemExit("--resume is incompatible with --report, --plan and --list-series")
         try:
             rows=recovery.snapshot(args.resume)
-            previous_plan=recovery.inspect_rows(rows)["start"]["plan"]
+            previous_plan=recovery.inspect_rows(rows)["latest_plan"]
         except (OSError,ValueError,KeyError,TypeError) as exc:
             raise SystemExit("invalid resume receipt ("+type(exc).__name__+")") from None
     if args.retry_uncertain and not args.resume:
@@ -892,7 +892,23 @@ def run_cli(args):
     if args.tmux:
         try:
             if args.resume:
-                recovery.validate_resume(recovery.inspect_rows(recovery.snapshot(report)),plan,chosen,mode)
+                # Check the writer lock and show uncertainty before launching a
+                # detached session which could otherwise exit invisibly.
+                with recovery.journal(report,resume=True) as existing:
+                    state=recovery.inspect_rows(recovery.read_rows(existing)[0])
+                    recovery.validate_resume(state,plan,chosen,mode)
+                    if state["last"].get("event")=="summary" and state["last"].get("complete"):
+                        if len(state["pairs"])!=plan["planned_pairs"]:
+                            raise ValueError("complete summary does not match pair count")
+                        print(json.dumps({"complete":True,"already_complete":True,
+                                          "finished_pairs":len(state["pairs"])},indent=2))
+                        return 0
+                    if state["pending"] and not args.retry_uncertain:
+                        print(json.dumps({"reason":"uncertain_previous_arm",
+                            "pending_arms":[list(k) for k in sorted(state["pending"])],
+                            "action":"use --retry-uncertain only if another charge for that arm is acceptable"},
+                            ensure_ascii=False,indent=2),file=sys.stderr)
+                        return 2
             elif report.exists():
                 raise ValueError("report exists; use --resume or a new path")
             print(json.dumps(recovery.launch_tmux(args,report),ensure_ascii=False,indent=2))
@@ -907,6 +923,8 @@ def run_cli(args):
                 state=recovery.inspect_rows(rows)
                 recovery.validate_resume(state,plan,chosen,mode)
                 if state["last"].get("event")=="summary" and state["last"].get("complete"):
+                    if len(state["pairs"])!=plan["planned_pairs"]:
+                        raise ValueError("complete summary does not match pair count")
                     print(json.dumps({"complete":True,"already_complete":True,
                                       "finished_pairs":len(state["pairs"])},indent=2))
                     return 0
@@ -1012,7 +1030,7 @@ def report_cli(args):
                 (not last.get("complete") or
                  (last.get("finished_pairs")==last.get("planned_pairs")==counts["pair_finished"]
                   and counts["arm_finished"]==2*counts["pair_finished"])))
-    print(json.dumps({"mode":state["start"].get("mode"),"plan":state["start"].get("plan"),"summary":last,
+    print(json.dumps({"mode":state["start"].get("mode"),"plan":state["latest_plan"],"summary":last,
                       "receipt_counts":counts,"receipt_consistent":consistent},
                      ensure_ascii=False,indent=2))
     return 0 if consistent and last.get("complete") and last.get("structural_ok") else 2

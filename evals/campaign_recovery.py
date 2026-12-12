@@ -100,6 +100,7 @@ def inspect_rows(rows):
     if not rows or rows[0].get("event") != "start":
         raise ValueError("missing campaign start")
     wires, arms, pairs, materialized = [], {}, {}, {}
+    latest_plan = rows[0].get("plan") or {}
     after_summary = False
     for row in rows[1:]:
         event = row.get("event")
@@ -108,6 +109,17 @@ def inspect_rows(rows):
         after_summary = event == "summary"
         if event == "start":
             raise ValueError("duplicate campaign start")
+        if event == "resume_started":
+            plan = row.get("plan")
+            if not isinstance(plan, dict):
+                raise ValueError("missing resume plan")
+            for key in ("targets", "series", "repeats", "output_limit", "context_mode", "planned_pairs"):
+                if plan.get(key) != latest_plan.get(key):
+                    raise ValueError("inconsistent historical resume plan")
+            if (latest_plan.get("target_config_sha256") is not None
+                    and plan.get("target_config_sha256") != latest_plan["target_config_sha256"]):
+                raise ValueError("historical target configuration changed")
+            latest_plan = plan
         if event == "wire_reserved":
             if row.get("request_index") != len(wires) + 1 or not number(row.get("reserved_usd")):
                 raise ValueError("missing, duplicate or invalid reservation")
@@ -144,19 +156,21 @@ def inspect_rows(rows):
             used.add(index)
     pending = {arm_key(w) for w in wires if arm_key(w) not in arms}
     return {"start": rows[0], "wires": wires, "arms": arms, "pairs": pairs,
-            "materialized": materialized, "pending": pending, "last": rows[-1]}
+            "materialized": materialized, "pending": pending, "last": rows[-1],
+            "latest_plan": latest_plan}
 
 
 def validate_resume(state, plan, chosen, mode):
     start = state["start"]
     old = start.get("plan") or {}
-    if start.get("mode") != mode or start.get("suite_sha256") != digest(chosen):
+    if start.get("schema") not in {1, 2} or start.get("mode") != mode or start.get("suite_sha256") != digest(chosen):
         raise ValueError("resume mode or suite differs")
     for key in ("targets", "series", "repeats", "output_limit", "context_mode", "planned_pairs"):
         if old.get(key) != plan.get(key):
             raise ValueError("resume changes experiment: " + key)
-    if old.get("target_config_sha256") is not None:
-        if old["target_config_sha256"] != plan["target_config_sha256"]:
+    fingerprint = state["latest_plan"].get("target_config_sha256")
+    if fingerprint is not None:
+        if fingerprint != plan["target_config_sha256"]:
             raise ValueError("target configuration changed")
     else:
         for target in old["targets"]:
@@ -169,7 +183,10 @@ def validate_resume(state, plan, chosen, mode):
         if key not in expected:
             raise ValueError("unexpected completed pair")
         c, a, b = expected[key]
-        if row.get("case_sha256") != digest(c) or row["arm_names"] != [a, b]:
+        index = next(i for i, (_, candidate, _, _) in enumerate(chosen) if candidate["id"] == c["id"] and chosen[i][0] == key[1])
+        order = [a, b] if (index + key[3] - 1) % 2 == 0 else [b, a]
+        if (row.get("case_sha256") != digest(c) or row["arm_names"] != [a, b]
+                or row.get("order") != order):
             raise ValueError("completed pair no longer matches case")
     for key in set(state["arms"]) | {arm_key(w) for w in state["wires"]}:
         if key[:-1] not in expected or key[-1] not in expected[key[:-1]][1:]:
@@ -207,11 +224,18 @@ def status(path):
     rows = snapshot(path)
     s = inspect_rows(rows)
     last = s["last"]
-    plan = s["start"].get("plan") or {}
+    plan = s["latest_plan"]
+    committed = next((r.get("reservation_total_usd", r.get("reserved_estimated_usd"))
+                      for r in reversed(rows)
+                      if number(r.get("reservation_total_usd", r.get("reserved_estimated_usd")))), 0.0)
+    budget = plan.get("budget_usd")
     return {"report": str(path), "mode": s["start"].get("mode"),
             "planned_pairs": plan.get("planned_pairs"), "finished_pairs": len(s["pairs"]),
             "finished_arms": len(s["arms"]), "wire_calls": len(s["wires"]),
             "pending_uncertain_arms": len(s["pending"]),
+            "pending_arms": [list(k) for k in sorted(s["pending"])],
+            "estimated_committed_usd": committed, "budget_usd": budget,
+            "remaining_estimated_usd": max(0.0, budget-committed) if number(budget) else None,
             "last_event": {k: last[k] for k in ("event", "time_utc", "target", "stage",
                            "case_id", "repeat", "variant", "request_index", "stop_reason") if k in last},
             "complete": last.get("event") == "summary" and last.get("complete") is True,

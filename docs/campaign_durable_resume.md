@@ -65,7 +65,10 @@ supplémentaire. Une reprise enregistre la nouvelle empreinte du runner ;
 elle n'est pas une preuve d'identité binaire avec une version antérieure.
 
 Tests hors ligne : préfixe ancien, bras réutilisé, ligne déchirée,
-reprise explicite d'appel incertain, réconciliation des reçus, et commande
-tmux sans interpolation shell. Le tmux réel, les factures et les fournisseurs
-live restent à qualifier sur le serveur. Une perte du disque du VPS ou
+reprise explicite d'appel incertain, réconciliation des reçus, réservation
+suivante effectivement admise/refusée, exclusion d'un deuxième écrivain,
+SIGKILL du processus après réservation durable, et commande tmux sans
+interpolation shell. La CI Linux exige également un lancement réel d'une
+fixture dans tmux. Les factures et les fournisseurs live restent à
+qualifier sur le serveur. Une perte du disque du VPS ou
 une corruption intermédiaire exige une sauvegarde externe.

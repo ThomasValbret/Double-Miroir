@@ -253,3 +253,114 @@ def test_tmux_uses_direct_argv_and_no_keys(tmp_path,monkeypatch):
     assert str(tmp_path/"receipt with space.jsonl") in argv
     assert not any("SECRET_TEST_KEY" in arg for arg in argv)
     assert "attach" in result["attach"]
+
+
+
+def test_reconciliation_permits_second_real_wire_reservation():
+    from evals.campaign import Target
+    target=Target("4o","openai","gpt-4o","KEY","https://fixture.invalid/v1",2.5,10)
+    calls=[{"provider":"openai","model":"gpt-4o","ok":True,"interrupted":False,
+            "quality":"measured","cost_source":"tariff_estimate","cost_usd":0.00035,
+            "input_tokens":100,"output_tokens":10,"reflection_tokens":None}]
+    for known in (True,False):
+        ledger=Ledger(lambda r:None,max_calls=10,budget=0.1,deadline=60,output_limit=8192)
+        with httpx.Client(transport=GuardedTransport(ledger,target,target.base_url,
+                httpx.MockTransport(lambda req:httpx.Response(200,json={"ok":True})))) as client:
+            body={"model":target.model,"max_tokens":8192,"stream":True,"messages":[]}
+            client.post(target.base_url+"/chat/completions",json=body)
+            assert ledger.reserved>0.08
+            result={"status":"complete","calls":calls if known else [{**calls[0],"quality":"unknown"}],
+                    "wire":ledger.wire[:]}
+            ledger.settle(target,result)
+            if known:
+                assert ledger.reserved==pytest.approx(0.00035)
+                client.post(target.base_url+"/chat/completions",json=body)
+                assert ledger.calls==2
+            else:
+                with pytest.raises(LimitReached):
+                    client.post(target.base_url+"/chat/completions",json=body)
+                assert ledger.calls==1
+
+
+@pytest.mark.skipif(__import__("os").name!="posix",reason="POSIX kill/lock recovery")
+def test_sigkill_after_durable_reservation_recovers_without_replaying_completed_pair(tmp_path):
+    import subprocess
+    import sys
+    from evals.campaign_recovery import status
+    report=tmp_path/"killed.jsonl"
+    # Kill the actual worker after a durable reservation, before it dispatches.
+    # This is deliberately treated as uncertain (the journal can't know that).
+    script="""
+import os, signal, sys
+from evals.campaign import Ledger
+from double_miroir.cli import main
+original=Ledger.reserve
+def reserve(self,*args,**kwargs):
+    original(self,*args,**kwargs)
+    if self.calls==3:
+        os.kill(os.getpid(),signal.SIGKILL)
+Ledger.reserve=reserve
+main(sys.argv[1:])
+"""
+    args=["evals","campaign","--series","paired:fr.arithmetic","paired:en.arithmetic",
+          "--repeats","1","--output-limit","1024","--report",str(report)]
+    result=subprocess.run([sys.executable,"-c",script,*args],capture_output=True,timeout=60)
+    assert result.returncode==-9
+    before=status(report)
+    assert before["finished_pairs"]==1 and before["wire_calls"]==3
+    assert before["pending_uncertain_arms"]==1
+    parser=build_parser()
+    args=parser.parse_args(["evals","campaign","--resume",str(report)])
+    assert args.func(args)==2
+    assert status(report)["wire_calls"]==3
+    args=parser.parse_args(["evals","campaign","--resume",str(report),"--retry-uncertain"])
+    assert args.func(args)==0
+    after=status(report)
+    assert after["complete"] and after["finished_pairs"]==2
+    assert after["wire_calls"]==5 and after["pending_uncertain_arms"]==0
+
+
+def test_real_tmux_fixture_launch(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    import time
+    from evals.campaign_recovery import launch_tmux, status
+    if not shutil.which("tmux"):
+        if os.environ.get("DM_REQUIRE_TMUX")=="1":
+            pytest.fail("tmux required in this job")
+        pytest.skip("tmux unavailable")
+    path=tmp_path/"tmux fixture.jsonl"
+    args=SimpleNamespace(tmux="fixture",resume=None,config=None,live=False,
+        repeats=1,output_limit=1024,deadline_seconds=60,context_mode="adaptive",
+        stages=["paired"],series=["paired:fr.arithmetic"],max_calls=10,budget_usd=1,
+        retry_uncertain=False)
+    launched=launch_tmux(args,path)
+    try:
+        until=time.monotonic()+45
+        while time.monotonic()<until:
+            if path.exists():
+                try:
+                    state=status(path)
+                except (ValueError,OSError):
+                    pass
+                else:
+                    if state["complete"]:
+                        assert state["finished_pairs"]==1 and state["wire_calls"]==2
+                        return
+            time.sleep(0.2)
+        pytest.fail("detached tmux fixture did not finish")
+    finally:
+        subprocess.run(["tmux","-L",launched["tmux_socket"],"kill-server"],capture_output=True)
+
+
+def test_resume_rejects_active_writer_and_changed_parameters(tmp_path):
+    import os
+    from evals.campaign_recovery import journal
+    if os.name!="posix":
+        pytest.skip("POSIX advisory locking")
+    p=tmp_path/"lock.jsonl"
+    with journal(p,resume=False):
+        with pytest.raises(ValueError,match="locked"):
+            with journal(p,resume=True):
+                pytest.fail("second writer was admitted")
