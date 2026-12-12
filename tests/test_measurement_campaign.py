@@ -113,7 +113,7 @@ def test_individual_series_switch_and_plan(tmp_path,capsys):
     args=parser.parse_args(["evals","campaign","--list-series"])
     assert args.func(args)==0
     catalog=json.loads(capsys.readouterr().out)
-    assert len(catalog["series"])==22
+    assert len(catalog["series"])==26
     args=parser.parse_args(["evals","campaign","--plan","--repeats","2","--series",
                             "research:research.tools","context:fr.arithmetic"])
     assert args.func(args)==0
@@ -134,3 +134,23 @@ def test_individual_series_switch_and_plan(tmp_path,capsys):
     assert report["planned_pairs"]==report["finished_pairs"]==1
     assert list(report["groups"])==["fixture/context/context_full__context_adaptive"]
     assert report["wire_calls"]==2
+
+
+def test_opt_in_complex_series_runs_accepted_advice_and_preserves_legacy_default():
+    from evals.cognitive_cases import complex_cases
+    from evals.campaign import resolve_series
+    assert len(resolve_series(None, None)[1]) == 14
+    assert len(complex_cases()) == 4
+    records=[]
+    ledger=Ledger(records.append,max_calls=100,budget=100,deadline=120,output_limit=1024)
+    with isolated_environment():
+        result=run_campaign([FIXTURE],{"fixture":"fixture-only"},ledger,
+            stages=["cognition_complex"],repeats=1,output_limit=1024,live=False,emit=records.append)
+    assert result["complete"] and result["structural_ok"],result
+    assert result["finished_pairs"]==4
+    groups=result["groups"]
+    cognitive=groups["fixture/cognition_complex/plain__cognitive"]
+    delegated=groups["fixture/cognition_complex/plain__delegate"]
+    assert cognitive["mechanism_activation"]["critic_accepted"]==2
+    assert delegated["mechanism_activation"]["delegate_accepted"]==2
+    assert len(cognitive["by_case"])==len(delegated["by_case"])==2

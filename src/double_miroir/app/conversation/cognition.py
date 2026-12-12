@@ -42,6 +42,22 @@ def _has(text: str, *terms: str) -> bool:
     return any(re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", text) for term in terms)
 
 
+def complexity_signals(message: str) -> list[str]:
+    """Distinct task-structure indicators, not a length or difficulty oracle."""
+    q = _normalize(message)
+    groups = {
+        "constraints": r"\b(?:contraintes?|constraints?|conditions? simultanees?|restrictions?)\b",
+        "dependencies": r"\b(?:dependances?|dependencies|preconditions?|precedence|prerequis)\b",
+        "optimization": r"\b(?:optimis\w*|optimiz\w*|minimis\w*|maximis\w*|minimum|maximum)\b",
+        "alternatives": r"\b(?:alternatives?|compromis|trade.off[s]?|hypotheses|hypotheses concurrentes)\b",
+        "verification": r"\b(?:contre.exemples?|counterexamples?|tests? discriminants?|invariants?|preuves?|proofs?)\b",
+    }
+    signals = [name for name, pattern in groups.items() if re.search(pattern, q)]
+    if len(re.findall(r"(?m)^\s*(?:[-*]|\d+[.)])\s+\S", message)) >= 3:
+        signals.append("structured_requirements")
+    return signals
+
+
 def choose_method(message: str, intent: Any, effort: str, *, enabled: bool = True) -> dict[str, Any]:
     q = _normalize(message)
     if getattr(intent, "code", False):
@@ -74,13 +90,16 @@ def choose_method(message: str, intent: Any, effort: str, *, enabled: bool = Tru
                    "sans analyse contradictoire", "without deliberation",
                    "do not deliberate")
     # Approfondi alone does not turn a simple question into a multi-call job.
-    complex_task = name != "direct" and (len(message) >= 160 or
-                   name in {"critique", "abduction", "planning", "execution"})
+    signals = complexity_signals(message)
+    complex_task = name != "direct" and (
+        name in {"critique", "abduction", "planning", "execution"} or
+        len(signals) >= 2 or (len(message) >= 160 and bool(signals)))
     aux = bool(enabled and effort != "rapide" and not negated and
                (explicit or (effort == "approfondi" and complex_task)))
     if explicit and name == "direct":
         name = "critique"
-    return {"version": 1, "method": name, "current_method": name,
+    return {"version": 2, "method": name, "current_method": name,
+            "complexity_signals": signals,
             "aux_requested": aux, "aux_limit": 2 if aux else 0,
             "aux_attempts": 0, "aux_status": "pending" if aux else "not_requested",
             "pass_statuses": {},
@@ -176,17 +195,47 @@ CRITIC_PROMPT = (
 )
 
 
-def parse_advice(text: str, phase: str) -> dict[str, Any] | None:
-    if len(text) > 16000:
+def parse_advisory_object(text: str, *, max_chars: int = 16000) -> dict[str, Any] | None:
+    """Accept bare JSON or exactly one JSON fence, never prose or ambiguous keys.
+
+    This is only the private advisory wire protocol, not the user output oracle.
+    """
+    if not isinstance(text, str) or len(text) > max_chars:
         return None
+    text = text.strip()
+    fenced = re.fullmatch(r"\x60\x60\x60(?:json)?[ \t]*\r?\n(.*?)\r?\n\x60\x60\x60", text,
+                          flags=re.DOTALL | re.IGNORECASE)
+    if fenced:
+        text = fenced.group(1)
+
+    def unique(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate advisory key")
+            result[key] = value
+        return result
+
+    def reject_constant(value):
+        raise ValueError("nonfinite advisory value")
+
     try:
-        row = json.loads(text)
-    except (ValueError, TypeError):
+        row = json.loads(text, object_pairs_hook=unique, parse_constant=reject_constant)
+    except (ValueError, TypeError, RecursionError):
         return None
-    if not isinstance(row, dict):
+    return row if isinstance(row, dict) else None
+
+
+def parse_advice(text: str, phase: str) -> dict[str, Any] | None:
+    if phase not in {"plan", "critic"}:
+        return None
+    row = parse_advisory_object(text)
+    if row is None:
         return None
     fields = ("steps", "checks", "uncertainties") if phase == "plan" else (
         "issues", "corrections", "missing_evidence")
+    if set(row) != set(fields) | ({"assessment"} if phase == "plan" else set()):
+        return None
     result: dict[str, Any] = {}
     if phase == "plan":
         assessment = row.get("assessment")

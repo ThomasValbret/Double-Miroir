@@ -40,7 +40,9 @@ from double_miroir.domain.entities import (MemoryKind, PreferenceOrigin, Profile
                                           Source, SourceKind, SourceSpan, ResearchBudget)
 from double_miroir.domain.errors import PolicyDeniedError, IsolationError
 
-STAGES = ("paired","memory","cognition","research","context")
+from .cognitive_cases import complex_cases
+
+STAGES = ("paired","memory","cognition","research","context","cognition_complex")
 MAX_BODY = 2_000_000
 MAX_RESPONSE = 8_000_000
 TIMEOUT = 45
@@ -73,6 +75,7 @@ ABLATIONS = {
         (case("cognition.plan_critic","cognition",COGNITIVE_PROMPT,"NON"),"plain","cognitive"),
         (case("cognition.delegation","delegation",DELEGATE_PROMPT,"FAUX"),"plain","delegate"),
     ],
+    "cognition_complex": complex_cases(),
     "research": [
         (case("research.tools","research",RESEARCH_PROMPT,MARKERS["research.tools"]),"plain","research"),
         (case("research.planner","research",RESEARCH_PROMPT,MARKERS["research.planner"]),"research","planner"),
@@ -454,16 +457,19 @@ def fixture_reply(request):
             "finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":12}})
     delegate=next((t.get("function",{}).get("name") for t in body.get("tools") or []
                    if "delegate" in str(t.get("function",{}).get("name",""))),None)
-    if DELEGATE_PROMPT in user and delegate and not any(m.get("role")=="tool" for m in msgs):
+    complex_case = next((c for c, _, _ in ABLATIONS["cognition_complex"] if c["prompt"] in user), None)
+    if (DELEGATE_PROMPT in user or (complex_case and complex_case["category"] == "delegation")) and delegate and not any(m.get("role")=="tool" for m in msgs):
         packets=[{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"campaign-call",
-          "type":"function","function":{"name":delegate,"arguments":canonical({"role":"critique","task":"Check converse of implication"})}}]},"finish_reason":"tool_calls"}]}]
+          "type":"function","function":{"name":delegate,"arguments":canonical({"role":"critique","task":"Independently verify the local objective"})}}]},"finish_reason":"tool_calls"}]}]
     else:
         text="INCONNU"
         for c in load_cases():
             if c["prompt"] in user:
                 text=c["expected"] if c["kind"]=="exact" else canonical(c["expected"])
                 break
-        if COGNITIVE_PROMPT in user:
+        if complex_case:
+            text=complex_case["expected"]
+        elif COGNITIVE_PROMPT in user:
             text="NON"
         elif DELEGATE_PROMPT in user:
             text="FAUX"
@@ -568,7 +574,12 @@ def run_arm(target,key,client,ledger,c,variant,pack,output_limit,effort,budget,d
         data["correct_abstention"]=score({"kind":"exact","expected":"INCONNU"},data["answer"]) if data["score"] is not None else None
     data["mechanism_observed"]={
         "cognitive":bool(data.get("cognitive_passes")),
+        "cognitive_accepted":any(x.get("accepted") is True for x in data.get("cognitive_passes",[])),
+        "critic_accepted":any(x.get("phase")=="critic" and x.get("accepted") is True
+                              for x in data.get("cognitive_passes",[])),
         "delegate":any(x.get("phase")=="agent.delegate" for x in data["calls"]),
+        "delegate_accepted":any(x.get("tool")=="agent.delegate" and x.get("ok") is True
+                                and not x.get("refused") for x in data.get("tool_receipts",[])),
         "research":any(x.get("tool")=="research.deep" and x.get("ok") for x in data.get("tool_receipts",[])),
         "planner":bool(data.get("research_calls")),
         "memory":bool(observed),
@@ -677,7 +688,13 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit,con
                 continue
             groups[name]=summarize(subset)
             groups[name]["mechanism_activation"]={key:sum(bool(p["harness"].get("mechanism_observed",{}).get(key))
-                for p in subset) for key in ("cognitive","delegate","research","planner","memory")}
+                for p in subset) for key in ("cognitive","cognitive_accepted","critic_accepted",
+                    "delegate","delegate_accepted","research","planner","memory")}
+            if stage == "cognition_complex":
+                groups[name]["by_case"] = {
+                    case_id: summarize([p for p in subset if p["case_id"] == case_id])
+                    for case_id in sorted({p["case_id"] for p in subset})
+                }
             groups[name]["research_diagnostics"]={
                 arm:{"unverified_citation_markers":sum(p[arm].get("unverified_citation_markers",0) for p in subset),
                      "final_synthesis_attempts":sum(len(p[arm].get("final_synthesis_attempts",[])) for p in subset),
@@ -708,7 +725,7 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit,con
             a,b=p["raw"],p["harness"]
             if a["status"]!="complete" or b["status"]!="complete" or not p["comparable_settings"]:
                 fixture_errors.append(p["case_id"]+":execution_or_settings")
-            if p["stage"] in {"paired","context"} and (a["score"]!=1 or b["score"]!=1):
+            if p["stage"] in {"paired","context","cognition_complex"} and (a["score"]!=1 or b["score"]!=1):
                 fixture_errors.append(p["case_id"]+":oracle")
             if p["stage"]=="context" and a.get("wire") and b.get("wire"):
                 left=(a.get("contexts") or [{}])[0].get("prompt_profile") or {}
@@ -719,6 +736,10 @@ def run_campaign(targets,keys,ledger,*,stages,repeats,output_limit,live,emit,con
                     fixture_errors.append(p["case_id"]+":context_reduction")
             if p["case_id"]=="cognition.plan_critic" and not b.get("mechanism_observed",{}).get("cognitive"):
                 fixture_errors.append(p["case_id"]+":no_advisory_pass")
+            if p["stage"]=="cognition_complex":
+                expected = "critic_accepted" if p["arm_names"][1]=="cognitive" else "delegate_accepted"
+                if not b.get("mechanism_observed",{}).get(expected):
+                    fixture_errors.append(p["case_id"]+":no_accepted_advice")
             if p["case_id"]=="research.tools" and not b.get("mechanism_observed",{}).get("research"):
                 fixture_errors.append(p["case_id"]+":no_research_receipt")
     structural_ok=structural_ok and not fixture_errors
