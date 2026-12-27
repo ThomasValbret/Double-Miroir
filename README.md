@@ -1,4 +1,8 @@
+<img src="https://raw.githubusercontent.com/ThomasValbret/ThomasValbret/4230ac3aebfb220a2c186a7b709fa870a9024b19/images/Double-Miroir.webp" width="100%" alt="Deux miroirs et un ruban rouge">
+
 # Double-Miroir
+
+[Installation](#installateur-graphique-windows-et-linux) · [Connexions](#connexions-facultatives) · [API](#api-utile)
 
 Durable **agentic execution** platform (Python modular monolith) with a single ReAct chat harness, HTTP providers, hybrid memory retrieval, deterministic attachments, and a local TLS UI.
 
